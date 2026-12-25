@@ -237,6 +237,25 @@ class AIBrain:
         self._fallback_reason = None
         self._model_cooldowns.clear()
 
+    def reload_pool_config(self, pool_cfg: dict[str, Any] | None) -> None:
+        """Hot-reload 9Router model pools and cooldown settings from settings.yaml."""
+        if not isinstance(pool_cfg, dict):
+            return
+        if isinstance(pool_cfg.get("text_models"), list) and pool_cfg["text_models"]:
+            self.ninerouter_text_pool = [str(m) for m in pool_cfg["text_models"] if str(m).strip()]
+        if isinstance(pool_cfg.get("vision_models"), list) and pool_cfg["vision_models"]:
+            self.ninerouter_vision_pool = [str(m) for m in pool_cfg["vision_models"] if str(m).strip()]
+        if pool_cfg.get("max_attempts_per_call") is not None:
+            self.max_attempts_per_call = int(pool_cfg["max_attempts_per_call"])
+        if pool_cfg.get("quota_cooldown_sec") is not None:
+            self.quota_cooldown_sec = float(pool_cfg["quota_cooldown_sec"])
+        if pool_cfg.get("error_cooldown_sec") is not None:
+            self.error_cooldown_sec = float(pool_cfg["error_cooldown_sec"])
+        if pool_cfg.get("invalid_model_cooldown_sec") is not None:
+            self.invalid_model_cooldown_sec = float(pool_cfg["invalid_model_cooldown_sec"])
+        self._cached_9r_catalog = None
+        self._cached_9r_catalog_ts = 0.0
+
     def switch_model(
         self,
         provider: str,
@@ -692,8 +711,9 @@ class AIBrain:
         family_home: list[str],
         max_width: int = 1024,
         quality: int = 82,
+        location: str = "",
     ) -> VisionVerificationResult:
-        """Send camera snapshot(s) to AI Vision (9Router primary -> Ollama Vision backup) to filter false alarms."""
+        """Send camera snapshot(s) to AI Vision (primary -> configured backup) to filter false alarms."""
         if not images_bytes:
             return VisionVerificationResult(
                 camera_key=camera_key,
@@ -707,8 +727,9 @@ class AIBrain:
             )
 
         b64_images = [self._compress_jpeg_b64(b, max_width=max_width, quality=quality) for b in images_bytes]
+        loc_desc = (location or "").strip() or "Vietnam"
         sys_prompt = (
-            "You are a strict smart-home false-alarm filter assisting a homeowner in Da Nang, Vietnam. "
+            f"You are a strict smart-home false-alarm filter assisting a homeowner in {loc_desc}. "
             "Inspect ONLY what is CLEARLY VISIBLE inside the attached single photo — NEVER guess or hallucinate a person! "
             "RULES: "
             "1) If you do NOT clearly see a human body/person inside this exact photo (e.g. empty sidewalk tiles, flower pots, trees, shadows, parked bike/car, gate only), "
@@ -727,17 +748,28 @@ class AIBrain:
             "Filter false motion alerts and return ONLY the JSON object."
         )
 
-        # Build ordered candidate list: primary first (unless in fallback cooldown), then backup vision provider
-        candidates: list[tuple[str, bool]] = []
-        if self.provider == "9router" and not self.using_fallback:
-            candidates.append(("9router", False))
-        elif self.provider == "openai" and not self.using_fallback:
-            candidates.append(("openai", False))
-        elif self.provider == "ollama" and self.ollama_vision_model:
-            candidates.append(("ollama", False))
+        # Build ordered candidate list: primary first (unless in fallback cooldown), then any configured backup vision provider
+        def _vision_ready(prov: str) -> bool:
+            p = prov.lower().strip()
+            if p == "9router":
+                return bool(self.ninerouter_base_url)
+            if p == "openai":
+                return bool(self.openai_api_key)
+            if p == "ollama":
+                return bool(self.ollama_base_url and self.ollama_vision_model.strip())
+            return False
 
-        if self.fallback_provider == "ollama" and self.ollama_vision_model and ("ollama", False) not in candidates:
-            candidates.append(("ollama", True))
+        candidates: list[tuple[str, bool]] = []
+        if not self.using_fallback and _vision_ready(self.provider):
+            candidates.append((self.provider, False))
+
+        if (
+            self.fallback_provider
+            and self.fallback_provider != self.provider
+            and _vision_ready(self.fallback_provider)
+            and all(p != self.fallback_provider for p, _ in candidates)
+        ):
+            candidates.append((self.fallback_provider, True))
 
         if not candidates:
             return VisionVerificationResult(

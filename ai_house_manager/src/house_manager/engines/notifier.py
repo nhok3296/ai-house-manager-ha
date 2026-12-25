@@ -235,11 +235,12 @@ class ZaloNotifier:
         camera_key: str,
         caption: str,
         existing_photo_path: str | None = None,
+        camera_label: str | None = None,
     ) -> bool:
         """Send the exact snapshot analyzed by AI Vision via zalo_bot.send_photo."""
         if not self.enabled:
             return False
-        area_name = CAMERA_LABELS.get(camera_key, camera_key)
+        area_name = (camera_label or "").strip() or CAMERA_LABELS.get(camera_key) or camera_key.replace("_", " ").title()
         ts_str = datetime.datetime.now().strftime("%H:%M %d/%m")
         full_caption = f"{caption.rstrip()}\n🕒 {ts_str}"
         photo_path = existing_photo_path or f"/config/www/ai_security_{camera_key}.jpg"

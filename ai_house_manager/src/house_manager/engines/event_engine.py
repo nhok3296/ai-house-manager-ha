@@ -53,9 +53,11 @@ class EventEngine:
         max_recent_events: int = 200,
         important_domains: list[str] | None = None,
         ignored_attributes: list[str] | None = None,
+        battery_soc_entity: str | None = None,
     ) -> None:
         self._dedup_window_sec = dedup_window_sec
         self._batch_window_sec = batch_window_sec
+        self._battery_soc_entity = (battery_soc_entity or "").strip().lower()
         self._important_domains = set(
             important_domains
             or ["binary_sensor", "lock", "alarm_control_panel", "climate", "cover", "person", "camera"]
@@ -86,6 +88,16 @@ class EventEngine:
 
     def on_state_update(self, callback: Callable[[str, dict[str, Any]], Awaitable[None]]) -> None:
         self._state_listeners.append(callback)
+
+    def set_battery_soc_entity(self, entity_id: str | None) -> None:
+        self._battery_soc_entity = (entity_id or "").strip().lower()
+
+    def _is_battery_soc_entity(self, eid_lower: str, domain: str) -> bool:
+        if self._battery_soc_entity and eid_lower == self._battery_soc_entity:
+            return True
+        if eid_lower in ("sensor.inverter_battery", "sensor.inverter_battery_soc"):
+            return True
+        return domain == "sensor" and "battery_soc" in eid_lower
 
     def get_recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
         items = list(self._recent_events)[-limit:]
@@ -245,9 +257,7 @@ class EventEngine:
             return "critical"
         if domain == "lock" and new_val in ("unlocked", "jammed"):
             return "critical"
-        if eid in ("sensor.inverter_battery", "sensor.inverter_battery_soc") or (
-            domain == "sensor" and "battery_soc" in eid
-        ):
+        if self._is_battery_soc_entity(eid, domain):
             try:
                 if new_val is not None and float(new_val) <= 20.0:
                     return "critical"
@@ -266,7 +276,7 @@ class EventEngine:
             try:
                 if old_val is not None and new_val is not None:
                     diff = abs(float(new_val) - float(old_val))
-                    if diff >= 300 or (eid in ("sensor.inverter_battery", "sensor.inverter_battery_soc") and diff >= 3):
+                    if diff >= 300 or (self._is_battery_soc_entity(eid, domain) and diff >= 3):
                         return "important"
             except ValueError:
                 pass

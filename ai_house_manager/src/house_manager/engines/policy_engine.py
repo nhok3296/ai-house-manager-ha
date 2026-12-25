@@ -364,11 +364,28 @@ class PolicyEngine:
 
     def _is_energy_stressed(self, snapshot: dict[str, Any]) -> bool:
         min_safe_soc = float(self._energy_limits.get("min_safe_soc_pct", 15))
+        # 1. Prefer authoritative configured energy_summary from house_profile
+        es = snapshot.get("energy_summary") or {}
+        if es:
+            offgrid_st = str((es.get("offgrid_shed") or {}).get("state", "")).lower()
+            if offgrid_st == "on":
+                return True
+            soc_state = (es.get("battery_soc") or {}).get("state")
+            if soc_state not in (None, "unknown", "unavailable", ""):
+                try:
+                    return float(soc_state) <= min_safe_soc
+                except (TypeError, ValueError):
+                    pass
+
+        # 2. Fallback scan (e.g., unit tests or unconfigured energy_summary), ignoring non-ESS device batteries
+        non_ess_keywords = ("phone", "iphone", "android", "watch", "door", "cua_", "contact", "lock", "vacuum", "robot", "remote")
         for item in snapshot.get("energy", []):
             eid = str(item.get("entity_id", "")).lower()
             state = item.get("state")
             if "offgrid_load_shed" in eid and state == "on":
                 return True
+            if any(k in eid for k in non_ess_keywords):
+                continue
             if ("soc" in eid or eid == "sensor.inverter_battery") and state not in (None, "unknown", "unavailable"):
                 try:
                     if float(state) <= min_safe_soc:

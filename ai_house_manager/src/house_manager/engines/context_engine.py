@@ -385,8 +385,17 @@ class ContextEngine:
             attrs = st.get("attributes") or {}
             prof = profiles.get(eid) or {}
             pct = attrs.get("percentage")
-            step = float(attrs.get("percentage_step") or 16.6667)
-            speed_level = int(round(float(pct) / step)) if pct is not None else 0
+            try:
+                step = float(attrs.get("percentage_step") or 16.6667)
+                if step <= 0:
+                    step = 16.6667
+            except (TypeError, ValueError):
+                step = 16.6667
+            try:
+                pct_val = float(pct) if pct is not None else None
+            except (TypeError, ValueError):
+                pct_val = None
+            speed_level = int(round(pct_val / step)) if pct_val is not None else 0
 
             linked_climate = prof.get("linked_climate")
             climate_st = self._states.get(linked_climate) if linked_climate else None

@@ -29,12 +29,19 @@ def build_supervisor(config: AppConfig) -> Supervisor:
     energy_cfg = config.settings.get("energy_limits", {})
     limits_cfg = config.policies.get("limits", {})
 
+    soc_eid = (
+        (config.house_profile.get("house") or {})
+        .get("energy_system", {})
+        .get("key_entities", {})
+        .get("battery_soc")
+    )
     event_engine = EventEngine(
         dedup_window_sec=float(ev_cfg.get("dedup_window_sec", 5)),
         batch_window_sec=float(ev_cfg.get("batch_window_sec", 4)),
         max_recent_events=int(ev_cfg.get("max_recent_events", 200)),
         important_domains=ev_cfg.get("important_domains"),
         ignored_attributes=ev_cfg.get("ignored_attributes"),
+        battery_soc_entity=soc_eid,
     )
     context_engine = ContextEngine(house_profile=config.house_profile)
     ha_rest = HARestClient(
@@ -124,7 +131,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="AI House Manager",
-        version="0.1.0",
+        version=str(config.settings.get("app", {}).get("version", "2.0.2")),
         lifespan=lifespan,
     )
     app.include_router(router)

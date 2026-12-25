@@ -395,7 +395,11 @@ class ButlerUtilitiesEngine:
         return level != "none"
 
     # --- Persistent state (SQLite) ---
-    async def load_persisted_state(self, now_ts: float | None = None) -> None:
+    async def load_persisted_state(
+        self,
+        now_ts: float | None = None,
+        restore_feature_toggles: bool = True,
+    ) -> None:
         """Restore rain episode, per-room guest flags, battery latches, and utility toggles from SQLite."""
         mem = getattr(self._sup, "memory_engine", None)
         if mem is None or not hasattr(mem, "get_house_profile"):
@@ -442,14 +446,15 @@ class ButlerUtilitiesEngine:
             self._bat_evening_warned_date = str(saved_bat.get("evening_warned_date") or "")
 
         # 4. Persisted utility enabled/disabled toggles
-        try:
-            saved_toggles = await mem.get_house_profile(FEATURE_TOGGLES_STORAGE_KEY)
-        except Exception:
-            saved_toggles = None
-        if isinstance(saved_toggles, dict):
-            for key, val in saved_toggles.items():
-                if key in ALL_UTILITY_KEYS and isinstance(val, bool):
-                    self.set_feature_enabled(key, val)
+        if restore_feature_toggles:
+            try:
+                saved_toggles = await mem.get_house_profile(FEATURE_TOGGLES_STORAGE_KEY)
+            except Exception:
+                saved_toggles = None
+            if isinstance(saved_toggles, dict):
+                for key, val in saved_toggles.items():
+                    if key in ALL_UTILITY_KEYS and isinstance(val, bool):
+                        self.set_feature_enabled(key, val)
 
     async def _persist_rain_state(self, now_ts: float) -> None:
         mem = getattr(self._sup, "memory_engine", None)
@@ -1157,13 +1162,14 @@ class ButlerUtilitiesEngine:
 
             actions: list[ProposedAction] = []
             active_eids: list[str] = []
+            allow_climate = self._sup.current_mode == "full_auto"
             for eid in self._room_controllable_entities(rid):
                 st = (self._sup.context_engine.get_state(eid) or {}).get("state")
                 if not st or st in ("off", "unavailable", "unknown"):
                     continue
                 active_eids.append(eid)
                 domain = eid.split(".", 1)[0]
-                if domain in ("light", "fan", "climate"):
+                if domain in ("light", "fan") or (domain == "climate" and allow_climate):
                     actions.append(
                         ProposedAction(
                             domain=domain,
@@ -1180,8 +1186,9 @@ class ButlerUtilitiesEngine:
 
             turned_off: list[str] = []
             if actions and auto_off and self._sup.current_mode in ("stage2_basic", "full_auto"):
-                exec_res = await self._sup.action_gateway.execute_plan(actions[:5], mode=self._sup.current_mode)
-                turned_off = [r.entity_id for r in exec_res if r.allowed and r.executed and r.entity_id]
+                for i in range(0, len(actions), 5):
+                    exec_res = await self._sup.action_gateway.execute_plan(actions[i : i + 5], mode=self._sup.current_mode)
+                    turned_off.extend(r.entity_id for r in exec_res if r.allowed and r.executed and r.entity_id)
 
             mins = max(1, int(round(delay_sec / 60)))
             if turned_off:
@@ -1239,6 +1246,7 @@ class ButlerUtilitiesEngine:
 
         actions: list[ProposedAction] = []
         active_devs = snapshot.get("active_devices") or []
+        allow_climate = self._sup.current_mode == "full_auto"
         for dev in active_devs:
             eid = str(dev.get("entity_id", ""))
             if eid in guest_protected:
@@ -1265,7 +1273,7 @@ class ButlerUtilitiesEngine:
                         expected_state="off",
                     )
                 )
-            elif eid.startswith("climate."):
+            elif eid.startswith("climate.") and allow_climate:
                 actions.append(
                     ProposedAction(
                         domain="climate",
@@ -1279,8 +1287,9 @@ class ButlerUtilitiesEngine:
 
         turned_off: list[str] = []
         if actions and bool(cfg.get("auto_turn_off_indoor", True)) and self._sup.current_mode in ("stage2_basic", "full_auto"):
-            results = await self._sup.action_gateway.execute_plan(actions[:5], mode=self._sup.current_mode)
-            turned_off = [r.entity_id for r in results if r.allowed and r.executed and r.entity_id]
+            for i in range(0, len(actions), 5):
+                results = await self._sup.action_gateway.execute_plan(actions[i : i + 5], mode=self._sup.current_mode)
+                turned_off.extend(r.entity_id for r in results if r.allowed and r.executed and r.entity_id)
 
         open_doors = self._open_exterior_doors()
         lock_eid = self._main_lock_entity()
@@ -1521,9 +1530,11 @@ class ButlerUtilitiesEngine:
         if not curtains:
             return None
 
+        cfg = self._cfg.get("smart_curtain") or {}
         today = now_dt.strftime("%Y-%m-%d")
         cur_min = now_dt.hour * 60 + now_dt.minute
         self._curtain_done_slots = {s for s in self._curtain_done_slots if s.startswith(today + ":")}
+        last_executed_slot: str | None = None
 
         for idx, ccfg in enumerate(curtains):
             if not isinstance(ccfg, dict) or not ccfg.get("entity_id"):
@@ -1532,10 +1543,10 @@ class ButlerUtilitiesEngine:
             projector_id = str(ccfg.get("projector_entity") or "").strip()
             room_id = str(ccfg.get("room_id") or "").strip()
             schedule = [
-                ("open_morning", str(ccfg.get("open_morning") or "08:00"), "open_cover"),
-                ("close_noon", str(ccfg.get("close_noon") or "12:00"), "close_cover"),
-                ("open_afternoon", str(ccfg.get("open_afternoon") or "16:00"), "open_cover"),
-                ("close_evening", str(ccfg.get("close_evening") or "18:00"), "close_cover"),
+                ("open_morning", str(ccfg.get("open_morning") or cfg.get("open_morning") or "08:00"), "open_cover"),
+                ("close_noon", str(ccfg.get("close_noon") or cfg.get("close_noon") or "12:00"), "close_cover"),
+                ("open_afternoon", str(ccfg.get("open_afternoon") or cfg.get("open_afternoon") or "16:00"), "open_cover"),
+                ("close_evening", str(ccfg.get("close_evening") or cfg.get("close_evening") or "18:00"), "close_cover"),
             ]
 
             for slot_name, time_str, service in schedule:
@@ -1586,8 +1597,8 @@ class ButlerUtilitiesEngine:
                 )
                 results = await self._sup.action_gateway.execute_plan([action], mode=self._sup.current_mode)
                 if any(r.allowed and r.executed for r in results):
-                    return slot_name
-        return None
+                    last_executed_slot = slot_name
+        return last_executed_slot
 
     # --- 8. Morning AC Off (06:00, dynamic climates, respects Guest Mode) ---
     async def _check_morning_ac_off(self, now_dt: datetime.datetime) -> list[str]:
@@ -1697,9 +1708,13 @@ class ButlerUtilitiesEngine:
                     if start_raw and event_msg:
                         try:
                             st_dt = datetime.datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
-                            now_cmp = now_dt.replace(tzinfo=st_dt.tzinfo) if st_dt.tzinfo is not None else now_dt
-                            hours_left = (st_dt - now_cmp).total_seconds() / 3600.0
-                            if 0.0 <= hours_left < 24.0:
+                            if st_dt.tzinfo is not None:
+                                local_tz = now_dt.tzinfo or datetime.datetime.now().astimezone().tzinfo
+                                st_local = st_dt.astimezone(local_tz)
+                            else:
+                                st_local = st_dt
+                            tomorrow_date = now_dt.date() + datetime.timedelta(days=1)
+                            if st_local.date() == tomorrow_date:
                                 if self._sup.notifier is not None:
                                     await self._sup.notifier.send(
                                         title="📅 Nhắc lịch ngày mai",

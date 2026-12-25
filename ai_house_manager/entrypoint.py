@@ -97,6 +97,7 @@ def main() -> None:
 
     _set_opt("OLLAMA_BASE_URL", "ollama_base_url", "")
     _set_opt("OLLAMA_MODEL", "ollama_model", "qwen2.5:7b")
+    _set_opt("OLLAMA_VISION_MODEL", "ollama_vision_model", "")
 
     _set_opt("OPENAI_BASE_URL", "openai_base_url", "https://api.openai.com/v1")
     _set_opt("OPENAI_API_KEY", "openai_api_key", "")

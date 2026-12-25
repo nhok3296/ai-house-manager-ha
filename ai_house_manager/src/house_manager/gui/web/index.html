@@ -1549,7 +1549,8 @@
 
   <script>
     const STATE = {
-      meta: { friendly_names: {}, camera_labels: {}, members: {} },
+      meta: { friendly_names: {}, camera_labels: {}, members: {}, energy_limits: {} },
+      aiStatus: {},
       chartPaused: false,
       history: [],
       maxPoints: 40,
@@ -1767,11 +1768,15 @@
       this.disabled = true;
       const provider = $('sel-provider').value;
       const model = $('sel-model').value;
-      const fallback = provider === 'ollama' ? '' : 'ollama';
+      const curFb = (STATE.aiStatus && STATE.aiStatus.fallback_provider) || '';
+      const payload = { provider, model, persist: true };
+      if (curFb && curFb === provider) {
+        payload.fallback_provider = '';
+      }
       try {
         await api('/model/switch', {
           method: 'POST',
-          body: JSON.stringify({ provider, model, fallback_provider: fallback, persist: true }),
+          body: JSON.stringify(payload),
         });
         showToast(`Đã chuyển AI chính sang ${provider} (${model})`, 'ok');
         await pollAll();
@@ -1987,6 +1992,9 @@
             ? `<span class="badge badge-red">Đến hạn!</span>`
             : `<span class="badge badge-green">Còn ${m.days_remaining ?? '--'} ngày</span>`;
           const btnTxt = m.button_label || 'Ghi nhận hôm nay';
+          const actionHtml = m.can_press === false
+            ? `<span style="font-size:11.5px; color:var(--text-muted);">Tự đồng bộ từ HA</span>`
+            : `<button class="btn btn-sm btn-sky" data-key="${esc(m.key)}" data-name="${esc(m.name)}" onclick="markMaintenanceDone(this.dataset.key, this.dataset.name)">${esc(btnTxt)}</button>`;
           return `
             <div class="card" style="background:rgba(11,18,34,0.75); padding:13px 14px;">
               <div class="card-head" style="margin-bottom:6px;">
@@ -1997,7 +2005,7 @@
               <div class="meter-track"><div class="meter-fill" style="width:${pct}%; background:${barColor};"></div></div>
               <div class="kpi-sub"><span>Mốc gần nhất</span><span class="mono">${esc(m.last_date || '--')}</span></div>
               <div style="margin-top:10px; display:flex; justify-content:flex-end;">
-                <button class="btn btn-sm btn-sky" onclick="markMaintenanceDone('${esc(m.key)}', '${esc(m.name)}')">${esc(btnTxt)}</button>
+                ${actionHtml}
               </div>
             </div>
           `;
@@ -2040,19 +2048,19 @@
         return;
       }
       grid.innerHTML = entries.map(([key, label]) => `
-        <div class="cam-card" id="cam-card-${key}">
+        <div class="cam-card" id="cam-card-${esc(key)}">
           <div class="cam-img-wrap">
-            <img id="cam-img-${key}" alt="Ảnh camera ${esc(label)}" src="" loading="lazy" />
+            <img id="cam-img-${esc(key)}" alt="Ảnh camera ${esc(label)}" src="" loading="lazy" />
           </div>
           <div class="cam-body">
             <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
               <strong>Camera ${esc(label)}</strong>
               <div style="display:flex; gap:6px;">
-                <button class="btn btn-sm" onclick="refreshSingleCam('${key}')">Tải ảnh</button>
-                <button class="btn btn-sm btn-purple" id="btn-vis-${key}" onclick="verifyCamera('${key}')">Soi AI Vision</button>
+                <button class="btn btn-sm" data-cam="${esc(key)}" onclick="refreshSingleCam(this.dataset.cam)">Tải ảnh</button>
+                <button class="btn btn-sm btn-purple" id="btn-vis-${esc(key)}" data-cam="${esc(key)}" onclick="verifyCamera(this.dataset.cam)">Soi AI Vision</button>
               </div>
             </div>
-            <div id="cam-verdict-${key}" style="font-size:12.5px; color:var(--text-secondary);">
+            <div id="cam-verdict-${esc(key)}" style="font-size:12.5px; color:var(--text-secondary);">
               Bấm "Soi AI Vision" để Quản gia chụp ảnh trực tiếp và kiểm tra có người khả nghi hay không.
             </div>
           </div>
@@ -2133,7 +2141,13 @@
       const membersCfg = STATE.meta.members || {};
       const profilesCfg = STATE.meta.member_profiles || {};
       const presList = ctx.presence || [];
-      const memberHtml = Object.entries(membersCfg).map(([eid, label]) => {
+      let memberEntries = Object.entries(membersCfg);
+      if (!memberEntries.length) {
+        memberEntries = presList
+          .filter(p => String(p.entity_id || '').startsWith('person.'))
+          .map(p => [p.entity_id, p.name || p.entity_id.split('.').pop()]);
+      }
+      const memberHtml = memberEntries.map(([eid, label]) => {
         const st = (presList.find(p => p.entity_id === eid) || {}).state || 'unknown';
         const prof = profilesCfg[eid] || {};
         const name = prof.name || label;
@@ -2185,7 +2199,8 @@
           pills.push(`<span class="dev-pill ${on ? 'open' : ''}">${esc(friendlyName(sw.entity_id))}: ${on ? 'Bật' : 'Tắt'}</span>`);
         });
         (r.sensors || []).forEach(s => {
-          if (s.entity_id.includes('cua_') || s.entity_id.includes('tu_lanh_door')) {
+          const sl = String(s.entity_id || '').toLowerCase();
+          if (sl.includes('cua_') || sl.includes('door') || sl.includes('window') || sl.includes('contact') || sl.includes('tu_lanh')) {
             const open = s.state === 'on';
             if (open) pills.push(`<span class="dev-pill open">${esc(friendlyName(s.entity_id))}: Đang mở</span>`);
           }
@@ -2245,11 +2260,21 @@
         const gridV = (es.grid_voltage || {}).state ?? '--';
         const gridF = (es.grid_frequency || {}).state ?? '--';
         const offgrid = (es.offgrid_shed || {}).state === 'on';
-        const todayPvKwh = ((parseFloat((es.today_pv || {}).state) || 0) / 1000).toFixed(2);
-        const todayLoadKwh = ((parseFloat((es.today_load || {}).state) || 0) / 1000).toFixed(2);
+        function formatEnergyKwh(entry) {
+          if (!entry || entry.state === undefined || entry.state === null || entry.state === '' || entry.state === 'unknown' || entry.state === 'unavailable') {
+            return '-- kWh';
+          }
+          const val = parseFloat(entry.state);
+          if (!Number.isFinite(val)) return '-- kWh';
+          const unit = String(entry.unit || '').trim().toLowerCase();
+          const kwh = unit === 'kwh' ? val : (val / 1000);
+          return `${kwh.toFixed(2)} kWh`;
+        }
+        const todayPvKwh = formatEnergyKwh(es.today_pv);
+        const todayLoadKwh = formatEnergyKwh(es.today_load);
 
         $('kpi-pv-val').textContent = `${Math.round(pv)} W`;
-        $('kpi-pv-today').textContent = `${todayPvKwh} kWh`;
+        $('kpi-pv-today').textContent = todayPvKwh;
         const eSys = STATE.meta.energy_system || {};
         const pvPeakW = Number(eSys.pv_peak_w || 0) || 6000;
         const pvPct = Math.min(100, Math.round((pv / pvPeakW) * 100));
@@ -2273,9 +2298,10 @@
         else { flowBadge.textContent = 'Ổn định'; flowBadge.className = 'badge badge-muted'; }
 
         $('kpi-load-val').textContent = `${Math.round(load)} W`;
-        $('meter-load').style.width = Math.min(100, Math.round((load / 6000) * 100)) + '%';
+        const invRatedW = Number((STATE.meta.energy_limits || {}).inverter_rated_power_w || 0) || 6000;
+        $('meter-load').style.width = Math.min(100, Math.round((load / invRatedW) * 100)) + '%';
         $('kpi-grid-vhz').textContent = `${gridV} V • ${gridF} Hz`;
-        $('kpi-load-today').textContent = `${todayLoadKwh} kWh`;
+        $('kpi-load-today').textContent = todayLoadKwh;
         const gBadge = $('kpi-grid-badge');
         gBadge.textContent = offgrid ? 'OFF-GRID' : 'Grid OK';
         gBadge.className = 'badge ' + (offgrid ? 'badge-red' : 'badge-green');
@@ -2300,6 +2326,7 @@
 
         // AI Pool summary
         const aiSt = h.ai_status || {};
+        STATE.aiStatus = aiSt;
         $('badge-ai-pool').textContent = `${aiSt.text_pool_size || 0}/${aiSt.vision_pool_size || 0}`;
         if (STATE.lastProviderLoaded !== aiSt.primary_provider) {
           STATE.lastProviderLoaded = aiSt.primary_provider;

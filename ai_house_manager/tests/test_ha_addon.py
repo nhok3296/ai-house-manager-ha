@@ -80,7 +80,9 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.0.1"
+    assert addon_cfg["version"] == "2.0.2"
+    assert "ollama_vision_model" in addon_cfg["options"]
+    assert "ollama_vision_model" in addon_cfg["schema"]
     assert addon_cfg["ingress"] is True
     assert addon_cfg["ingress_port"] == 8765
     assert addon_cfg["homeassistant_api"] is True
@@ -95,6 +97,9 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
     assert "@media (max-width: 768px)" in html
     assert "safe-area-inset-bottom" in html
     assert "setup-form-grid" in html
+    assert "function formatEnergyKwh(" in html
+    assert "m.can_press === false" in html
+    assert "const fallback = provider === 'ollama' ? '' : 'ollama';" not in html
 
     run_sh_bytes = (ADDON_ROOT / "run.sh").read_bytes()
     assert b"\r\n" not in run_sh_bytes
@@ -239,3 +244,283 @@ async def test_action_gateway_handles_silent_read_timeout_and_formats_error() ->
     )
     assert res_fail[0].allowed and not res_fail[0].executed
     assert res_fail[0].error and "ReadTimeout" in res_fail[0].error
+
+
+@pytest.mark.asyncio
+async def test_v202_runtime_override_persistence_hot_reload_and_auto_discover_battery(tmp_path: Path, monkeypatch) -> None:
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        src = ADDON_ROOT / "config" / fname
+        (cfg_dir / fname).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("HA_ADDON", "1")
+    monkeypatch.setenv("ORCHESTRATOR_MODE", "readonly")
+    monkeypatch.setenv("LLM_FALLBACK_PROVIDER", "none")
+
+    class _DummyHA:
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            return {"entity_id": entity_id, "state": "off", "attributes": {}}
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self) -> None:
+            pass
+
+    def _make_sup(mem: MemoryEngine) -> Supervisor:
+        cfg = AppConfig(base_dir=tmp_path)
+        ctx = ContextEngine(house_profile=cfg.house_profile)
+        ctx.load_all_states(
+            [
+                {"entity_id": "person.alice", "state": "home", "attributes": {"friendly_name": "Alice"}},
+                {"entity_id": "sensor.iphone_battery_level", "state": "85", "attributes": {"device_class": "battery"}},
+                {"entity_id": "sensor.cua_nguyen_battery", "state": "100", "attributes": {"device_class": "battery"}},
+            ]
+        )
+        pe = PolicyEngine(cfg.policies)
+        gw = ActionGateway(_DummyHA(), pe, ctx)  # type: ignore[arg-type]
+        notifier = ZaloNotifier(_DummyHA(), enabled=True)  # type: ignore[arg-type]
+        notifier.attach_context(ctx)
+        brain = AIBrain(provider=cfg.env.llm_provider, fallback_provider=cfg.env.llm_fallback_provider)
+        return Supervisor(cfg, _DummyHA(), _DummyWS(), EventEngine(), ctx, brain, gw, mem, notifier=notifier)  # type: ignore[arg-type]
+
+    mem = MemoryEngine(tmp_path / "v202.db")
+    await mem.initialize()
+    try:
+        sup1 = _make_sup(mem)
+        app = FastAPI()
+        app.include_router(router)
+        app.state.supervisor = sup1
+
+        with TestClient(app) as client:
+            # 1. Auto-generate must NOT treat phone/door sensor batteries as solar ESS battery_soc
+            r_gen = client.post("/setup/auto-generate")
+            assert r_gen.status_code == 200
+            es = r_gen.json()["house_profile"]["house"]["energy_system"]
+            assert es["enabled"] is False
+            assert es["key_entities"] == {}
+
+            # 2. Switch mode, zalo_enabled, and model (without forcing ollama fallback)
+            assert client.post("/mode", json={"mode": "full_auto", "persist": True}).status_code == 200
+            assert client.post("/notify/zalo/toggle", json={"enabled": False}).status_code == 200
+            r_mod = client.post("/model/switch", json={"provider": "9router", "model": "kr/claude-haiku-4.5", "persist": True})
+            assert r_mod.status_code == 200
+            assert sup1.ai_brain.fallback_provider == ""
+
+            # 3. Toggle utility OFF via SQLite, then import settings with it ON -> imported settings must win!
+            assert client.post("/utilities/toggle", json={"feature": "solar_summary", "enabled": False}).status_code == 200
+            cfg_payload = client.get("/setup/config").json()
+            cfg_payload["settings"]["butler_utilities"]["solar_summary"]["enabled"] = True
+            cfg_payload["settings"]["llm"]["ninerouter_pool"]["text_models"] = ["kr/claude-haiku-4.5"]
+            assert client.post("/setup/config", json={"settings": cfg_payload["settings"]}).status_code == 200
+            assert sup1.utilities.is_enabled("solar_summary") is True
+            assert sup1.ai_brain.ninerouter_text_pool == ["kr/claude-haiku-4.5"]
+
+        # 4. Restart with same Add-on options -> UI overrides restored!
+        sup2 = _make_sup(mem)
+        await sup2.restore_runtime_overrides()
+        assert sup2.current_mode == "full_auto"
+        assert sup2.notifier is not None and sup2.notifier.enabled is False
+        assert sup2.ai_brain.ninerouter_model == "kr/claude-haiku-4.5"
+        assert sup2.ai_brain.fallback_provider == ""
+
+        # 5. Restart after user explicitly changes Add-on option mode -> new Add-on option wins!
+        monkeypatch.setenv("ORCHESTRATOR_MODE", "stage2_basic")
+        sup3 = _make_sup(mem)
+        await sup3.restore_runtime_overrides()
+        assert sup3.current_mode == "stage2_basic"
+    finally:
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_v202_camera_labels_daytime_skip_cover_verify_and_away_batching(tmp_path: Path, monkeypatch) -> None:
+    import datetime
+    from house_manager.engines.ai_brain import VisionVerificationResult
+    from house_manager.engines.policy_engine import ProposedAction
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        src = ADDON_ROOT / "config" / fname
+        (cfg_dir / fname).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+    cfg = AppConfig(base_dir=tmp_path)
+    cfg.settings["security_vision"]["camera_map"] = {
+        "truoc_cong": {
+            "camera": "camera.truoc_cong",
+            "label": "Trước cổng",
+            "deterrent_light": None,
+            "is_public_sidewalk": True,
+            "zone_desc": "Vỉa hè trước cổng",
+        }
+    }
+    cfg.settings["butler_utilities"]["smart_curtain"]["open_morning"] = "07:30"
+    cfg.house_profile["house"]["members"] = {"person.alice": "Alice"}
+    cfg.house_profile["house"]["routines_entities"]["curtains"] = [
+        {"entity_id": "cover.curtain_1"},
+        {"entity_id": "cover.curtain_2"},
+    ]
+    cfg.house_profile["house"]["routines_entities"]["calendar_holiday"] = "calendar.holidays"
+
+    class _MockHA:
+        def __init__(self) -> None:
+            self.capture_calls = 0
+            self.service_calls: list[tuple[str, str, dict[str, Any]]] = []
+            self.states: dict[str, dict[str, Any]] = {
+                "cover.curtain_1": {"entity_id": "cover.curtain_1", "state": "closed", "attributes": {}},
+                "cover.curtain_2": {"entity_id": "cover.curtain_2", "state": "closed", "attributes": {}},
+            }
+            for i in range(1, 8):
+                self.states[f"light.room_{i}"] = {"entity_id": f"light.room_{i}", "state": "on", "attributes": {}}
+
+        async def capture_and_fetch_snapshot(self, cam: str, key: str) -> tuple[bytes, str]:
+            self.capture_calls += 1
+            return b"\xff\xd8\xff\xd9", f"/config/www/ai_security_{key}.jpg"
+
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            payload = dict(data or {})
+            self.service_calls.append((domain, service, payload))
+            eid = payload.get("entity_id")
+            if domain == "cover" and service == "open_cover" and eid in self.states:
+                # Simulate motorized curtain still in transitional 'opening' state during verification
+                self.states[eid]["state"] = "opening"
+            elif domain == "light" and service == "turn_off" and eid in self.states:
+                self.states[eid]["state"] = "off"
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            return self.states.get(entity_id, {"entity_id": entity_id, "state": "off", "attributes": {}})
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self) -> None:
+            pass
+
+    ha = _MockHA()
+    ctx = ContextEngine(house_profile=cfg.house_profile)
+    ctx.load_all_states(
+        [
+            {"entity_id": "person.alice", "state": "home", "attributes": {"friendly_name": "Alice"}},
+            {"entity_id": "calendar.holidays", "state": "off", "attributes": {"start_time": "2026-12-25 10:00:00", "message": "Sự kiện hôm nay"}},
+            *ha.states.values(),
+        ]
+    )
+    pe = PolicyEngine(cfg.policies)
+    gw = ActionGateway(ha, pe, ctx, verify_timeout_sec=0.3, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
+    mem = MemoryEngine(tmp_path / "v202_ops.db")
+    await mem.initialize()
+    notifier = ZaloNotifier(ha, enabled=True)  # type: ignore[arg-type]
+    notifier.attach_context(ctx)
+    brain = AIBrain()
+    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw, mem, notifier=notifier)  # type: ignore[arg-type]
+    sup.set_mode("full_auto")
+
+    try:
+        # 1. Daytime quiet skips BEFORE calling capture_and_fetch_snapshot
+        orig_build = ctx.build_snapshot
+        monkeypatch.setattr(ctx, "build_snapshot", lambda: {**orig_build(), "local_hour": 14, "local_time": "14:00 25/12/2026"})
+        res_skip = await sup.verify_camera_security("truoc_cong", trigger_alert=True)
+        assert res_skip["images_analyzed"] == 0
+        assert ha.capture_calls == 0
+
+        # 2. Night intruder alert uses configured Vietnamese label "Trước cổng", not raw "truoc_cong"
+        monkeypatch.setattr(ctx, "build_snapshot", lambda: {**orig_build(), "local_hour": 23, "local_time": "23:15 25/12/2026"})
+
+        async def _fake_vision(**kwargs: Any) -> VisionVerificationResult:
+            return VisionVerificationResult(
+                camera_key="truoc_cong",
+                verified=True,
+                has_real_person=True,
+                suspicious=True,
+                confidence=0.95,
+                activity="Có người leo cổng",
+                reason="Khả nghi ban đêm",
+            )
+
+        monkeypatch.setattr(brain, "verify_camera_images", _fake_vision)
+        res_alert = await sup.verify_camera_security("truoc_cong", trigger_alert=True)
+        assert res_alert["should_alert"] is True and ha.capture_calls == 1
+        photo_calls = [p for d, s, p in ha.service_calls if d == "zalo_bot" and s == "send_photo"]
+        assert photo_calls and "Trước cổng" in photo_calls[0]["caption"]
+        assert "truoc_cong" not in photo_calls[0]["caption"]
+        monkeypatch.setattr(ctx, "build_snapshot", orig_build)
+
+        # 3. Non-numeric fan percentage on WebSocket state_changed does not crash with ValueError
+        await sup._on_state_changed("fan.living", {"entity_id": "fan.living", "state": "on", "attributes": {"percentage": 33}})
+        await sup._on_state_changed("fan.living", {"entity_id": "fan.living", "state": "on", "attributes": {"percentage": "unknown"}})
+
+        # 4. Smart curtain uses settings.yaml open_morning=07:30, opens BOTH curtains, and verifies transitional 'opening'
+        ha.service_calls.clear()
+        res_curt = await sup.utilities.tick(now_dt=datetime.datetime(2026, 12, 25, 7, 31), now_ts=1000.0)
+        assert res_curt.get("smart_curtain") == "open_morning"
+        assert ha.states["cover.curtain_1"]["state"] == "opening"
+        assert ha.states["cover.curtain_2"]["state"] == "opening"
+        # Verify ActionGateway accepted transitional 'opening' (no false "chưa xác nhận" Zalo alert)
+        assert not any(
+            d == "zalo_bot" and "chưa xác nhận" in str(p.get("message", "")).lower()
+            for d, _, p in ha.service_calls
+        )
+
+        # 5. Holiday reminder does NOT fire for an event happening TODAY at 10:00
+        ha.service_calls.clear()
+        res_hol = await sup.utilities.tick(now_dt=datetime.datetime(2026, 12, 25, 6, 51), now_ts=1100.0)
+        assert "holiday_reminder" not in (res_hol.get("morning_routines") or [])
+
+        # 6. Away mode turns off ALL 7 active lights + fan.living (8 devices total, not truncated at 5)
+        await ctx.update_state("person.alice", {"entity_id": "person.alice", "state": "not_home", "attributes": {"friendly_name": "Alice"}})
+        await sup.utilities.tick(now_dt=datetime.datetime(2026, 12, 25, 10, 0), now_ts=2000.0)
+        res_away = await sup.utilities.tick(now_dt=datetime.datetime(2026, 12, 25, 10, 20), now_ts=3200.0)
+        turned_off = (res_away.get("away_mode") or {}).get("turned_off") or []
+        assert len(turned_off) == 8
+        assert all(f"light.room_{i}" in turned_off for i in range(1, 8))
+
+        # 7. PolicyEngine ignores non-ESS phone SOC and honors energy_summary.battery_soc
+        snap_ok = {
+            "energy_summary": {"battery_soc": {"entity_id": "sensor.deye_cap", "state": "80"}},
+            "energy": [{"entity_id": "sensor.iphone_battery_soc", "state": "5"}],
+        }
+        assert pe._is_energy_stressed(snap_ok) is False
+        snap_low = {
+            "energy_summary": {"battery_soc": {"entity_id": "sensor.deye_cap", "state": "10"}},
+            "energy": [],
+        }
+        assert pe._is_energy_stressed(snap_low) is True
+
+        # 8. Vision fallback supports openai (not just ollama)
+        v_brain = AIBrain(provider="9router", fallback_provider="openai", openai_api_key="sk-test")
+        called_provs: list[str] = []
+
+        async def _fake_call_vis(prov: str, sys_p: str, usr_t: str, imgs: list[str]) -> tuple[str, str]:
+            called_provs.append(prov)
+            if prov == "9router":
+                raise RuntimeError("9router down")
+            return '{"has_real_person": false, "suspicious": false, "confidence": 0.9, "activity": "Trống", "reason": "Không có người"}', "gpt-4o-mini"
+
+        monkeypatch.setattr(v_brain, "_call_vision_provider", _fake_call_vis)
+        v_res = await v_brain.verify_camera_images(
+            camera_key="truoc_cong",
+            images_bytes=[b"\xff\xd8\xff\xd9"],
+            zone_desc="Cổng",
+            local_time="23:00",
+            local_hour=23,
+            family_home=[],
+            location="Hà Nội",
+        )
+        assert called_provs == ["9router", "openai"]
+        assert v_res.verified is True and v_res.provider_used == "openai" and v_res.used_fallback is True
+    finally:
+        await mem.close()

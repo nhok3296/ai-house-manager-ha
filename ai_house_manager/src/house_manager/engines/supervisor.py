@@ -89,7 +89,80 @@ class Supervisor:
         self._runtime_mode = new_mode
         logger.info("Supervisor mode switched to: %s", new_mode)
 
-    async def reload_house_config(self) -> None:
+    def _env_llm_baseline(self) -> str:
+        prov = self.config.env.llm_provider.lower().strip()
+        model = (
+            self.config.env.ninerouter_model
+            if prov == "9router"
+            else self.config.env.ollama_model
+            if prov == "ollama"
+            else self.config.env.openai_model
+        )
+        fb = self.config.env.llm_fallback_provider.lower().strip()
+        return f"{prov}|{model.strip()}|{fb}"
+
+    def _env_zalo_baseline(self) -> bool:
+        notif_cfg = self.config.settings.get("notifications") or {}
+        zalo_en = bool(notif_cfg.get("enabled", True))
+        if self.config.env.zalo_enabled.strip():
+            zalo_en = self.config.env.zalo_enabled.strip().lower() in ("1", "true", "yes", "on")
+        return zalo_en
+
+    async def persist_runtime_override(self, key: str, payload: dict[str, Any]) -> None:
+        """Persist UI-switched runtime settings (mode, llm, zalo_enabled) in SQLite across Add-on restarts."""
+        if not hasattr(self.memory_engine, "get_house_profile"):
+            return
+        try:
+            saved = await self.memory_engine.get_house_profile("runtime_overrides") or {}
+            if not isinstance(saved, dict):
+                saved = {}
+            saved[key] = payload
+            await self.memory_engine.save_house_profile("runtime_overrides", saved)
+        except Exception as exc:
+            logger.debug("Could not persist runtime_override '%s': %s", key, exc)
+
+    async def restore_runtime_overrides(self) -> None:
+        """Restore UI-switched mode/LLM/Zalo if Add-on options (.env/options.json) have not changed since."""
+        if not hasattr(self.memory_engine, "get_house_profile"):
+            return
+        try:
+            saved = await self.memory_engine.get_house_profile("runtime_overrides")
+        except Exception:
+            saved = None
+        if not isinstance(saved, dict):
+            return
+
+        mode_ov = saved.get("mode")
+        if isinstance(mode_ov, dict) and mode_ov.get("env_baseline") == self.config.mode:
+            val = str(mode_ov.get("value") or "")
+            if val in set(self.config.policies.get("modes", {}).keys()):
+                self._runtime_mode = val
+                logger.info("Restored persisted runtime mode: %s", val)
+
+        zalo_ov = saved.get("zalo_enabled")
+        if (
+            self.notifier is not None
+            and isinstance(zalo_ov, dict)
+            and zalo_ov.get("env_baseline") == self._env_zalo_baseline()
+            and isinstance(zalo_ov.get("value"), bool)
+        ):
+            self.notifier.enabled = zalo_ov["value"]
+            logger.info("Restored persisted zalo_enabled: %s", zalo_ov["value"])
+
+        llm_ov = saved.get("llm")
+        if isinstance(llm_ov, dict) and llm_ov.get("env_baseline") == self._env_llm_baseline():
+            prov = str(llm_ov.get("provider") or "").strip().lower()
+            model = str(llm_ov.get("model") or "").strip()
+            fb = llm_ov.get("fallback_provider")
+            if prov in ("9router", "ollama", "openai"):
+                self.ai_brain.switch_model(
+                    prov,
+                    model,
+                    fallback_provider=str(fb) if fb is not None else None,
+                )
+                logger.info("Restored persisted LLM override: %s / %s", prov, model or "auto")
+
+    async def reload_house_config(self, *, sync_feature_toggles_from_settings: bool = False) -> None:
         """Hot-reload settings.yaml, policies.yaml, and house_profile.yaml from CONFIG_DIR without restart."""
         from house_manager.config import load_yaml
         from house_manager.engines.policy_engine import PolicyEngine
@@ -99,16 +172,44 @@ class Supervisor:
         self.config.policies = load_yaml(cfg_dir / "policies.yaml")
         self.config.house_profile = load_yaml(cfg_dir / "house_profile.yaml")
         self.context_engine.update_house_profile(self.config.house_profile)
+        if self.config.house_profile and hasattr(self.memory_engine, "save_house_profile"):
+            await self.memory_engine.save_house_profile("default", self.config.house_profile)
+
+        soc_eid = (
+            (self.config.house_profile.get("house") or {})
+            .get("energy_system", {})
+            .get("key_entities", {})
+            .get("battery_soc")
+        )
+        self.event_engine.set_battery_soc_entity(soc_eid)
+
         self.action_gateway._policy = PolicyEngine(
             self.config.policies,
             energy_limits=self.config.settings.get("energy_limits"),
         )
+        llm_cfg = self.config.settings.get("llm") or {}
+        if hasattr(self.ai_brain, "reload_pool_config"):
+            self.ai_brain.reload_pool_config(llm_cfg.get("ninerouter_pool"))
+
         notif_cfg = self.config.settings.get("notifications") or {}
         if self.notifier is not None:
             self.notifier.domain = str(notif_cfg.get("domain", self.notifier.domain))
             self.notifier.service = str(notif_cfg.get("service", self.notifier.service))
+            if "notify_on_action" in notif_cfg:
+                self.notifier.notify_on_action = bool(notif_cfg["notify_on_action"])
+            if "notify_on_anomaly" in notif_cfg:
+                self.notifier.notify_on_anomaly = bool(notif_cfg["notify_on_anomaly"])
+            if "notify_on_startup" in notif_cfg:
+                self.notifier.notify_on_startup = bool(notif_cfg["notify_on_startup"])
+            if "dedup_sec" in notif_cfg:
+                self.notifier._dedup_sec = float(notif_cfg["dedup_sec"])
+
         self.utilities.reload_config(self.config.settings.get("butler_utilities"))
-        await self.utilities.load_persisted_state()
+        await self.utilities.load_persisted_state(
+            restore_feature_toggles=not sync_feature_toggles_from_settings
+        )
+        if sync_feature_toggles_from_settings:
+            await self.utilities._persist_feature_toggles()
         logger.info("Hot-reloaded house_profile, settings, and policies from %s", cfg_dir)
 
     async def start(self) -> None:
@@ -116,6 +217,7 @@ class Supervisor:
         await self.memory_engine.initialize()
         if self.config.house_profile:
             await self.memory_engine.save_house_profile("default", self.config.house_profile)
+        await self.restore_runtime_overrides()
         await self.utilities.load_persisted_state()
         self.action_gateway.attach_memory(self.memory_engine)
         if self.notifier is not None:
@@ -173,10 +275,14 @@ class Supervisor:
         if entity_id.startswith("fan."):
             new_pct = (state_obj.get("attributes") or {}).get("percentage")
             old_pct = (prev_obj.get("attributes") or {}).get("percentage") if prev_obj else None
+            try:
+                new_pct_val = float(new_pct) if new_pct is not None else None
+            except (TypeError, ValueError):
+                new_pct_val = None
             if (
                 new_state == "on"
-                and new_pct is not None
-                and float(new_pct) > 0
+                and new_pct_val is not None
+                and new_pct_val > 0
                 and old_pct is not None
                 and str(new_pct) != str(old_pct)
             ):
@@ -292,23 +398,11 @@ class Supervisor:
         deterrent_light = cam_info.get("deterrent_light")
         is_public_sidewalk = bool(cam_info.get("is_public_sidewalk", False))
         zone_desc = cam_info.get("zone_desc", camera_key)
+        area_name = str(cam_info.get("label") or CAMERA_LABELS.get(camera_key) or camera_key.replace("_", " ").title())
         min_conf = float(vis_cfg.get("min_confidence", 0.82))
         night_start = int(vis_cfg.get("night_start_hour", 21))
         night_end = int(vis_cfg.get("night_end_hour", 6))
         daytime_quiet = bool(vis_cfg.get("daytime_quiet_when_family_home", True))
-
-        # Capture ONE authoritative snapshot file and analyze THAT exact JPEG (never mix stale Frigate images!)
-        images: list[bytes] = []
-        captured_photo_path: str | None = None
-        try:
-            jpg_bytes, captured_photo_path = await self.ha_rest.capture_and_fetch_snapshot(cam_entity, camera_key)
-            images.append(jpg_bytes)
-        except Exception as exc:
-            logger.warning("capture_and_fetch_snapshot failed for %s, falling back to camera_proxy: %s", cam_entity, exc)
-            try:
-                images.append(await self.ha_rest.get_camera_snapshot(cam_entity))
-            except Exception as exc2:
-                logger.warning("Failed to fetch camera snapshot for %s: %s", cam_entity, exc2)
 
         snap = self.context_engine.build_snapshot()
         family_home = [
@@ -321,6 +415,7 @@ class Supervisor:
         is_night = local_hour >= night_start or local_hour < night_end
 
         # During daytime when family is home (and NOT in Away Mode), skip routine public sidewalk triggers
+        # BEFORE capturing snapshots so we avoid pointless disk writes & HTTP calls under _eval_lock.
         if (
             daytime_quiet
             and is_public_sidewalk
@@ -347,6 +442,20 @@ class Supervisor:
                 "actions": [],
             }
 
+        # Capture ONE authoritative snapshot file and analyze THAT exact JPEG (never mix stale Frigate images!)
+        images: list[bytes] = []
+        captured_photo_path: str | None = None
+        try:
+            jpg_bytes, captured_photo_path = await self.ha_rest.capture_and_fetch_snapshot(cam_entity, camera_key)
+            images.append(jpg_bytes)
+        except Exception as exc:
+            logger.warning("capture_and_fetch_snapshot failed for %s, falling back to camera_proxy: %s", cam_entity, exc)
+            try:
+                images.append(await self.ha_rest.get_camera_snapshot(cam_entity))
+            except Exception as exc2:
+                logger.warning("Failed to fetch camera snapshot for %s: %s", cam_entity, exc2)
+
+        house_location = str((self.config.house_profile.get("house") or {}).get("location") or "")
         res = await self.ai_brain.verify_camera_images(
             camera_key=camera_key,
             images_bytes=images,
@@ -356,6 +465,7 @@ class Supervisor:
             family_home=family_home,
             max_width=int(vis_cfg.get("max_image_width", 1024)),
             quality=int(vis_cfg.get("jpeg_quality", 82)),
+            location=house_location,
         )
         should_alert = res.should_alert(min_confidence=min_conf)
 
@@ -363,7 +473,7 @@ class Supervisor:
             {
                 "manager": "security_vision",
                 "summary": (
-                    f"[{camera_key}] {'KHẢ NGHI' if should_alert else 'Bình thường/Chặn báo giả'} "
+                    f"[{area_name}] {'KHẢ NGHI' if should_alert else 'Bình thường/Chặn báo giả'} "
                     f"(người={res.has_real_person}, khả_nghi={res.suspicious}, conf={res.confidence:.2f}): "
                     f"{res.activity or res.reason}"
                 ),
@@ -376,7 +486,6 @@ class Supervisor:
         actions_executed: list[dict[str, Any]] = []
         zalo_sent = False
         if should_alert and trigger_alert:
-            area_name = CAMERA_LABELS.get(camera_key, camera_key)
             caption = (
                 f"🚨 Quản gia báo động an ninh — {area_name}\n"
                 f"Dạ em quan sát thấy có người khả nghi ở khu vực {area_name.lower()} "
@@ -391,6 +500,7 @@ class Supervisor:
                     camera_key,
                     caption,
                     existing_photo_path=captured_photo_path,
+                    camera_label=area_name,
                 )
 
             # Turn on deterrent light ONLY at night and auto-off after 5 minutes

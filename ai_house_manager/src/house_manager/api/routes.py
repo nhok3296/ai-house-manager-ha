@@ -129,6 +129,7 @@ async def gui_meta(request: Request) -> dict[str, Any]:
         "is_ha_addon": sup.config.is_ha_addon,
         "house_name": str(house_cfg.get("name") or "Ngôi nhà thông minh"),
         "energy_system": house_cfg.get("energy_system") or {},
+        "energy_limits": sup.config.settings.get("energy_limits") or {},
         "autostart": autostart_on,
         "start_minimized": minimized_on,
         "zalo_enabled": sup.notifier.enabled if sup.notifier is not None else False,
@@ -239,10 +240,15 @@ async def set_mode(body: ModeSwitchRequest, request: Request) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if body.persist:
-        try:
-            update_env_key(sup.config.base_dir / ".env", "ORCHESTRATOR_MODE", body.mode)
-        except Exception:
-            pass
+        await sup.persist_runtime_override(
+            "mode",
+            {"value": sup.current_mode, "env_baseline": sup.config.mode},
+        )
+        if not sup.config.is_ha_addon:
+            try:
+                update_env_key(sup.config.base_dir / ".env", "ORCHESTRATOR_MODE", body.mode)
+            except Exception:
+                pass
     return {"mode": sup.current_mode}
 
 
@@ -321,19 +327,29 @@ async def switch_model(body: ModelSwitchRequest, request: Request) -> dict[str, 
         raise HTTPException(status_code=400, detail="Provider phải là '9router', 'ollama' hoặc 'openai'")
     sup.ai_brain.switch_model(prov, body.model, fallback_provider=body.fallback_provider)
     if body.persist:
-        try:
-            env_file = sup.config.base_dir / ".env"
-            update_env_key(env_file, "LLM_PROVIDER", prov)
-            if body.fallback_provider is not None:
-                update_env_key(env_file, "LLM_FALLBACK_PROVIDER", body.fallback_provider)
-            if prov == "9router":
-                update_env_key(env_file, "NINEROUTER_MODEL", body.model)
-            elif prov == "ollama":
-                update_env_key(env_file, "OLLAMA_MODEL", body.model)
-            else:
-                update_env_key(env_file, "OPENAI_MODEL", body.model)
-        except Exception:
-            pass
+        await sup.persist_runtime_override(
+            "llm",
+            {
+                "provider": prov,
+                "model": body.model,
+                "fallback_provider": sup.ai_brain.fallback_provider,
+                "env_baseline": sup._env_llm_baseline(),
+            },
+        )
+        if not sup.config.is_ha_addon:
+            try:
+                env_file = sup.config.base_dir / ".env"
+                update_env_key(env_file, "LLM_PROVIDER", prov)
+                if body.fallback_provider is not None:
+                    update_env_key(env_file, "LLM_FALLBACK_PROVIDER", body.fallback_provider)
+                if prov == "9router":
+                    update_env_key(env_file, "NINEROUTER_MODEL", body.model)
+                elif prov == "ollama":
+                    update_env_key(env_file, "OLLAMA_MODEL", body.model)
+                else:
+                    update_env_key(env_file, "OPENAI_MODEL", body.model)
+            except Exception:
+                pass
     return sup.ai_brain.get_status()
 
 
@@ -343,6 +359,10 @@ async def toggle_zalo(body: ZaloToggleRequest, request: Request) -> dict[str, An
     if sup.notifier is None:
         raise HTTPException(status_code=503, detail="Notifier chưa được khởi tạo")
     sup.notifier.enabled = body.enabled
+    await sup.persist_runtime_override(
+        "zalo_enabled",
+        {"value": sup.notifier.enabled, "env_baseline": sup._env_zalo_baseline()},
+    )
     return {"zalo_enabled": sup.notifier.enabled}
 
 
@@ -481,7 +501,32 @@ def _discover_ha_entities(states: dict[str, dict[str, Any]]) -> dict[str, list[d
         elif domain == "sensor":
             if any(k in el for k in ("rain", "mua")) or dc == "precipitation":
                 buckets["rain_sensors"].append(item)
-            if any(k in el for k in ("inverter", "battery", "soc", "pv", "solar", "grid", "load")) or dc in ("power", "energy", "battery"):
+            non_ess_battery = any(
+                k in el
+                for k in (
+                    "phone",
+                    "iphone",
+                    "android",
+                    "watch",
+                    "door",
+                    "cua_",
+                    "contact",
+                    "motion",
+                    "presence",
+                    "occupancy",
+                    "button",
+                    "remote",
+                    "lock",
+                    "vacuum",
+                    "robot",
+                    "temp",
+                    "humid",
+                )
+            )
+            is_ess_sensor = any(k in el for k in ("inverter", "pv", "solar", "grid", "load", "ess", "bms", "soc"))
+            if is_ess_sensor or (dc in ("power", "energy") and not non_ess_battery) or (
+                dc == "battery" and not non_ess_battery and any(k in el for k in ("inverter", "solar", "ess", "ups", "bms", "hybrid", "pack"))
+            ):
                 buckets["energy_sensors"].append(item)
     return buckets
 
@@ -540,7 +585,7 @@ async def setup_save_config(body: HouseSetupSaveRequest, request: Request) -> di
         )
         saved_files.append("policies.yaml")
 
-    await sup.reload_house_config()
+    await sup.reload_house_config(sync_feature_toggles_from_settings=(body.settings is not None))
     return {
         "saved": saved_files,
         "utilities_status": sup.utilities.get_status(),
@@ -588,7 +633,7 @@ async def setup_auto_generate(request: Request) -> dict[str, Any]:
             "sensors": [],
         }
 
-    # Auto-detect energy sensors if present
+    # Auto-detect energy sensors if present (strictly ESS/inverter/solar; never phone/door batteries)
     def _find_energy(*keywords: str) -> str:
         for e in disc["energy_sensors"]:
             el = e["entity_id"].lower()
@@ -596,10 +641,17 @@ async def setup_auto_generate(request: Request) -> dict[str, Any]:
                 return e["entity_id"]
         return ""
 
+    battery_soc_eid = (
+        _find_energy("battery", "soc")
+        or _find_energy("inverter", "battery")
+        or _find_energy("solar", "battery")
+        or _find_energy("ess", "battery")
+        or _find_energy("bms", "soc")
+    )
     energy_keys = {
-        "pv_total_power": _find_energy("pv", "power"),
+        "pv_total_power": _find_energy("pv", "power") or _find_energy("solar", "power"),
         "load_power": _find_energy("load", "power"),
-        "battery_soc": _find_energy("battery") if not _find_energy("battery", "soc") else _find_energy("battery", "soc"),
+        "battery_soc": battery_soc_eid,
         "battery_power": _find_energy("battery", "power"),
         "today_pv": _find_energy("today", "production") or _find_energy("today", "pv"),
         "today_load": _find_energy("today", "load"),

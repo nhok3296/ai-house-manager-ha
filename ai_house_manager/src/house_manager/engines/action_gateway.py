@@ -365,18 +365,28 @@ class ActionGateway:
             return False, last_state
 
         expected = action.expected_state or self._infer_expected_state(action)
+        # Motorized covers take 10-25s to travel; accept transitional 'opening'/'closing' states as verified
+        acceptable_states: set[str] | None = None
+        if action.domain == "cover" and action.service == "open_cover":
+            acceptable_states = {"open", "opening"}
+        elif action.domain == "cover" and action.service == "close_cover":
+            acceptable_states = {"closed", "closing"}
+
         while time.time() <= deadline:
             try:
                 st = await self._ha.get_state(action.entity_id)
                 await self._context.update_state(action.entity_id, st)
                 last_state = st.get("state")
-                if expected is None or last_state == expected:
+                if acceptable_states is not None:
+                    if last_state in acceptable_states:
+                        return True, last_state
+                elif expected is None or last_state == expected:
                     return True, last_state
             except Exception as exc:
                 logger.debug("Verify poll error for %s: %s", action.entity_id, exc)
             await asyncio.sleep(self._verify_poll)
 
-        return (expected is None), last_state
+        return (expected is None and acceptable_states is None), last_state
 
     @staticmethod
     def _format_exc(exc: Exception) -> str:
@@ -395,14 +405,21 @@ class ActionGateway:
         if action.domain == "climate" and action.service == "set_temperature":
             temp = (state_obj.get("attributes") or {}).get("temperature")
             if temp is not None:
-                return f"{float(temp):.1f}°C"
+                try:
+                    return f"{float(temp):.1f}°C"
+                except (TypeError, ValueError):
+                    pass
         if action.domain == "fan" and action.service == "set_percentage":
             attrs = state_obj.get("attributes") or {}
             pct = attrs.get("percentage")
             if pct is not None:
-                step = float(attrs.get("percentage_step") or 16.6667)
-                lvl = int(round(float(pct) / step))
-                return f"mức {lvl} ({int(round(float(pct)))}%)"
+                try:
+                    pct_f = float(pct)
+                    step = float(attrs.get("percentage_step") or 16.6667)
+                    lvl = int(round(pct_f / step)) if step > 0 else 0
+                    return f"mức {lvl} ({int(round(pct_f))}%)"
+                except (TypeError, ValueError):
+                    pass
         return state_obj.get("state")
 
     @staticmethod
