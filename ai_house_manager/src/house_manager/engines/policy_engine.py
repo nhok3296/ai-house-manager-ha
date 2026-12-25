@@ -1,0 +1,378 @@
+"""Policy & Safety Engine: mandatory gatekeeper between AI and Home Assistant."""
+
+from __future__ import annotations
+
+import fnmatch
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ProposedAction:
+    """An action proposed by an AI manager."""
+
+    domain: str
+    service: str
+    entity_id: str | None = None
+    data: dict[str, Any] = field(default_factory=dict)
+    reason: str = ""
+    manager: str = "unknown"
+    expected_state: str | None = None
+
+    @property
+    def full_service(self) -> str:
+        return f"{self.domain}.{self.service}"
+
+
+@dataclass
+class PolicyDecision:
+    """Result of policy validation."""
+
+    allowed: bool
+    reason: str
+    action: ProposedAction
+
+
+class PolicyEngine:
+    """Validates every proposed action against safety invariants, mode permissions, and limits."""
+
+    def __init__(self, policies: dict[str, Any], energy_limits: dict[str, Any] | None = None) -> None:
+        self._policies = policies
+        self._energy_limits = energy_limits or {}
+        self._cooldowns: dict[tuple[str, str], float] = {}
+
+    def update_policies(self, policies: dict[str, Any]) -> None:
+        self._policies = policies
+
+    def validate_plan(
+        self,
+        actions: list[ProposedAction],
+        mode: str,
+        context_snapshot: dict[str, Any] | None = None,
+    ) -> list[PolicyDecision]:
+        limits = self._policies.get("limits", {})
+        max_actions = int(limits.get("max_actions_per_plan", 5))
+        decisions: list[PolicyDecision] = []
+
+        for idx, action in enumerate(actions):
+            if idx >= max_actions:
+                decisions.append(
+                    PolicyDecision(
+                        allowed=False,
+                        reason=f"Vượt quá giới hạn số hành động trong 1 kế hoạch ({max_actions})",
+                        action=action,
+                    )
+                )
+                continue
+            decisions.append(self.validate_action(action, mode=mode, context_snapshot=context_snapshot))
+        return decisions
+
+    def validate_action(
+        self,
+        action: ProposedAction,
+        mode: str,
+        context_snapshot: dict[str, Any] | None = None,
+    ) -> PolicyDecision:
+        domain = action.domain.strip().lower()
+        service = action.service.strip().lower()
+        full_service = f"{domain}.{service}"
+        entity_id = (action.entity_id or "").strip()
+
+        invariants = self._policies.get("safety_invariants", {})
+        forbidden_domains = {d.lower() for d in invariants.get("forbidden_domains", [])}
+        forbidden_services = {s.lower() for s in invariants.get("forbidden_services", [])}
+        protected_patterns = invariants.get("protected_entity_patterns", [])
+
+        # 1. Hard safety invariants (cannot be bypassed in any mode)
+        if domain in forbidden_domains:
+            return PolicyDecision(False, f"Domain bị cấm tuyệt đối: {domain}", action)
+
+        if full_service in forbidden_services:
+            return PolicyDecision(False, f"Dịch vụ bị cấm tuyệt đối: {full_service}", action)
+
+        if entity_id:
+            for pattern in protected_patterns:
+                if fnmatch.fnmatch(entity_id.lower(), pattern.lower()):
+                    return PolicyDecision(
+                        False,
+                        f"Entity được bảo vệ an toàn ({pattern}): {entity_id}",
+                        action,
+                    )
+
+        # 2. Mode permissions
+        mode_cfg = self._policies.get("modes", {}).get(mode)
+        if not mode_cfg:
+            return PolicyDecision(False, f"Chế độ vận hành không hợp lệ: {mode}", action)
+
+        if not mode_cfg.get("allow_control", False):
+            return PolicyDecision(False, f"Chế độ '{mode}' chỉ cho phép đọc, cấm điều khiển", action)
+
+        allowed_domains = {d.lower() for d in mode_cfg.get("allowed_domains", [])}
+        allowed_services = {s.lower() for s in mode_cfg.get("allowed_services", [])}
+
+        if domain not in allowed_domains:
+            return PolicyDecision(False, f"Domain '{domain}' chưa được cấp quyền ở chế độ '{mode}'", action)
+
+        if full_service not in allowed_services:
+            return PolicyDecision(
+                False,
+                f"Dịch vụ '{full_service}' chưa được cấp quyền ở chế độ '{mode}'",
+                action,
+            )
+
+        # 3. Whitelist check for switch / script / notify
+        approved = self._policies.get("approved_entities", {})
+        if domain == "switch":
+            approved_switches = set(approved.get("switches", []))
+            if entity_id not in approved_switches:
+                return PolicyDecision(False, f"Switch '{entity_id}' chưa nằm trong danh sách phê duyệt", action)
+        if domain == "script":
+            approved_scripts = set(approved.get("scripts", []))
+            if entity_id not in approved_scripts:
+                return PolicyDecision(False, f"Script '{entity_id}' chưa nằm trong danh sách phê duyệt", action)
+        if domain == "notify" and service == "send_message" and not entity_id:
+            return PolicyDecision(
+                False,
+                "notify.send_message thiếu entity_id (hãy dùng zalo_bot.send_message)",
+                action,
+            )
+
+        # 3a. Hard power-state guard BEFORE idempotency: never adjust setpoint/speed on OFF AC or OFF fan
+        if context_snapshot and entity_id:
+            if domain == "climate" and service == "set_temperature":
+                units = (context_snapshot.get("climate_details") or {}).get("units") or []
+                cur_unit = next((u for u in units if u.get("entity_id") == entity_id), None)
+                if cur_unit and str(cur_unit.get("hvac_mode", "")).lower() in ("off", "unavailable", "unknown"):
+                    return PolicyDecision(
+                        False,
+                        f"Từ chối chỉnh nhiệt độ vì điều hòa {entity_id} đang tắt ({cur_unit.get('hvac_mode')})",
+                        action,
+                    )
+            if domain == "fan" and service == "set_percentage":
+                fans = context_snapshot.get("fan_details") or []
+                cur_fan = next((f for f in fans if f.get("entity_id") == entity_id), None)
+                if cur_fan and str(cur_fan.get("state", "")).lower() != "on":
+                    return PolicyDecision(
+                        False,
+                        f"Từ chối chỉnh tốc độ vì quạt {entity_id} đang tắt ({cur_fan.get('state')})",
+                        action,
+                    )
+
+        # 3b. Idempotency / No-op guard: skip redundant actions when entity is already in desired state
+        if context_snapshot and entity_id:
+            noop_reason = self._check_already_in_desired_state(action, context_snapshot)
+            if noop_reason:
+                return PolicyDecision(False, noop_reason, action)
+
+        # 4. Device parameter limits
+        limits = self._policies.get("limits", {})
+        if domain == "climate":
+            climate_lim = limits.get("climate", {})
+            if context_snapshot and service == "set_temperature" and entity_id:
+                protected_acs = set(context_snapshot.get("climate_user_override_protected") or [])
+                if entity_id in protected_acs:
+                    return PolicyDecision(
+                        False,
+                        f"Tôn trọng chỉnh tay của người dùng trên {entity_id}, tạm không đổi nhiệt độ",
+                        action,
+                    )
+            if "temperature" in action.data:
+                try:
+                    temp = float(action.data["temperature"])
+                except (TypeError, ValueError):
+                    return PolicyDecision(False, "Nhiệt độ điều hòa không hợp lệ", action)
+                # Auto-snap temperature to the AC's real hardware temp_step (0.5 vs 1.0)
+                if context_snapshot and entity_id:
+                    units = (context_snapshot.get("climate_details") or {}).get("units") or []
+                    cur_unit = next((u for u in units if u.get("entity_id") == entity_id), None)
+                    if cur_unit and cur_unit.get("temp_step"):
+                        try:
+                            step = float(cur_unit["temp_step"])
+                            if step > 0:
+                                temp = round(round(temp / step) * step, 1)
+                                action.data["temperature"] = temp
+                        except (TypeError, ValueError):
+                            pass
+                min_t = float(climate_lim.get("min_temp_c", 23))
+                max_t = float(climate_lim.get("max_temp_c", 30))
+                if not (min_t <= temp <= max_t):
+                    return PolicyDecision(
+                        False,
+                        f"Nhiệt độ {temp}°C ngoài giới hạn an toàn [{min_t}, {max_t}]",
+                        action,
+                    )
+                # Prevent jarring temperature jumps (> max_step_change_c in a single adjustment) and post-snap no-ops
+                if context_snapshot and entity_id:
+                    max_step = float(climate_lim.get("max_step_change_c", 1.5))
+                    units = (context_snapshot.get("climate_details") or {}).get("units") or []
+                    cur_unit = next((u for u in units if u.get("entity_id") == entity_id), None)
+                    if cur_unit and cur_unit.get("setpoint") is not None:
+                        try:
+                            cur_sp = float(cur_unit["setpoint"])
+                            if abs(temp - cur_sp) < 0.1:
+                                return PolicyDecision(
+                                    False,
+                                    f"Bỏ qua lệnh trùng sau khi làm tròn bước nhiệt: {entity_id} đã ở {cur_sp}°C",
+                                    action,
+                                )
+                            if abs(temp - cur_sp) > max_step:
+                                return PolicyDecision(
+                                    False,
+                                    f"Bước chỉnh nhiệt độ quá lớn ({cur_sp}°C → {temp}°C, tối đa ±{max_step}°C/lần)",
+                                    action,
+                                )
+                        except (TypeError, ValueError):
+                            pass
+            if "hvac_mode" in action.data:
+                allowed_modes = set(climate_lim.get("allowed_hvac_modes", ["off", "cool", "dry", "fan_only"]))
+                if action.data["hvac_mode"] not in allowed_modes:
+                    return PolicyDecision(False, f"HVAC mode không hợp lệ: {action.data['hvac_mode']}", action)
+
+        if domain == "fan":
+            fan_lim = limits.get("fan", {})
+            if context_snapshot and service == "set_percentage" and entity_id:
+                protected_fans = set(context_snapshot.get("fan_user_override_protected") or [])
+                if entity_id in protected_fans:
+                    return PolicyDecision(
+                        False,
+                        f"Tôn trọng chỉnh tay tốc độ quạt của người dùng trên {entity_id}",
+                        action,
+                    )
+            if "percentage" in action.data:
+                try:
+                    pct = int(action.data["percentage"])
+                except (TypeError, ValueError):
+                    return PolicyDecision(False, "Tốc độ quạt không hợp lệ", action)
+                if not (int(fan_lim.get("min_percentage", 0)) <= pct <= int(fan_lim.get("max_percentage", 100))):
+                    return PolicyDecision(False, f"Tốc độ quạt {pct}% ngoài giới hạn [0, 100]", action)
+                if context_snapshot and entity_id:
+                    max_step_pct = int(fan_lim.get("max_step_change_pct", 35))
+                    fans = context_snapshot.get("fan_details") or []
+                    cur_fan = next((f for f in fans if f.get("entity_id") == entity_id), None)
+                    if cur_fan and cur_fan.get("state") == "on" and cur_fan.get("percentage") is not None:
+                        try:
+                            cur_pct = float(cur_fan["percentage"])
+                            if abs(pct - cur_pct) > max_step_pct:
+                                return PolicyDecision(
+                                    False,
+                                    f"Bước chỉnh tốc độ quạt quá lớn ({int(cur_pct)}% → {pct}%, tối đa ±{max_step_pct}%/lần)",
+                                    action,
+                                )
+                        except (TypeError, ValueError):
+                            pass
+
+        # 5. Energy & Off-grid protection when turning ON heavy loads
+        if context_snapshot and service == "turn_on" and domain in ("climate", "switch"):
+            if self._is_energy_stressed(context_snapshot):
+                return PolicyDecision(
+                    False,
+                    "Từ chối bật tải lớn vì hệ thống năng lượng đang thiếu hụt hoặc off-grid",
+                    action,
+                )
+
+        # 6. Anti-repeat cooldown (longer cooldown for climate.set_temperature & fan.set_percentage)
+        cooldown_sec = float(limits.get("action_cooldown_sec", 120))
+        if domain == "climate" and service == "set_temperature":
+            cooldown_sec = float(limits.get("climate", {}).get("temp_adjust_cooldown_sec", 600))
+        elif domain == "fan" and service == "set_percentage":
+            cooldown_sec = float(limits.get("fan", {}).get("speed_adjust_cooldown_sec", 300))
+        if entity_id:
+            key = (entity_id, full_service)
+            last_ts = self._cooldowns.get(key)
+            if last_ts is not None and (time.time() - last_ts) < cooldown_sec:
+                remaining = int(cooldown_sec - (time.time() - last_ts))
+                return PolicyDecision(
+                    False,
+                    f"Chống lặp hành động: {entity_id} đang trong thời gian chờ ({remaining}s)",
+                    action,
+                )
+
+        return PolicyDecision(True, "Hợp lệ theo PolicyEngine", action)
+
+    def mark_executed(self, action: ProposedAction) -> None:
+        if action.entity_id:
+            self._cooldowns[(action.entity_id, action.full_service)] = time.time()
+
+    def clear_cooldown(self, entity_id: str) -> None:
+        keys = [k for k in self._cooldowns if k[0] == entity_id]
+        for k in keys:
+            self._cooldowns.pop(k, None)
+
+    def _check_already_in_desired_state(
+        self,
+        action: ProposedAction,
+        snapshot: dict[str, Any],
+    ) -> str | None:
+        """Prevent redundant no-op calls like turn_on when already on or close_cover when already closed."""
+        eid = action.entity_id
+        if not eid:
+            return None
+        domain = action.domain.lower()
+        service = action.service.lower()
+
+        cur_state: str | None = None
+        devices = snapshot.get("devices") or {}
+        for group_key in ("lights", "fans", "climates", "covers"):
+            for item in devices.get(group_key) or []:
+                if item.get("entity_id") == eid:
+                    cur_state = str(item.get("state", "")).lower()
+                    break
+            if cur_state is not None:
+                break
+
+        if cur_state is None:
+            for item in snapshot.get("active_devices") or []:
+                if item.get("entity_id") == eid:
+                    cur_state = str(item.get("state", "")).lower()
+                    break
+
+        if cur_state is not None:
+            if service == "turn_on" and cur_state == "on":
+                return f"Bỏ qua lệnh trùng: {eid} đã đang ở trạng thái 'on'"
+            if service == "turn_off" and cur_state == "off":
+                return f"Bỏ qua lệnh trùng: {eid} đã đang ở trạng thái 'off'"
+            if service == "open_cover" and cur_state in ("open", "opening"):
+                return f"Bỏ qua lệnh trùng: {eid} đã đang mở ('{cur_state}')"
+            if service == "close_cover" and cur_state in ("closed", "closing"):
+                return f"Bỏ qua lệnh trùng: {eid} đã đang đóng ('{cur_state}')"
+
+        if domain == "climate" and service == "set_temperature" and "temperature" in action.data:
+            units = (snapshot.get("climate_details") or {}).get("units") or []
+            cur_unit = next((u for u in units if u.get("entity_id") == eid), None)
+            if cur_unit and cur_unit.get("setpoint") is not None:
+                try:
+                    if abs(float(cur_unit["setpoint"]) - float(action.data["temperature"])) < 0.1:
+                        return f"Bỏ qua lệnh trùng: {eid} đã ở mức {cur_unit['setpoint']}°C"
+                except (TypeError, ValueError):
+                    pass
+
+        if domain == "fan" and service == "set_percentage" and "percentage" in action.data:
+            fans = snapshot.get("fan_details") or []
+            cur_fan = next((f for f in fans if f.get("entity_id") == eid), None)
+            if cur_fan and cur_fan.get("state") == "on" and cur_fan.get("percentage") is not None:
+                try:
+                    if abs(float(cur_fan["percentage"]) - float(action.data["percentage"])) <= 8.0:
+                        return f"Bỏ qua lệnh trùng: {eid} đã ở tốc độ ~{int(float(cur_fan['percentage']))}%"
+                except (TypeError, ValueError):
+                    pass
+
+        return None
+
+    def _is_energy_stressed(self, snapshot: dict[str, Any]) -> bool:
+        min_safe_soc = float(self._energy_limits.get("min_safe_soc_pct", 15))
+        for item in snapshot.get("energy", []):
+            eid = str(item.get("entity_id", "")).lower()
+            state = item.get("state")
+            if "offgrid_load_shed" in eid and state == "on":
+                return True
+            if ("soc" in eid or eid == "sensor.inverter_battery") and state not in (None, "unknown", "unavailable"):
+                try:
+                    if float(state) <= min_safe_soc:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        return False

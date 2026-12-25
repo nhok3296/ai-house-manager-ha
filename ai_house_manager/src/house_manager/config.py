@@ -1,0 +1,120 @@
+"""Configuration loader combining .env, HA Add-on Supervisor env, and YAML files."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parents[2]
+
+
+class EnvSettings(BaseSettings):
+    """Environment-backed secrets and runtime overrides."""
+
+    model_config = SettingsConfigDict(
+        env_file=str(BASE_DIR / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    ha_url: str = Field(default="", alias="HA_URL")
+    ha_token: str = Field(default="", alias="HA_TOKEN")
+
+    llm_provider: str = Field(default="9router", alias="LLM_PROVIDER")
+    llm_fallback_provider: str = Field(default="ollama", alias="LLM_FALLBACK_PROVIDER")
+
+    ninerouter_base_url: str = Field(default="http://127.0.0.1:20128/v1", alias="NINEROUTER_BASE_URL")
+    ninerouter_api_key: str = Field(default="", alias="NINEROUTER_API_KEY")
+    ninerouter_model: str = Field(default="", alias="NINEROUTER_MODEL")
+    ninerouter_vision_model: str = Field(default="", alias="NINEROUTER_VISION_MODEL")
+
+    ollama_base_url: str = Field(default="http://127.0.0.1:11434", alias="OLLAMA_BASE_URL")
+    ollama_model: str = Field(default="qwen2.5:7b", alias="OLLAMA_MODEL")
+    ollama_vision_model: str = Field(default="", alias="OLLAMA_VISION_MODEL")
+
+    openai_base_url: str = Field(default="https://api.openai.com/v1", alias="OPENAI_BASE_URL")
+    openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
+    openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")
+
+    app_host: str = Field(default="127.0.0.1", alias="APP_HOST")
+    app_port: int = Field(default=8765, alias="APP_PORT")
+    orchestrator_mode: str = Field(default="readonly", alias="ORCHESTRATOR_MODE")
+    log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+    db_path: str = Field(default="data/house_manager.db", alias="DB_PATH")
+    config_dir: str = Field(default="", alias="CONFIG_DIR")
+    log_dir: str = Field(default="", alias="LOG_DIR")
+    zalo_enabled: str = Field(default="", alias="ZALO_ENABLED")
+
+
+def load_yaml(path: Path) -> dict[str, Any]:
+    """Load a YAML file safely, returning an empty dict if missing."""
+    if not path.exists():
+        return {}
+    with path.open("r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    return data if isinstance(data, dict) else {}
+
+
+class AppConfig:
+    """Unified configuration object for the orchestrator (Windows Desktop & HA Add-on)."""
+
+    def __init__(self, base_dir: Path | None = None) -> None:
+        self.base_dir = base_dir or BASE_DIR
+        self.env = EnvSettings()
+        # Automatic Home Assistant Add-on Supervisor integration when HA_TOKEN is omitted
+        sup_token = os.getenv("SUPERVISOR_TOKEN", "").strip()
+        if sup_token and not self.env.ha_token:
+            self.env.ha_token = sup_token
+        if not self.env.ha_url:
+            self.env.ha_url = "http://supervisor/core" if sup_token else "http://homeassistant.local:8123"
+        if self.env.llm_fallback_provider.strip().lower() in ("none", "off", "false"):
+            self.env.llm_fallback_provider = ""
+
+        cfg_dir = self.config_dir
+        self.settings = load_yaml(cfg_dir / "settings.yaml")
+        self.policies = load_yaml(cfg_dir / "policies.yaml")
+        self.entities = load_yaml(cfg_dir / "entities.yaml")
+        self.house_profile = load_yaml(cfg_dir / "house_profile.yaml")
+
+    @property
+    def is_ha_addon(self) -> bool:
+        return bool(os.getenv("SUPERVISOR_TOKEN") or os.getenv("HA_ADDON"))
+
+    @property
+    def config_dir(self) -> Path:
+        if self.env.config_dir:
+            p = Path(self.env.config_dir)
+            return p if p.is_absolute() else (self.base_dir / p)
+        return self.base_dir / "config"
+
+    @property
+    def log_dir(self) -> Path:
+        if self.env.log_dir:
+            p = Path(self.env.log_dir)
+            return p if p.is_absolute() else (self.base_dir / p)
+        return self.base_dir / "logs"
+
+    @property
+    def db_file(self) -> Path:
+        p = Path(self.env.db_path)
+        return p if p.is_absolute() else (self.base_dir / p)
+
+    @property
+    def mode(self) -> str:
+        return self.env.orchestrator_mode or self.settings.get("app", {}).get("default_mode", "readonly")
+
+    def reload_policies(self) -> None:
+        self.policies = load_yaml(self.config_dir / "policies.yaml")
+
+    def reload_entities(self) -> None:
+        self.entities = load_yaml(self.config_dir / "entities.yaml")

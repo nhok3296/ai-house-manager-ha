@@ -1,0 +1,305 @@
+"""Event Engine: deduplication, noise filtering, grouping, and severity classification."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class NormalizedEvent:
+    """Normalized Home Assistant state_changed event."""
+
+    timestamp: float
+    entity_id: str
+    domain: str
+    old_state: str | None
+    new_state: str | None
+    friendly_name: str
+    severity: str  # critical | important | normal | noise
+    category: str  # energy | security | environment | home | system
+    changed_attributes: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "timestamp": self.timestamp,
+            "entity_id": self.entity_id,
+            "domain": self.domain,
+            "old_state": self.old_state,
+            "new_state": self.new_state,
+            "friendly_name": self.friendly_name,
+            "severity": self.severity,
+            "category": self.category,
+            "changed_attributes": self.changed_attributes,
+        }
+
+
+BatchCallback = Callable[[list[NormalizedEvent]], Awaitable[None]]
+
+
+class EventEngine:
+    """Processes raw HA events, suppresses noise/duplicates, and batches important events."""
+
+    def __init__(
+        self,
+        dedup_window_sec: float = 5.0,
+        batch_window_sec: float = 4.0,
+        max_recent_events: int = 200,
+        important_domains: list[str] | None = None,
+        ignored_attributes: list[str] | None = None,
+    ) -> None:
+        self._dedup_window_sec = dedup_window_sec
+        self._batch_window_sec = batch_window_sec
+        self._important_domains = set(
+            important_domains
+            or ["binary_sensor", "lock", "alarm_control_panel", "climate", "cover", "person", "camera"]
+        )
+        self._ignored_attributes = set(
+            ignored_attributes or ["last_seen", "linkquality", "update_available"]
+        )
+
+        self._recent_events: deque[NormalizedEvent] = deque(maxlen=max_recent_events)
+        self._last_seen_fingerprints: dict[tuple[str, str | None], float] = {}
+        self._last_wakeup_by_entity: dict[str, float] = {}
+        self._entity_wakeup_cooldown_sec: float = 180.0
+        self._pending_batch: list[NormalizedEvent] = []
+        self._batch_task: asyncio.Task[None] | None = None
+        self._batch_callbacks: list[BatchCallback] = []
+        self._state_listeners: list[Callable[[str, dict[str, Any]], Awaitable[None]]] = []
+
+        self.stats = {
+            "received": 0,
+            "deduplicated": 0,
+            "noise_dropped": 0,
+            "important_queued": 0,
+            "batches_dispatched": 0,
+        }
+
+    def on_batch(self, callback: BatchCallback) -> None:
+        self._batch_callbacks.append(callback)
+
+    def on_state_update(self, callback: Callable[[str, dict[str, Any]], Awaitable[None]]) -> None:
+        self._state_listeners.append(callback)
+
+    def get_recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        items = list(self._recent_events)[-limit:]
+        return [e.to_dict() for e in reversed(items)]
+
+    async def process_raw_event(self, ha_event: dict[str, Any]) -> NormalizedEvent | None:
+        """Process a raw HA WebSocket event payload."""
+        self.stats["received"] += 1
+        if ha_event.get("event_type") != "state_changed":
+            return None
+
+        data = ha_event.get("data") or {}
+        entity_id = data.get("entity_id")
+        new_state_obj = data.get("new_state")
+        old_state_obj = data.get("old_state")
+
+        if not entity_id or not isinstance(new_state_obj, dict):
+            return None
+
+        # Always update Context Engine with the latest raw state
+        for listener in self._state_listeners:
+            await listener(entity_id, new_state_obj)
+
+        new_val = new_state_obj.get("state")
+        old_val = old_state_obj.get("state") if isinstance(old_state_obj, dict) else None
+        attrs_new = new_state_obj.get("attributes") or {}
+        attrs_old = (old_state_obj.get("attributes") or {}) if isinstance(old_state_obj, dict) else {}
+
+        # Compute meaningful attribute diffs
+        changed_attrs = {
+            k: v
+            for k, v in attrs_new.items()
+            if k not in self._ignored_attributes and attrs_old.get(k) != v
+        }
+
+        # Drop pure noise (same state and only ignored attributes changed)
+        if new_val == old_val and not changed_attrs:
+            self.stats["noise_dropped"] += 1
+            return None
+
+        # Ignore transient unavailable/unknown disconnects on non-critical sensors (e.g. online rain APIs)
+        eid_lower = entity_id.lower()
+        is_cam_server_health = "camera_server" in eid_lower and not any(
+            k in eid_lower for k in ("occupancy", "motion", "person", "car", "motorcycle", "dog", "cat", "detected")
+        )
+        is_critical_infra = is_cam_server_health or "offgrid_load_shed" in eid_lower
+        if not is_critical_infra and (
+            new_val in ("unavailable", "unknown", None)
+            or old_val in ("unavailable", "unknown", None)
+        ):
+            self.stats["noise_dropped"] += 1
+            return None
+
+        now = time.time()
+        fingerprint = (entity_id, str(new_val))
+        last_ts = self._last_seen_fingerprints.get(fingerprint)
+        if last_ts is not None and (now - last_ts) < self._dedup_window_sec and new_val == old_val:
+            self.stats["deduplicated"] += 1
+            return None
+        self._last_seen_fingerprints[fingerprint] = now
+
+        domain = entity_id.split(".", 1)[0]
+        friendly_name = str(attrs_new.get("friendly_name") or entity_id)
+        category = self._classify_category(entity_id, domain, attrs_new)
+        severity = self._classify_severity(entity_id, domain, old_val, new_val, attrs_new, category)
+
+        event = NormalizedEvent(
+            timestamp=now,
+            entity_id=entity_id,
+            domain=domain,
+            old_state=old_val,
+            new_state=new_val,
+            friendly_name=friendly_name,
+            severity=severity,
+            category=category,
+            changed_attributes=changed_attrs if new_val == old_val else {},
+        )
+
+        if severity != "noise":
+            self._recent_events.append(event)
+
+        if severity == "critical":
+            self.stats["important_queued"] += 1
+            await self._enqueue_for_batch(event)
+        elif severity == "important":
+            # Prevent flapping entities (e.g. phone GPS/Wi-Fi tracker) from spamming LLM wakeups
+            last_wake = self._last_wakeup_by_entity.get(entity_id, 0.0)
+            if (now - last_wake) >= self._entity_wakeup_cooldown_sec:
+                self._last_wakeup_by_entity[entity_id] = now
+                self.stats["important_queued"] += 1
+                await self._enqueue_for_batch(event)
+            else:
+                self.stats["deduplicated"] += 1
+
+        return event
+
+    def _classify_category(self, entity_id: str, domain: str, attrs: dict[str, Any]) -> str:
+        eid = entity_id.lower()
+        dc = str(attrs.get("device_class") or "").lower()
+        # Room presence sensors, fridge door, and person trackers belong to home comfort
+        if domain == "person" or eid.startswith("binary_sensor.cd_") or "tu_lanh" in eid or "fridge" in eid:
+            return "home"
+        if any(k in eid for k in ("inverter", "pv", "battery", "soc", "grid", "solar", "power", "energy")):
+            return "energy"
+        if domain in ("camera", "lock", "alarm_control_panel") or any(
+            k in eid
+            for k in (
+                "frigate",
+                "cua_",
+                "door",
+                "tamper",
+                "camera_server",
+                "_person_occupancy",
+                "_all_occupancy",
+                "_car_occupancy",
+                "_motorcycle_occupancy",
+            )
+        ):
+            return "security"
+        if domain == "weather" or dc in ("temperature", "humidity", "moisture", "illuminance") or any(
+            k in eid for k in ("mua", "rain", "flood", "river", "nuocnong", "bom", "temp", "humidity")
+        ):
+            return "environment"
+        if domain in ("light", "fan", "climate", "cover", "switch", "media_player"):
+            return "home"
+        return "system"
+
+    def _classify_severity(
+        self,
+        entity_id: str,
+        domain: str,
+        old_val: str | None,
+        new_val: str | None,
+        attrs: dict[str, Any],
+        category: str,
+    ) -> str:
+        if new_val == old_val:
+            return "noise"
+
+        eid = entity_id.lower()
+
+        # Diagnostic availability flags, static number settings, or brief fridge door opens should never wake AI
+        if (
+            eid.endswith("_data_available")
+            or "tu_lanh" in eid
+            or "fridge" in eid
+            or domain in ("number", "input_number", "select", "update")
+        ):
+            return "normal"
+
+        # Critical triggers (exact matches to prevent false positives)
+        if "offgrid_load_shed" in eid and new_val == "on":
+            return "critical"
+        if "camera_server" in eid and not any(
+            k in eid for k in ("occupancy", "motion", "person", "car", "motorcycle", "dog", "cat", "detected")
+        ) and new_val == "off":
+            return "critical"
+        if domain == "lock" and new_val in ("unlocked", "jammed"):
+            return "critical"
+        if eid in ("sensor.inverter_battery", "sensor.inverter_battery_soc") or (
+            domain == "sensor" and "battery_soc" in eid
+        ):
+            try:
+                if new_val is not None and float(new_val) <= 20.0:
+                    return "critical"
+            except ValueError:
+                pass
+
+        # Important triggers that may warrant AI evaluation
+        if domain in self._important_domains:
+            # Only wake security/home when binary_sensor turns ON (or door opens), not every 'off' reset
+            if domain == "binary_sensor" and new_val == "off" and category == "security":
+                return "normal"
+            return "important"
+        if category == "security" and new_val in ("on", "open", "detected", "person"):
+            return "important"
+        if category == "energy" and domain == "sensor" and new_val not in ("unavailable", "unknown"):
+            try:
+                if old_val is not None and new_val is not None:
+                    diff = abs(float(new_val) - float(old_val))
+                    if diff >= 300 or (eid in ("sensor.inverter_battery", "sensor.inverter_battery_soc") and diff >= 3):
+                        return "important"
+            except ValueError:
+                pass
+
+        return "normal"
+
+    async def _enqueue_for_batch(self, event: NormalizedEvent) -> None:
+        self._pending_batch.append(event)
+        if event.severity == "critical":
+            # Flush immediately for critical events
+            if self._batch_task and not self._batch_task.done():
+                self._batch_task.cancel()
+            await self._flush_batch()
+            return
+
+        if self._batch_task is None or self._batch_task.done():
+            self._batch_task = asyncio.create_task(self._delayed_flush())
+
+    async def _delayed_flush(self) -> None:
+        try:
+            await asyncio.sleep(self._batch_window_sec)
+            await self._flush_batch()
+        except asyncio.CancelledError:
+            pass
+
+    async def _flush_batch(self) -> None:
+        if not self._pending_batch:
+            return
+        batch = list(self._pending_batch)
+        self._pending_batch.clear()
+        self.stats["batches_dispatched"] += 1
+        for cb in self._batch_callbacks:
+            try:
+                await cb(batch)
+            except Exception:
+                logger.exception("Error in EventEngine batch callback")

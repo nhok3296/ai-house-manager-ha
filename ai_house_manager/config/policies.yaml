@@ -1,0 +1,141 @@
+# Policy & Safety Engine Configuration (Universal Multi-Home Template)
+# Mọi hành động từ AI phải đi qua lớp kiểm tra này trước khi tới Action Gateway.
+
+safety_invariants:
+  # Tuyệt đối cấm AI thực hiện các dịch vụ/lệnh này dưới mọi hình thức
+  forbidden_domains:
+    - modbus
+    - lock
+    - alarm_control_panel
+    - homeassistant
+    - hassio
+    - supervisor
+    - automation
+    - python_script
+    - shell_command
+    - number
+    - select
+    - button
+    - input_boolean
+    - input_number
+    - update
+
+  forbidden_services:
+    - modbus.write_register
+    - modbus.write_coil
+    - lock.unlock
+    - lock.open
+    - alarm_control_panel.alarm_disarm
+    - automation.turn_off
+    - automation.reload
+    - homeassistant.restart
+    - homeassistant.stop
+    - homeassistant.reload_all
+
+  # Các mẫu entity_id bảo vệ không bao giờ được tắt/thay đổi
+  protected_entity_patterns:
+    - "*inverter*"
+    - "*modbus*"
+    - "*soc*"
+    - "*discharge*"
+    - "*charge_current*"
+    - "*giam_dong*"
+    - "*offgrid_load_shed*"
+    - "*camera*"
+    - "*frigate*"
+    - "*lock*"
+    - "automation.an_toan_*"
+    - "automation.giam_dong_*"
+    - "lock.*"
+
+# Quyền theo từng giai đoạn triển khai
+modes:
+  readonly:
+    allow_control: false
+    allowed_domains: []
+    allowed_services: []
+
+  stage2_basic:
+    allow_control: true
+    allowed_domains:
+      - light
+      - fan
+      - cover
+      - vacuum
+      - notify
+      - zalo_bot
+    allowed_services:
+      - light.turn_on
+      - light.turn_off
+      - fan.turn_on
+      - fan.turn_off
+      - fan.set_percentage
+      - cover.open_cover
+      - cover.close_cover
+      - cover.stop_cover
+      - vacuum.start
+      - vacuum.return_to_base
+      - notify.send_message
+      - zalo_bot.send_message
+
+  full_auto:
+    allow_control: true
+    allowed_domains:
+      - light
+      - fan
+      - cover
+      - climate
+      - vacuum
+      - switch
+      - script
+      - notify
+      - zalo_bot
+      - tts
+    allowed_services:
+      - light.turn_on
+      - light.turn_off
+      - fan.turn_on
+      - fan.turn_off
+      - fan.set_percentage
+      - cover.open_cover
+      - cover.close_cover
+      - cover.stop_cover
+      - climate.turn_on
+      - climate.turn_off
+      - climate.set_temperature
+      - climate.set_hvac_mode
+      - vacuum.start
+      - vacuum.return_to_base
+      - switch.turn_on
+      - switch.turn_off
+      - script.turn_on
+      - notify.send_message
+      - zalo_bot.send_message
+      - tts.speak
+
+limits:
+  climate:
+    min_temp_c: 23
+    max_temp_c: 30
+    max_step_change_c: 1.5
+    temp_adjust_cooldown_sec: 600
+    allowed_hvac_modes:
+      - "off"
+      - "cool"
+      - "dry"
+      - "fan_only"
+  fan:
+    min_percentage: 0
+    max_percentage: 100
+    max_step_change_pct: 35
+    speed_adjust_cooldown_sec: 300
+  action_cooldown_sec: 120
+  max_actions_per_plan: 5
+  verify_timeout_sec: 6
+  verify_poll_interval_sec: 0.5
+
+# Whitelist các switch/script/notify được phép điều khiển (cấu hình riêng theo từng nhà)
+approved_entities:
+  switches: []
+  scripts: []
+  notify_targets: []

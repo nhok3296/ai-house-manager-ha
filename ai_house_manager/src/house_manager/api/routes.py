@@ -1,0 +1,694 @@
+"""HTTP API routes (health, context, events, decisions, actions, model switch)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse, Response
+from pydantic import BaseModel, Field
+
+from house_manager.engines.butler_utilities import ALL_UTILITY_KEYS
+from house_manager.engines.notifier import CAMERA_LABELS, FRIENDLY_OVERRIDES
+from house_manager.engines.policy_engine import ProposedAction
+from house_manager.gui.windows_startup import (
+    get_autostart_command,
+    is_autostart_enabled,
+    set_autostart,
+    update_env_key,
+)
+
+router = APIRouter()
+
+
+def _resolve_web_index() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        p = Path(sys._MEIPASS) / "house_manager" / "gui" / "web" / "index.html"
+        if p.exists():
+            return p
+    return Path(__file__).resolve().parents[1] / "gui" / "web" / "index.html"
+
+
+class ModelSwitchRequest(BaseModel):
+    provider: str
+    model: str = ""
+    fallback_provider: str | None = None
+    persist: bool = True
+
+
+class ModeSwitchRequest(BaseModel):
+    mode: str
+    persist: bool = True
+
+
+class AutostartRequest(BaseModel):
+    enabled: bool
+    minimized: bool = True
+
+
+class ActionRequest(BaseModel):
+    domain: str
+    service: str
+    entity_id: str | None = None
+    data: dict[str, Any] = Field(default_factory=dict)
+    reason: str = "Manual/API trigger"
+    expected_state: str | None = None
+
+
+class ZaloToggleRequest(BaseModel):
+    enabled: bool
+
+
+class ZaloTestRequest(BaseModel):
+    title: str = "🏠 Quản gia chào gia đình"
+    message: str = "Dạ em đã sẵn sàng trông coi ngôi nhà và sẽ báo cáo tự nhiên bằng tiếng Việt mỗi khi có việc cần lưu ý ạ."
+
+
+class UtilityToggleRequest(BaseModel):
+    feature: str
+    enabled: bool
+
+
+class BriefingTriggerRequest(BaseModel):
+    send_zalo: bool = False
+
+
+class RoomGuestRequest(BaseModel):
+    room_id: str
+    has_guest: bool
+
+
+class MaintenanceMarkRequest(BaseModel):
+    key: str
+
+
+class HouseSetupSaveRequest(BaseModel):
+    house_profile: dict[str, Any] | None = None
+    settings: dict[str, Any] | None = None
+    policies: dict[str, Any] | None = None
+
+
+class TTSTestRequest(BaseModel):
+    message: str = "Xin chào cả nhà, Quản gia AI đã kết nối loa phòng khách thành công ạ."
+
+
+@router.get("/", response_class=HTMLResponse)
+async def dashboard_ui() -> HTMLResponse:
+    web_index = _resolve_web_index()
+    if not web_index.exists():
+        raise HTTPException(status_code=404, detail="Dashboard UI file not found")
+    return HTMLResponse(
+        content=web_index.read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+
+
+@router.get("/gui/meta")
+async def gui_meta(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    autostart_on = is_autostart_enabled()
+    existing_cmd = get_autostart_command() or ""
+    minimized_on = ("--minimized" in existing_cmd) if autostart_on else True
+    cam_map = (sup.config.settings.get("security_vision") or {}).get("camera_map") or {}
+    dyn_cameras = {
+        k: str((v.get("label") if isinstance(v, dict) else None) or k.replace("_", " ").title())
+        for k, v in cam_map.items()
+    }
+    if not dyn_cameras:
+        dyn_cameras = dict(CAMERA_LABELS)
+    house_cfg = (sup.config.house_profile or {}).get("house") or {}
+    dyn_friendly = dict(FRIENDLY_OVERRIDES)
+    if isinstance(house_cfg.get("friendly_names"), dict):
+        dyn_friendly.update({str(k): str(v) for k, v in house_cfg["friendly_names"].items()})
+    return {
+        "ha_url": sup.config.env.ha_url,
+        "is_ha_addon": sup.config.is_ha_addon,
+        "house_name": str(house_cfg.get("name") or "Ngôi nhà thông minh"),
+        "energy_system": house_cfg.get("energy_system") or {},
+        "autostart": autostart_on,
+        "start_minimized": minimized_on,
+        "zalo_enabled": sup.notifier.enabled if sup.notifier is not None else False,
+        "camera_labels": dyn_cameras,
+        "friendly_names": dyn_friendly,
+        "members": house_cfg.get("members") or {},
+        "member_profiles": house_cfg.get("member_profiles") or {},
+    }
+
+
+@router.post("/gui/autostart")
+async def gui_autostart(body: AutostartRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        cmd = set_autostart(body.enabled, sup.config.base_dir, minimized=body.minimized)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"enabled": body.enabled, "minimized": body.minimized, "command": cmd}
+
+
+@router.post("/gui/open-logs")
+async def gui_open_logs(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    log_dir = sup.config.log_dir
+    log_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        os.startfile(str(log_dir))  # type: ignore[attr-defined]
+    return {"opened": str(log_dir)}
+
+
+@router.get("/logs/tail")
+async def get_logs_tail(request: Request, limit: int = 200) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    log_file = sup.config.log_dir / "house_manager.log"
+    if not log_file.exists():
+        return {"lines": []}
+    lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    return {"lines": lines[-max(1, min(limit, 1000)) :]}
+
+
+@router.get("/camera/snapshot/{camera_key}")
+async def get_camera_snapshot_proxy(camera_key: str, request: Request) -> Response:
+    sup = request.app.state.supervisor
+    cam_map = sup.config.settings.get("security_vision", {}).get("camera_map", {})
+    cam_info = cam_map.get(camera_key)
+    if not cam_info:
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_key}' không tồn tại")
+    try:
+        jpg = await sup.ha_rest.get_camera_snapshot(cam_info["camera"])
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Không lấy được ảnh camera: {exc}") from exc
+    return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/health")
+async def health(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return sup.get_health()
+
+
+@router.get("/context")
+async def get_context(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return sup.context_engine.build_snapshot()
+
+
+@router.get("/events")
+async def get_events(request: Request, limit: int = 50) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return {"events": sup.event_engine.get_recent_events(limit=limit)}
+
+
+@router.get("/decisions")
+async def get_decisions(request: Request, limit: int = 30) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return {"decisions": await sup.memory_engine.get_recent_decisions(limit=limit)}
+
+
+@router.get("/actions")
+async def get_actions(request: Request, limit: int = 30) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return {"actions": await sup.memory_engine.get_recent_actions(limit=limit)}
+
+
+@router.get("/anomalies")
+async def get_anomalies(request: Request, limit: int = 30) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return {"anomalies": await sup.memory_engine.get_recent_anomalies(limit=limit)}
+
+
+@router.get("/overrides")
+async def get_overrides(request: Request, limit: int = 30) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return {"overrides": await sup.memory_engine.get_recent_overrides(limit=limit)}
+
+
+@router.get("/mode")
+async def get_mode(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return {"mode": sup.current_mode}
+
+
+@router.post("/mode")
+async def set_mode(body: ModeSwitchRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        sup.set_mode(body.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.persist:
+        try:
+            update_env_key(sup.config.base_dir / ".env", "ORCHESTRATOR_MODE", body.mode)
+        except Exception:
+            pass
+    return {"mode": sup.current_mode}
+
+
+@router.post("/actions/execute")
+async def execute_action(body: ActionRequest, request: Request) -> dict[str, Any]:
+    """Execute a single action strictly through PolicyEngine + ActionGateway."""
+    sup = request.app.state.supervisor
+    action = ProposedAction(
+        domain=body.domain,
+        service=body.service,
+        entity_id=body.entity_id,
+        data=body.data,
+        reason=body.reason,
+        manager="api_gateway",
+        expected_state=body.expected_state,
+    )
+    results = await sup.action_gateway.execute_plan([action], mode=sup.current_mode)
+    return {"result": results[0].to_dict() if results else None}
+
+
+@router.post("/actions/rollback/{entity_id}")
+async def rollback_action(entity_id: str, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    res = await sup.action_gateway.rollback_entity(entity_id, mode=sup.current_mode)
+    if res is None:
+        raise HTTPException(status_code=404, detail=f"Không có lịch sử rollback hợp lệ cho {entity_id}")
+    return {"result": res.to_dict()}
+
+
+@router.post("/sync")
+async def sync_states(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    ok = await sup.sync_ha_states()
+    return {"synced": ok, "entity_count": sup.context_engine.entity_count}
+
+
+@router.post("/managers/{manager_name}/evaluate")
+async def evaluate_manager(manager_name: str, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    if manager_name not in sup.managers:
+        raise HTTPException(status_code=404, detail=f"Manager '{manager_name}' không tồn tại")
+    return await sup.run_manager_cycle(manager_name)
+
+
+@router.post("/security/verify-camera/{camera_key}")
+async def verify_camera(camera_key: str, request: Request, trigger_alert: bool = False) -> dict[str, Any]:
+    """Capture snapshot from camera and verify via AI Vision (default dry-run trigger_alert=false)."""
+    sup = request.app.state.supervisor
+    try:
+        return await sup.verify_camera_security(camera_key, trigger_alert=trigger_alert)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/model/list")
+async def list_models(request: Request, provider: str | None = None) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    target = (provider or sup.ai_brain.provider).lower()
+    models = await sup.ai_brain.list_models(target)
+    return {"provider": target, "models": models, "ai_status": sup.ai_brain.get_status()}
+
+
+@router.post("/model/retry-primary")
+async def retry_primary_model(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    sup.ai_brain.reset_fallback()
+    healthy = await sup.ai_brain.health_check()
+    return {"ai_healthy": healthy, "ai_status": sup.ai_brain.get_status()}
+
+
+@router.post("/model/switch")
+async def switch_model(body: ModelSwitchRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    prov = body.provider.lower().strip()
+    if prov not in ("9router", "ollama", "openai"):
+        raise HTTPException(status_code=400, detail="Provider phải là '9router', 'ollama' hoặc 'openai'")
+    sup.ai_brain.switch_model(prov, body.model, fallback_provider=body.fallback_provider)
+    if body.persist:
+        try:
+            env_file = sup.config.base_dir / ".env"
+            update_env_key(env_file, "LLM_PROVIDER", prov)
+            if body.fallback_provider is not None:
+                update_env_key(env_file, "LLM_FALLBACK_PROVIDER", body.fallback_provider)
+            if prov == "9router":
+                update_env_key(env_file, "NINEROUTER_MODEL", body.model)
+            elif prov == "ollama":
+                update_env_key(env_file, "OLLAMA_MODEL", body.model)
+            else:
+                update_env_key(env_file, "OPENAI_MODEL", body.model)
+        except Exception:
+            pass
+    return sup.ai_brain.get_status()
+
+
+@router.post("/notify/zalo/toggle")
+async def toggle_zalo(body: ZaloToggleRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    if sup.notifier is None:
+        raise HTTPException(status_code=503, detail="Notifier chưa được khởi tạo")
+    sup.notifier.enabled = body.enabled
+    return {"zalo_enabled": sup.notifier.enabled}
+
+
+@router.post("/notify/zalo/test")
+async def test_zalo(body: ZaloTestRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    if sup.notifier is None:
+        raise HTTPException(status_code=503, detail="Notifier chưa được khởi tạo")
+    sent = await sup.notifier.send(title=body.title, message=body.message, force=True)
+    return {"sent": sent, "service": f"{sup.notifier.domain}.{sup.notifier.service}"}
+
+
+@router.get("/utilities/status")
+async def get_utilities_status(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return sup.utilities.get_status()
+
+
+@router.post("/utilities/toggle")
+async def toggle_utility(body: UtilityToggleRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    valid = set(ALL_UTILITY_KEYS)
+    if body.feature not in valid:
+        raise HTTPException(status_code=400, detail=f"Tiện ích không hợp lệ: {body.feature}")
+    await sup.utilities.set_feature_enabled_async(body.feature, body.enabled)
+    return sup.utilities.get_status()
+
+
+@router.post("/utilities/room-guest")
+async def set_room_guest(body: RoomGuestRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        await sup.utilities.set_room_guest(body.room_id, body.has_guest)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return sup.utilities.get_status()
+
+
+@router.post("/utilities/maintenance/mark")
+async def mark_maintenance_done(body: MaintenanceMarkRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        return await sup.utilities.mark_maintenance_done(body.key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/utilities/solar-summary/send")
+async def trigger_solar_summary(body: BriefingTriggerRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    if body.send_zalo:
+        return await sup.utilities.send_solar_summary(force=True)
+    return {"sent": False, "message": sup.utilities.build_solar_summary_text()}
+
+
+@router.post("/utilities/briefing/send")
+async def trigger_daily_briefing(body: BriefingTriggerRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    if body.send_zalo:
+        return await sup.utilities.send_daily_briefing(force=True)
+    return {"sent": False, "message": sup.utilities.build_daily_briefing_text()}
+
+
+@router.post("/utilities/tts/test")
+async def test_google_home_tts(body: TTSTestRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    ok = await sup.utilities.speak_google_home(body.message, force=True)
+    return {"spoken": ok, "message": body.message}
+
+
+# --- Multi-Home Setup, Auto-Discovery & Import/Export APIs ---
+def _discover_ha_entities(states: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, str]]]:
+    buckets: dict[str, list[dict[str, str]]] = {
+        "persons": [],
+        "climates": [],
+        "fans": [],
+        "lights": [],
+        "covers": [],
+        "locks": [],
+        "vacuums": [],
+        "cameras": [],
+        "weathers": [],
+        "calendars": [],
+        "media_players": [],
+        "tts_entities": [],
+        "rain_sensors": [],
+        "door_sensors": [],
+        "presence_sensors": [],
+        "switches": [],
+        "energy_sensors": [],
+        "maintenance_buttons": [],
+    }
+    for eid, st in sorted(states.items()):
+        domain = eid.split(".", 1)[0]
+        attrs = st.get("attributes") or {}
+        name = str(attrs.get("friendly_name") or eid)
+        dc = str(attrs.get("device_class") or "").lower()
+        item = {"entity_id": eid, "name": name, "state": str(st.get("state") or "")}
+        el = eid.lower()
+
+        if domain == "person":
+            buckets["persons"].append(item)
+        elif domain == "climate":
+            buckets["climates"].append(item)
+        elif domain == "fan":
+            buckets["fans"].append(item)
+        elif domain == "light":
+            buckets["lights"].append(item)
+        elif domain == "cover":
+            buckets["covers"].append(item)
+        elif domain == "lock":
+            buckets["locks"].append(item)
+        elif domain == "vacuum":
+            buckets["vacuums"].append(item)
+        elif domain == "camera":
+            buckets["cameras"].append(item)
+        elif domain == "weather":
+            buckets["weathers"].append(item)
+        elif domain == "calendar":
+            buckets["calendars"].append(item)
+        elif domain == "media_player":
+            buckets["media_players"].append(item)
+        elif domain == "tts":
+            buckets["tts_entities"].append(item)
+        elif domain == "switch":
+            buckets["switches"].append(item)
+        elif domain in ("input_button", "input_datetime"):
+            buckets["maintenance_buttons"].append(item)
+        elif domain == "binary_sensor":
+            if dc in ("door", "window", "opening") or "door" in el or "cua_" in el:
+                buckets["door_sensors"].append(item)
+            if dc in ("occupancy", "presence", "motion") or any(k in el for k in ("presence", "occupancy", "motion")):
+                buckets["presence_sensors"].append(item)
+            if dc == "moisture" or "rain" in el or "mua" in el:
+                buckets["rain_sensors"].append(item)
+        elif domain == "sensor":
+            if any(k in el for k in ("rain", "mua")) or dc == "precipitation":
+                buckets["rain_sensors"].append(item)
+            if any(k in el for k in ("inverter", "battery", "soc", "pv", "solar", "grid", "load")) or dc in ("power", "energy", "battery"):
+                buckets["energy_sensors"].append(item)
+    return buckets
+
+
+@router.get("/setup/discover")
+async def setup_discover(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    states = getattr(sup.context_engine, "_states", {}) or {}
+    return {
+        "total_entities": len(states),
+        "discovered": _discover_ha_entities(states),
+    }
+
+
+@router.get("/setup/config")
+async def setup_get_config(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return {
+        "house_profile": sup.config.house_profile,
+        "settings": sup.config.settings,
+        "policies": sup.config.policies,
+    }
+
+
+@router.post("/setup/config")
+async def setup_save_config(body: HouseSetupSaveRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    cfg_dir = sup.config.config_dir
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    saved_files: list[str] = []
+
+    if body.house_profile is not None:
+        if not isinstance(body.house_profile, dict):
+            raise HTTPException(status_code=400, detail="house_profile phải là object JSON hợp lệ")
+        (cfg_dir / "house_profile.yaml").write_text(
+            yaml.safe_dump(body.house_profile, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        saved_files.append("house_profile.yaml")
+
+    if body.settings is not None:
+        if not isinstance(body.settings, dict):
+            raise HTTPException(status_code=400, detail="settings phải là object JSON hợp lệ")
+        (cfg_dir / "settings.yaml").write_text(
+            yaml.safe_dump(body.settings, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        saved_files.append("settings.yaml")
+
+    if body.policies is not None:
+        if not isinstance(body.policies, dict):
+            raise HTTPException(status_code=400, detail="policies phải là object JSON hợp lệ")
+        (cfg_dir / "policies.yaml").write_text(
+            yaml.safe_dump(body.policies, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        saved_files.append("policies.yaml")
+
+    await sup.reload_house_config()
+    return {
+        "saved": saved_files,
+        "utilities_status": sup.utilities.get_status(),
+    }
+
+
+@router.post("/setup/auto-generate")
+async def setup_auto_generate(request: Request) -> dict[str, Any]:
+    """Auto-build a working starter house_profile & settings from live HA entities for any new home."""
+    sup = request.app.state.supervisor
+    states = getattr(sup.context_engine, "_states", {}) or {}
+    disc = _discover_ha_entities(states)
+
+    members = {p["entity_id"]: p["name"] for p in disc["persons"]}
+    exterior_doors = {
+        d["entity_id"]: d["name"]
+        for d in disc["door_sensors"]
+        if not any(k in d["entity_id"].lower() for k in ("wc", "toilet", "fridge", "tu_lanh"))
+    }
+    fridge_door = next(
+        (d["entity_id"] for d in disc["door_sensors"] if any(k in d["entity_id"].lower() for k in ("fridge", "tu_lanh"))),
+        "",
+    )
+    main_lock = disc["locks"][0]["entity_id"] if disc["locks"] else ""
+    weather_eid = disc["weathers"][0]["entity_id"] if disc["weathers"] else ""
+    rain_sensor = next(
+        (r["entity_id"] for r in disc["rain_sensors"] if "rainwater" in r["entity_id"].lower() or r["entity_id"].startswith("binary_sensor.")),
+        disc["rain_sensors"][0]["entity_id"] if disc["rain_sensors"] else "",
+    )
+    robot_eid = disc["vacuums"][0]["entity_id"] if disc["vacuums"] else ""
+    calendar_eid = disc["calendars"][0]["entity_id"] if disc["calendars"] else ""
+
+    # Auto-group climates into bedrooms/rooms if rooms are currently empty
+    rooms: dict[str, Any] = {}
+    for idx, c in enumerate(disc["climates"], 1):
+        rid = f"phong_{idx}"
+        rooms[rid] = {
+            "name": c["name"],
+            "guest_supported": True,
+            "auto_away": False,
+            "members": [],
+            "lights": [],
+            "fans": [],
+            "climates": [c["entity_id"]],
+            "sensors": [],
+        }
+
+    # Auto-detect energy sensors if present
+    def _find_energy(*keywords: str) -> str:
+        for e in disc["energy_sensors"]:
+            el = e["entity_id"].lower()
+            if all(k in el for k in keywords):
+                return e["entity_id"]
+        return ""
+
+    energy_keys = {
+        "pv_total_power": _find_energy("pv", "power"),
+        "load_power": _find_energy("load", "power"),
+        "battery_soc": _find_energy("battery") if not _find_energy("battery", "soc") else _find_energy("battery", "soc"),
+        "battery_power": _find_energy("battery", "power"),
+        "today_pv": _find_energy("today", "production") or _find_energy("today", "pv"),
+        "today_load": _find_energy("today", "load"),
+    }
+    energy_keys = {k: v for k, v in energy_keys.items() if v}
+
+    new_profile: dict[str, Any] = {
+        "house": {
+            "name": "Ngôi nhà thông minh",
+            "location": "Việt Nam",
+            "climate_region": "tropical_central",
+            "members": members,
+            "member_profiles": {},
+            "friendly_names": {},
+            "energy_system": {
+                "enabled": bool(energy_keys),
+                "inverter": "",
+                "battery_kwh": 0,
+                "max_discharge_w": 3000,
+                "ev": "",
+                "key_entities": energy_keys,
+            },
+            "doors": {
+                "main_lock": main_lock,
+                "fridge_door": fridge_door,
+                "exterior_doors": exterior_doors,
+                "sheltered_doors": [],
+                "exterior_security_lights": [],
+            },
+            "weather_and_rain": {
+                "weather_entity": weather_eid,
+                "rain_sensor": rain_sensor,
+                "heavy_rain_sensor": "",
+                "rain_intensity_sensor": "",
+                "rain_1h_sensor": "",
+                "rain_10m_sensor": "",
+            },
+            "routines_entities": {
+                "calendar_holiday": calendar_eid,
+                "curtains": [],
+                "morning_ac_entities": [c["entity_id"] for c in disc["climates"]],
+                "robot_vacuum": robot_eid,
+                "medicine_reminders": [],
+                "monitored_appliances": [],
+                "maintenance_items": [],
+            },
+        },
+        "rooms": rooms,
+        "fan_profiles": {},
+    }
+
+    # Update settings camera_map & TTS speaker if discovered
+    new_settings = dict(sup.config.settings or {})
+    sec_vis = dict(new_settings.get("security_vision") or {})
+    cam_map: dict[str, Any] = {}
+    for cam in disc["cameras"][:6]:
+        ckey = cam["entity_id"].split(".", 1)[-1]
+        cam_map[ckey] = {
+            "camera": cam["entity_id"],
+            "label": cam["name"],
+            "deterrent_light": None,
+            "is_public_sidewalk": False,
+            "zone_desc": f"Khu vực {cam['name']}",
+        }
+    sec_vis["camera_map"] = cam_map
+    new_settings["security_vision"] = sec_vis
+
+    butler_cfg = dict(new_settings.get("butler_utilities") or {})
+    tts_cfg = dict(butler_cfg.get("google_home_tts") or {})
+    if disc["tts_entities"] and not tts_cfg.get("tts_entity"):
+        tts_cfg["tts_entity"] = disc["tts_entities"][0]["entity_id"]
+    if disc["media_players"] and not tts_cfg.get("speaker_entity"):
+        tts_cfg["speaker_entity"] = disc["media_players"][0]["entity_id"]
+    butler_cfg["google_home_tts"] = tts_cfg
+    new_settings["butler_utilities"] = butler_cfg
+
+    cfg_dir = sup.config.config_dir
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "house_profile.yaml").write_text(
+        yaml.safe_dump(new_profile, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    (cfg_dir / "settings.yaml").write_text(
+        yaml.safe_dump(new_settings, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    await sup.reload_house_config()
+    return {
+        "house_profile": new_profile,
+        "settings": new_settings,
+        "discovered_counts": {k: len(v) for k, v in disc.items()},
+    }

@@ -1,0 +1,128 @@
+"""Home Assistant Add-on entrypoint: loads /data/options.json, seeds /data/config, starts uvicorn."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+
+def _load_options(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        print(f"[entrypoint] Warning: could not parse {path}: {exc}", file=sys.stderr)
+        return {}
+
+
+def _seed_persistent_config(default_dir: Path, data_cfg_dir: Path) -> None:
+    data_cfg_dir.mkdir(parents=True, exist_ok=True)
+    if not default_dir.exists():
+        return
+    for src in default_dir.glob("*.yaml"):
+        dst = data_cfg_dir / src.name
+        if not dst.exists():
+            shutil.copy2(src, dst)
+            print(f"[entrypoint] Seeded default config: {dst}")
+
+
+def main() -> None:
+    data_dir = Path(os.getenv("DATA_DIR", "/data"))
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cfg_dir = data_dir / "config"
+    log_dir = data_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    _seed_persistent_config(Path("/app/default_config"), cfg_dir)
+
+    opts = _load_options(data_dir / "options.json")
+
+    tz = str(opts.get("timezone") or os.getenv("TZ") or "Asia/Ho_Chi_Minh").strip()
+    os.environ["TZ"] = tz
+    try:
+        import time as _time
+
+        if hasattr(_time, "tzset"):
+            _time.tzset()
+    except Exception:
+        pass
+
+    os.environ["HA_ADDON"] = "1"
+    os.environ["CONFIG_DIR"] = str(cfg_dir)
+    os.environ["LOG_DIR"] = str(log_dir)
+    os.environ["DB_PATH"] = str(data_dir / "house_manager.db")
+    os.environ["APP_HOST"] = "0.0.0.0"
+    os.environ["APP_PORT"] = "8765"
+
+    # Home Assistant connection: prefer Supervisor internal proxy unless overridden
+    ha_url_override = str(opts.get("ha_url_override") or "").strip()
+    ha_token_override = str(opts.get("ha_token_override") or "").strip()
+    if ha_url_override:
+        os.environ["HA_URL"] = ha_url_override
+    elif os.getenv("SUPERVISOR_TOKEN"):
+        os.environ["HA_URL"] = "http://supervisor/core"
+
+    if ha_token_override:
+        os.environ["HA_TOKEN"] = ha_token_override
+    elif os.getenv("SUPERVISOR_TOKEN"):
+        os.environ["HA_TOKEN"] = os.environ["SUPERVISOR_TOKEN"]
+
+    def _set_opt(env_key: str, opt_key: str, default: str = "") -> None:
+        val = opts.get(opt_key)
+        if val is None:
+            if default and not os.getenv(env_key):
+                os.environ[env_key] = default
+            return
+        if isinstance(val, bool):
+            os.environ[env_key] = "true" if val else "false"
+        else:
+            s = str(val).strip()
+            if s or env_key not in os.environ:
+                os.environ[env_key] = s
+
+    _set_opt("ORCHESTRATOR_MODE", "mode", "readonly")
+    _set_opt("LLM_PROVIDER", "llm_provider", "9router")
+    fb = str(opts.get("llm_fallback_provider") or "").strip()
+    os.environ["LLM_FALLBACK_PROVIDER"] = "" if fb.lower() in ("none", "off", "false") else fb
+
+    _set_opt("NINEROUTER_BASE_URL", "ninerouter_base_url", "http://homeassistant.local:20128/v1")
+    _set_opt("NINEROUTER_API_KEY", "ninerouter_api_key", "")
+    _set_opt("NINEROUTER_MODEL", "ninerouter_model", "auto")
+    _set_opt("NINEROUTER_VISION_MODEL", "ninerouter_vision_model", "auto")
+
+    _set_opt("OLLAMA_BASE_URL", "ollama_base_url", "")
+    _set_opt("OLLAMA_MODEL", "ollama_model", "qwen2.5:7b")
+
+    _set_opt("OPENAI_BASE_URL", "openai_base_url", "https://api.openai.com/v1")
+    _set_opt("OPENAI_API_KEY", "openai_api_key", "")
+    _set_opt("OPENAI_MODEL", "openai_model", "gpt-4o-mini")
+
+    _set_opt("ZALO_ENABLED", "zalo_enabled", "true")
+    _set_opt("LOG_LEVEL", "log_level", "INFO")
+
+    print(
+        f"[entrypoint] Starting AI House Manager (mode={os.environ.get('ORCHESTRATOR_MODE')}, "
+        f"ha={os.environ.get('HA_URL')}, llm={os.environ.get('LLM_PROVIDER')}, "
+        f"fallback={os.environ.get('LLM_FALLBACK_PROVIDER') or 'none'}, tz={tz})",
+        flush=True,
+    )
+
+    import uvicorn
+
+    uvicorn.run(
+        "house_manager.main:app",
+        host="0.0.0.0",
+        port=8765,
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+        log_level=os.environ.get("LOG_LEVEL", "INFO").lower(),
+    )
+
+
+if __name__ == "__main__":
+    main()

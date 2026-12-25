@@ -1,0 +1,1 @@
+"""Specialized house managers."""

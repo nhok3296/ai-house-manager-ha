@@ -1,0 +1,31 @@
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app/src \
+    HA_ADDON=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        tzdata \
+        libjpeg62-turbo \
+        zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+COPY src /app/src
+COPY config /app/default_config
+COPY run.sh /app/run.sh
+COPY entrypoint.py /app/entrypoint.py
+
+RUN sed -i 's/\r$//' /app/run.sh && chmod +x /app/run.sh
+
+EXPOSE 8765
+
+CMD ["/app/run.sh"]

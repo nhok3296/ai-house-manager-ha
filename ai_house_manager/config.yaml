@@ -1,0 +1,59 @@
+name: "AI House Manager (Quản gia AI)"
+version: "2.0.0"
+slug: "ai_house_manager"
+description: "Quản gia AI 24/7 đa nhà cho Home Assistant: tự quét thiết bị (Auto-Discovery), nhập/xuất cấu hình JSON, 14 tiện ích tự động, AI Vision camera & chế độ Có khách từng phòng"
+url: "https://github.com/nhok3296/ai-house-manager-ha"
+arch:
+  - aarch64
+  - amd64
+  - armv7
+startup: services
+boot: auto
+init: false
+homeassistant_api: true
+hassio_api: true
+ingress: true
+ingress_port: 8765
+panel_icon: "mdi:home-assistant"
+panel_title: "Quản gia AI"
+panel_admin: true
+ports:
+  8765/tcp: null
+ports_description:
+  8765/tcp: "Web Dashboard trực tiếp (tùy chọn — mặc định dùng HA Ingress không cần mở cổng)"
+options:
+  mode: "readonly"
+  llm_provider: "9router"
+  llm_fallback_provider: "none"
+  ninerouter_base_url: "http://homeassistant.local:20128/v1"
+  ninerouter_api_key: ""
+  ninerouter_model: "auto"
+  ninerouter_vision_model: "auto"
+  ollama_base_url: ""
+  ollama_model: "qwen2.5:7b"
+  openai_base_url: "https://api.openai.com/v1"
+  openai_api_key: ""
+  openai_model: "gpt-4o-mini"
+  ha_url_override: ""
+  ha_token_override: ""
+  zalo_enabled: true
+  log_level: "INFO"
+  timezone: "Asia/Ho_Chi_Minh"
+schema:
+  mode: "list(readonly|stage2_basic|full_auto)"
+  llm_provider: "list(9router|ollama|openai)"
+  llm_fallback_provider: "list(none|ollama|9router|openai)"
+  ninerouter_base_url: "str"
+  ninerouter_api_key: "password?"
+  ninerouter_model: "str?"
+  ninerouter_vision_model: "str?"
+  ollama_base_url: "str?"
+  ollama_model: "str?"
+  openai_base_url: "str?"
+  openai_api_key: "password?"
+  openai_model: "str?"
+  ha_url_override: "str?"
+  ha_token_override: "password?"
+  zalo_enabled: "bool"
+  log_level: "list(DEBUG|INFO|WARNING|ERROR)"
+  timezone: "str"

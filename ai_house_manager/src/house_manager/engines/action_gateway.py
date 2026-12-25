@@ -1,0 +1,371 @@
+"""Action Gateway: executes policy-approved actions and verifies resulting state."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from house_manager.engines.context_engine import ContextEngine
+from house_manager.engines.policy_engine import PolicyEngine, ProposedAction
+from house_manager.ha.rest_client import HARestClient
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ActionExecutionResult:
+    """Outcome of a single action execution through the gateway."""
+
+    allowed: bool
+    executed: bool
+    verified: bool
+    policy_reason: str
+    error: str | None
+    entity_id: str | None
+    service: str
+    before_state: str | None
+    after_state: str | None
+    timestamp: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "executed": self.executed,
+            "verified": self.verified,
+            "policy_reason": self.policy_reason,
+            "error": self.error,
+            "entity_id": self.entity_id,
+            "service": self.service,
+            "before_state": self.before_state,
+            "after_state": self.after_state,
+            "timestamp": self.timestamp,
+        }
+
+
+class ActionGateway:
+    """Executes approved Home Assistant service calls, verifies state, and logs outcomes."""
+
+    def __init__(
+        self,
+        ha_client: HARestClient,
+        policy_engine: PolicyEngine,
+        context_engine: ContextEngine,
+        verify_timeout_sec: float = 6.0,
+        verify_poll_interval_sec: float = 1.0,
+    ) -> None:
+        self._ha = ha_client
+        self._policy = policy_engine
+        self._context = context_engine
+        self._verify_timeout = verify_timeout_sec
+        self._verify_poll = verify_poll_interval_sec
+        self._memory: Any = None
+        self._notifier: Any = None
+        # Track recent AI actions for user-override detection & rollback:
+        # entity_id -> {"before": str|None, "after": str|None, "domain": str, "ts": float}
+        self._recent_ai_targets: dict[str, dict[str, Any]] = {}
+
+    def attach_memory(self, memory_engine: Any) -> None:
+        self._memory = memory_engine
+
+    def attach_notifier(self, notifier: Any) -> None:
+        self._notifier = notifier
+
+    def get_recent_ai_target(self, entity_id: str, window_sec: float = 300.0) -> dict[str, Any] | None:
+        info = self._recent_ai_targets.get(entity_id)
+        if not info:
+            return None
+        if not info.get("in_flight") and (time.time() - float(info["ts"])) > window_sec:
+            self._recent_ai_targets.pop(entity_id, None)
+            return None
+        return info
+
+    def is_ai_action_in_flight(self, entity_id: str, grace_sec: float = 12.0) -> bool:
+        """Return True while an AI call for entity_id is in-flight or just completed within grace_sec."""
+        info = self._recent_ai_targets.get(entity_id)
+        if not info:
+            return False
+        if info.get("in_flight"):
+            return True
+        return (time.time() - float(info["ts"])) < grace_sec
+
+    def clear_ai_target(self, entity_id: str) -> None:
+        self._recent_ai_targets.pop(entity_id, None)
+
+    async def rollback_entity(self, entity_id: str, mode: str) -> ActionExecutionResult | None:
+        """Safely roll back an entity to its pre-action state (still gated by PolicyEngine)."""
+        info = self._recent_ai_targets.get(entity_id)
+        if not info or not info.get("before"):
+            return None
+        domain = info["domain"]
+        before = str(info["before"])
+        service: str | None = None
+        data: dict[str, Any] = {}
+        expected_state: str | None = before
+
+        if domain in ("light", "switch"):
+            service = "turn_on" if before == "on" else "turn_off" if before == "off" else None
+        elif domain == "fan":
+            if before in ("on", "off"):
+                service = "turn_on" if before == "on" else "turn_off"
+            elif "%" in before:
+                # Parse "mức 2 (33%)" -> 33
+                import re
+
+                m = re.search(r"(\d+)\s*%", before)
+                if m:
+                    service = "set_percentage"
+                    data = {"percentage": int(m.group(1))}
+                    expected_state = None
+        elif domain == "climate":
+            if before.endswith("°C"):
+                try:
+                    service = "set_temperature"
+                    data = {"temperature": float(before.replace("°C", "").strip())}
+                    expected_state = None
+                except ValueError:
+                    pass
+            elif before in ("off", "cool", "dry", "fan_only"):
+                service = "set_hvac_mode"
+                data = {"hvac_mode": before}
+        elif domain == "cover":
+            service = "open_cover" if before == "open" else "close_cover" if before == "closed" else None
+
+        if not service:
+            return None
+        action = ProposedAction(
+            domain=domain,
+            service=service,
+            entity_id=entity_id,
+            data=data,
+            reason=f"Rollback về trạng thái trước đó ({before})",
+            manager="rollback",
+            expected_state=expected_state,
+        )
+        # Clear cooldown for rollback of the exact entity so safe restoration succeeds
+        self._policy.clear_cooldown(entity_id)
+        results = await self.execute_plan([action], mode=mode)
+        self._recent_ai_targets.pop(entity_id, None)
+        return results[0] if results else None
+
+    async def execute_plan(
+        self,
+        actions: list[ProposedAction],
+        mode: str,
+        context_overrides: dict[str, Any] | None = None,
+    ) -> list[ActionExecutionResult]:
+        snapshot = self._context.build_snapshot()
+        if context_overrides:
+            snapshot.update(context_overrides)
+        decisions = self._policy.validate_plan(actions, mode=mode, context_snapshot=snapshot)
+        results: list[ActionExecutionResult] = []
+
+        for decision in decisions:
+            action = decision.action
+            before_obj = self._context.get_state(action.entity_id) if action.entity_id else None
+            before_state = self._extract_display_state(action, before_obj)
+
+            if not decision.allowed:
+                logger.warning(
+                    "Action BLOCKED by PolicyEngine [%s -> %s]: %s",
+                    action.full_service,
+                    action.entity_id,
+                    decision.reason,
+                )
+                res = ActionExecutionResult(
+                    allowed=False,
+                    executed=False,
+                    verified=False,
+                    policy_reason=decision.reason,
+                    error=None,
+                    entity_id=action.entity_id,
+                    service=action.full_service,
+                    before_state=before_state,
+                    after_state=before_state,
+                    timestamp=time.time(),
+                )
+                await self._record_result(action, res)
+                results.append(res)
+                continue
+
+            res = await self._execute_single(action, before_state, decision.reason)
+            await self._record_result(action, res)
+            results.append(res)
+
+        return results
+
+    async def _execute_single(
+        self,
+        action: ProposedAction,
+        before_state: str | None,
+        policy_reason: str,
+    ) -> ActionExecutionResult:
+        service_data = dict(action.data)
+        if action.entity_id:
+            service_data["entity_id"] = action.entity_id
+            # Mark in-flight BEFORE calling HA so fast WebSocket state_changed echoes
+            # are never mistaken for a manual user override.
+            self._recent_ai_targets[action.entity_id] = {
+                "before": before_state,
+                "after": action.expected_state or before_state,
+                "domain": action.domain,
+                "ts": time.time(),
+                "in_flight": True,
+            }
+
+        try:
+            await self._ha.call_service(action.domain, action.service, service_data)
+            self._policy.mark_executed(action)
+        except Exception as exc:
+            if action.entity_id:
+                self._recent_ai_targets.pop(action.entity_id, None)
+            logger.error("Failed HA call_service %s (%s): %s", action.full_service, action.entity_id, exc)
+            return ActionExecutionResult(
+                allowed=True,
+                executed=False,
+                verified=False,
+                policy_reason=policy_reason,
+                error=str(exc),
+                entity_id=action.entity_id,
+                service=action.full_service,
+                before_state=before_state,
+                after_state=before_state,
+                timestamp=time.time(),
+            )
+
+        # Verify state after execution
+        verified = True
+        after_state = before_state
+        if action.entity_id and action.domain not in ("notify", "zalo_bot", "tts", "script"):
+            verified, after_state = await self._verify_entity_state(action)
+
+        if action.entity_id:
+            if verified:
+                self._recent_ai_targets[action.entity_id] = {
+                    "before": before_state,
+                    "after": after_state,
+                    "domain": action.domain,
+                    "ts": time.time(),
+                    "in_flight": False,
+                }
+            else:
+                self._recent_ai_targets.pop(action.entity_id, None)
+
+        logger.info(
+            "Action executed [%s -> %s] | before=%s after=%s verified=%s",
+            action.full_service,
+            action.entity_id,
+            before_state,
+            after_state,
+            verified,
+        )
+        return ActionExecutionResult(
+            allowed=True,
+            executed=True,
+            verified=verified,
+            policy_reason=policy_reason,
+            error=None if verified else "Trạng thái sau thực thi chưa khớp kỳ vọng",
+            entity_id=action.entity_id,
+            service=action.full_service,
+            before_state=before_state,
+            after_state=after_state,
+            timestamp=time.time(),
+        )
+
+    async def _verify_entity_state(self, action: ProposedAction) -> tuple[bool, str | None]:
+        assert action.entity_id is not None
+        deadline = time.time() + self._verify_timeout
+        last_state: str | None = None
+
+        # Special verification for climate.set_temperature: verify attributes.temperature
+        if action.domain == "climate" and action.service == "set_temperature" and "temperature" in action.data:
+            target_temp = float(action.data["temperature"])
+            while time.time() <= deadline:
+                try:
+                    st = await self._ha.get_state(action.entity_id)
+                    await self._context.update_state(action.entity_id, st)
+                    actual = (st.get("attributes") or {}).get("temperature")
+                    last_state = f"{actual}°C" if actual is not None else st.get("state")
+                    if actual is not None and abs(float(actual) - target_temp) <= 0.15:
+                        return True, f"{float(actual):.1f}°C"
+                except Exception as exc:
+                    logger.debug("Verify temp poll error for %s: %s", action.entity_id, exc)
+                await asyncio.sleep(self._verify_poll)
+            return False, last_state
+
+        # Special verification for fan.set_percentage: verify attributes.percentage (6-speed step rounding)
+        if action.domain == "fan" and action.service == "set_percentage" and "percentage" in action.data:
+            target_pct = float(action.data["percentage"])
+            while time.time() <= deadline:
+                try:
+                    st = await self._ha.get_state(action.entity_id)
+                    await self._context.update_state(action.entity_id, st)
+                    attrs = st.get("attributes") or {}
+                    actual = attrs.get("percentage")
+                    step = float(attrs.get("percentage_step") or 16.6667)
+                    if actual is not None:
+                        lvl = int(round(float(actual) / step))
+                        last_state = f"mức {lvl} ({int(round(float(actual)))}%)"
+                        if abs(float(actual) - target_pct) <= 10.0:
+                            return True, last_state
+                except Exception as exc:
+                    logger.debug("Verify fan speed poll error for %s: %s", action.entity_id, exc)
+                await asyncio.sleep(self._verify_poll)
+            return False, last_state
+
+        expected = action.expected_state or self._infer_expected_state(action)
+        while time.time() <= deadline:
+            try:
+                st = await self._ha.get_state(action.entity_id)
+                await self._context.update_state(action.entity_id, st)
+                last_state = st.get("state")
+                if expected is None or last_state == expected:
+                    return True, last_state
+            except Exception as exc:
+                logger.debug("Verify poll error for %s: %s", action.entity_id, exc)
+            await asyncio.sleep(self._verify_poll)
+
+        return (expected is None), last_state
+
+    @staticmethod
+    def _extract_display_state(action: ProposedAction, state_obj: dict[str, Any] | None) -> str | None:
+        if not state_obj:
+            return None
+        if action.domain == "climate" and action.service == "set_temperature":
+            temp = (state_obj.get("attributes") or {}).get("temperature")
+            if temp is not None:
+                return f"{float(temp):.1f}°C"
+        if action.domain == "fan" and action.service == "set_percentage":
+            attrs = state_obj.get("attributes") or {}
+            pct = attrs.get("percentage")
+            if pct is not None:
+                step = float(attrs.get("percentage_step") or 16.6667)
+                lvl = int(round(float(pct) / step))
+                return f"mức {lvl} ({int(round(float(pct)))}%)"
+        return state_obj.get("state")
+
+    @staticmethod
+    def _infer_expected_state(action: ProposedAction) -> str | None:
+        if action.service == "turn_on":
+            return "on"
+        if action.service == "turn_off":
+            return "off"
+        if action.service == "open_cover":
+            return "open"
+        if action.service == "close_cover":
+            return "closed"
+        if action.domain == "climate" and action.service == "set_hvac_mode":
+            return action.data.get("hvac_mode")
+        return None
+
+    async def _record_result(self, action: ProposedAction, res: ActionExecutionResult) -> None:
+        rec = res.to_dict()
+        rec["manager"] = action.manager
+        rec["reason"] = action.reason
+        self._context.record_action(rec)
+        if self._memory is not None:
+            await self._memory.log_action(rec)
+        if self._notifier is not None:
+            await self._notifier.report_action(rec)

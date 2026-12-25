@@ -1,0 +1,53 @@
+# Hồ sơ ngôi nhà mặc định (Mẫu Đa nhà - Multi-Home Template)
+# Khi chạy Add-on, mở giao diện Quản gia AI -> "Thiết lập Nhà":
+#   - Bấm "Quét & Tự cấu hình từ HA" để tự nhận diện thành viên, điều hòa, cửa, camera, loa, điện mặt trời.
+#   - Hoặc bấm "Nhập cấu hình (.json)" để nạp hồ sơ ngôi nhà đã chuẩn bị sẵn.
+
+house:
+  name: "Ngôi nhà thông minh"
+  location: "Việt Nam"
+  # Vùng khí hậu cho AI tối ưu điều hòa:
+  #   tropical_central (Miền Trung: Mùa khô / Mùa mưa bão)
+  #   temperate_north  (Miền Bắc: 4 mùa Xuân / Hạ / Thu / Đông)
+  #   tropical_south   (Miền Nam: Mùa nắng / Mùa mưa)
+  climate_region: "tropical_central"
+  members: {}
+  member_profiles: {}
+  friendly_names: {}
+
+  energy_system:
+    enabled: false
+    inverter: ""
+    battery_kwh: 0
+    max_discharge_w: 3000
+    pv_panels: ""
+    pv_peak_w: 6000
+    ev: ""
+    key_entities: {}
+
+  doors:
+    main_lock: ""
+    fridge_door: ""
+    exterior_doors: {}
+    sheltered_doors: []
+    exterior_security_lights: []
+
+  weather_and_rain:
+    weather_entity: ""
+    rain_sensor: ""
+    heavy_rain_sensor: ""
+    rain_intensity_sensor: ""
+    rain_1h_sensor: ""
+    rain_10m_sensor: ""
+
+  routines_entities:
+    calendar_holiday: ""
+    curtains: []
+    morning_ac_entities: []
+    robot_vacuum: ""
+    medicine_reminders: []
+    monitored_appliances: []
+    maintenance_items: []
+
+rooms: {}
+fan_profiles: {}

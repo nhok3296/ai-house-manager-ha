@@ -1,0 +1,142 @@
+"""Async Home Assistant REST API client."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+
+class HARestClient:
+    """Client for Home Assistant REST API."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        timeout_sec: float = 10.0,
+        verify_ssl: bool = False,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._token = token
+        self._timeout = timeout_sec
+        self._verify_ssl = verify_ssl
+        self._client: httpx.AsyncClient | None = None
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._token}",
+            "Content-Type": "application/json",
+        }
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                base_url=self.base_url,
+                headers=self._headers(),
+                timeout=self._timeout,
+                verify=self._verify_ssl,
+            )
+        return self._client
+
+    async def close(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+
+    async def check_api(self) -> dict[str, Any]:
+        """Verify HA API connectivity and token validity."""
+        client = await self._get_client()
+        resp = await client.get("/api/")
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_config(self) -> dict[str, Any]:
+        client = await self._get_client()
+        resp = await client.get("/api/config")
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_states(self) -> list[dict[str, Any]]:
+        """Fetch all entity states from Home Assistant."""
+        client = await self._get_client()
+        resp = await client.get("/api/states")
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, list) else []
+
+    async def get_state(self, entity_id: str) -> dict[str, Any]:
+        """Fetch a single entity state."""
+        client = await self._get_client()
+        resp = await client.get(f"/api/states/{entity_id}")
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_services(self) -> list[dict[str, Any]]:
+        """Fetch all available domains and services from Home Assistant."""
+        client = await self._get_client()
+        resp = await client.get("/api/services")
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, list) else []
+
+    async def call_service(
+        self,
+        domain: str,
+        service: str,
+        service_data: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Invoke a Home Assistant service."""
+        client = await self._get_client()
+        resp = await client.post(
+            f"/api/services/{domain}/{service}",
+            json=service_data or {},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, list) else []
+
+    async def get_camera_snapshot(self, camera_entity_id: str) -> bytes:
+        """Fetch raw JPEG bytes from Home Assistant camera_proxy."""
+        client = await self._get_client()
+        resp = await client.get(f"/api/camera_proxy/{camera_entity_id}")
+        resp.raise_for_status()
+        return resp.content
+
+    async def capture_and_fetch_snapshot(
+        self,
+        camera_entity_id: str,
+        camera_key: str,
+    ) -> tuple[bytes, str]:
+        """Save camera.snapshot to /config/www and fetch the exact same JPEG via /local/."""
+        import asyncio
+        import time
+
+        photo_path = f"/config/www/ai_security_{camera_key}.jpg"
+        await self.call_service(
+            "camera",
+            "snapshot",
+            {"entity_id": camera_entity_id, "filename": photo_path},
+        )
+        await asyncio.sleep(0.8)
+        client = await self._get_client()
+        try:
+            resp = await client.get(f"/local/ai_security_{camera_key}.jpg?t={int(time.time() * 1000)}")
+            resp.raise_for_status()
+            return resp.content, photo_path
+        except Exception:
+            # Fallback to camera_proxy (always available via HA Supervisor proxy http://supervisor/core/api/camera_proxy/...)
+            return await self.get_camera_snapshot(camera_entity_id), photo_path
+
+    async def get_image_entity_bytes(self, image_entity_id: str) -> bytes | None:
+        """Fetch raw image bytes from a Frigate/HA image.* entity via entity_picture."""
+        st = await self.get_state(image_entity_id)
+        entity_picture = (st.get("attributes") or {}).get("entity_picture")
+        if not entity_picture:
+            return None
+        client = await self._get_client()
+        resp = await client.get(str(entity_picture))
+        resp.raise_for_status()
+        return resp.content

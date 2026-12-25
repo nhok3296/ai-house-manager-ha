@@ -1,0 +1,174 @@
+app:
+  name: "AI House Manager"
+  version: "2.0.0"
+  # readonly | stage2_basic | full_auto
+  default_mode: "readonly"
+  bind_host: "127.0.0.1"
+  bind_port: 8765
+
+home_assistant:
+  request_timeout_sec: 10
+  ws_reconnect_min_sec: 2
+  ws_reconnect_max_sec: 60
+  ws_heartbeat_sec: 30
+  verify_ssl: false
+
+event_engine:
+  dedup_window_sec: 5
+  batch_window_sec: 4
+  max_recent_events: 200
+  important_domains:
+    - binary_sensor
+    - lock
+    - alarm_control_panel
+    - climate
+    - cover
+    - person
+    - camera
+  ignored_attributes:
+    - last_seen
+    - linkquality
+    - update_available
+
+llm:
+  timeout_sec: 120
+  primary_remote_timeout_sec: 30
+  temperature: 0.1
+  max_tokens: 1200
+  fallback_cooldown_sec: 300
+  require_connectivity_for_cloud: true
+  ninerouter_pool:
+    strategy: "round_robin"
+    max_attempts_per_call: 4
+    quota_cooldown_sec: 900
+    error_cooldown_sec: 300
+    invalid_model_cooldown_sec: 3600
+    text_models:
+      - "kr/claude-haiku-4.5"
+      - "oc/deepseek-v4.1-flash-free"
+      - "gemini/gemini-3.1-flash-lite"
+      - "kr/deepseek-3.2"
+      - "kr/claude-sonnet-4.5"
+      - "oc/mimo-v2.6-flash-free"
+      - "kr/MiniMax-M2.5"
+    vision_models:
+      - "kr/claude-haiku-4.5"
+      - "kr/claude-sonnet-4.5"
+      - "gemini/gemini-3.1-flash-lite"
+
+energy_limits:
+  battery_capacity_kwh: 0.0
+  inverter_rated_power_w: 6000
+  max_discharge_power_w: 3000
+  min_safe_soc_pct: 15
+  low_soc_warning_pct: 25
+  pv_panel_count: 0
+  pv_panel_wp: 0
+
+supervisor:
+  health_check_interval_sec: 30
+  ha_stale_threshold_sec: 120
+  ai_max_consecutive_failures: 3
+  periodic_report_interval_sec: 1800
+  climate_optimize_interval_sec: 600
+  climate_user_override_respect_sec: 1800
+  security_deterrent_auto_off_sec: 300
+  manager_min_interval_sec: 180
+
+notifications:
+  enabled: true
+  domain: "zalo_bot"
+  service: "send_message"
+  notify_on_action: true
+  notify_on_anomaly: true
+  notify_on_startup: false
+  dedup_sec: 15
+
+security_vision:
+  enabled: true
+  require_vision_before_alert: true
+  min_confidence: 0.82
+  daytime_quiet_when_family_home: true
+  night_start_hour: 21
+  night_end_hour: 6
+  max_image_width: 1024
+  jpeg_quality: 82
+  camera_map: {}
+
+butler_utilities:
+  fridge_and_doors:
+    enabled: true
+    fridge_open_threshold_sec: 120
+    fridge_repeat_cooldown_sec: 300
+    rain_confirm_sec: 150
+    rain_heavy_wind_kmh: 22.0
+    rain_dry_reset_sec: 600
+    sheltered_doors: []
+    bedtime_check_time: "22:30"
+  solar_summary:
+    enabled: true
+    time: "17:15"
+  daily_briefing:
+    enabled: true
+    time: "21:30"
+  battery_alerts:
+    enabled: true
+    full_soc_pct: 99.5
+    full_reset_soc_pct: 94.0
+    low_soc_pct: 20.0
+    low_reset_soc_pct: 26.0
+    critical_soc_pct: 15.0
+    critical_reset_soc_pct: 22.0
+    evening_check_time: "17:00"
+    evening_notify_time: "19:00"
+    evening_min_soc_pct: 60.0
+    evening_fast_drop_soc_pct: 45.0
+  room_away:
+    enabled: true
+    confirm_away_minutes: 15
+    auto_turn_off: true
+  smart_curtain:
+    enabled: true
+    open_morning: "08:00"
+    close_noon: "12:00"
+    open_afternoon: "16:00"
+    close_evening: "18:00"
+  morning_ac_off:
+    enabled: true
+    time: "06:00"
+  morning_routines:
+    enabled: true
+    weather_time: "06:20"
+    holiday_time: "06:50"
+    rain_forecast_start_hour: 7
+    rain_forecast_end_hour: 21
+    rain_forecast_cooldown_sec: 10800
+  robot_vacuum:
+    enabled: true
+    warn_time: "16:15"
+    start_time: "16:20"
+    return_idle_time: "19:00"
+  pump_heater_notify:
+    enabled: true
+  maintenance_reminders:
+    enabled: true
+    remind_hour: 9
+    repeat_every_days: 3
+  away_mode:
+    enabled: true
+    confirm_away_minutes: 15
+    auto_turn_off_indoor: true
+  solar_surplus:
+    enabled: true
+    start_hour: 9
+    end_hour: 15
+    min_pv_w: 3500
+    min_soc_pct: 85
+    max_load_w: 1200
+    sustain_minutes: 5
+  google_home_tts:
+    enabled: true
+    tts_entity: ""
+    speaker_entity: ""
+    start_time: "06:15"
+    end_time: "22:30"

@@ -1,0 +1,709 @@
+"""Supervisor: 24/7 watchdog, health monitor, event-to-manager dispatcher, and recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any
+
+from house_manager.config import AppConfig
+from house_manager.engines.action_gateway import ActionGateway
+from house_manager.engines.ai_brain import AIBrain
+from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
+from house_manager.engines.context_engine import ContextEngine
+from house_manager.engines.event_engine import EventEngine, NormalizedEvent
+from house_manager.engines.memory_engine import MemoryEngine
+from house_manager.engines.notifier import CAMERA_LABELS, ZaloNotifier
+from house_manager.engines.policy_engine import ProposedAction
+from house_manager.ha.rest_client import HARestClient
+from house_manager.ha.ws_client import HAWebSocketClient
+from house_manager.managers.energy_manager import EnergyManager
+from house_manager.managers.environment_manager import EnvironmentManager
+from house_manager.managers.home_manager import HomeManager
+from house_manager.managers.security_manager import SecurityManager
+
+logger = logging.getLogger(__name__)
+
+
+class Supervisor:
+    """Coordinates all engines and managers 24/7 with health checks and recovery."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        ha_rest: HARestClient,
+        ha_ws: HAWebSocketClient,
+        event_engine: EventEngine,
+        context_engine: ContextEngine,
+        ai_brain: AIBrain,
+        action_gateway: ActionGateway,
+        memory_engine: MemoryEngine,
+        notifier: ZaloNotifier | None = None,
+    ) -> None:
+        self.config = config
+        self.ha_rest = ha_rest
+        self.ha_ws = ha_ws
+        self.event_engine = event_engine
+        self.context_engine = context_engine
+        self.ai_brain = ai_brain
+        self.action_gateway = action_gateway
+        self.memory_engine = memory_engine
+        self.notifier = notifier
+
+        self.managers = {
+            "home_manager": HomeManager(),
+            "energy_manager": EnergyManager(),
+            "security_manager": SecurityManager(),
+            "environment_manager": EnvironmentManager(),
+        }
+
+        self._stop_event = asyncio.Event()
+        self._ws_task: asyncio.Task[None] | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
+        self._started_at = time.time()
+        self._last_ha_sync_ok = False
+        self._last_ai_ok = False
+        self._eval_lock = asyncio.Lock()
+        self._runtime_mode: str = config.mode
+        # Track manual user adjustments on climate.* and fan.* so AI respects them
+        self._climate_user_override_ts: dict[str, float] = {}
+        self._fan_user_override_ts: dict[str, float] = {}
+        # Pending auto-off tasks for security deterrent lights turned ON from off -> on
+        self._security_auto_off_tasks: dict[str, asyncio.Task[None]] = {}
+        # Per-manager cooldown for non-critical event batches to avoid LLM bursts
+        self._last_manager_run_ts: dict[str, float] = {}
+        # Track fallback transition so we only alert Zalo once when switching to backup
+        self._was_using_fallback: bool = False
+        # 6 practical household butler utilities
+        self.utilities = ButlerUtilitiesEngine(self, cfg=config.settings.get("butler_utilities"))
+
+    @property
+    def current_mode(self) -> str:
+        return self._runtime_mode
+
+    def set_mode(self, new_mode: str) -> None:
+        valid_modes = set(self.config.policies.get("modes", {}).keys())
+        if new_mode not in valid_modes:
+            raise ValueError(f"Mode không hợp lệ: {new_mode}. Hợp lệ: {sorted(valid_modes)}")
+        self._runtime_mode = new_mode
+        logger.info("Supervisor mode switched to: %s", new_mode)
+
+    async def reload_house_config(self) -> None:
+        """Hot-reload settings.yaml, policies.yaml, and house_profile.yaml from CONFIG_DIR without restart."""
+        from house_manager.config import load_yaml
+        from house_manager.engines.policy_engine import PolicyEngine
+
+        cfg_dir = self.config.config_dir
+        self.config.settings = load_yaml(cfg_dir / "settings.yaml")
+        self.config.policies = load_yaml(cfg_dir / "policies.yaml")
+        self.config.house_profile = load_yaml(cfg_dir / "house_profile.yaml")
+        self.context_engine.update_house_profile(self.config.house_profile)
+        self.action_gateway._policy = PolicyEngine(
+            self.config.policies,
+            energy_limits=self.config.settings.get("energy_limits"),
+        )
+        notif_cfg = self.config.settings.get("notifications") or {}
+        if self.notifier is not None:
+            self.notifier.domain = str(notif_cfg.get("domain", self.notifier.domain))
+            self.notifier.service = str(notif_cfg.get("service", self.notifier.service))
+        self.utilities.reload_config(self.config.settings.get("butler_utilities"))
+        await self.utilities.load_persisted_state()
+        logger.info("Hot-reloaded house_profile, settings, and policies from %s", cfg_dir)
+
+    async def start(self) -> None:
+        """Initialize memory, sync HA states, and launch background WS + watchdog."""
+        await self.memory_engine.initialize()
+        if self.config.house_profile:
+            await self.memory_engine.save_house_profile("default", self.config.house_profile)
+        await self.utilities.load_persisted_state()
+        self.action_gateway.attach_memory(self.memory_engine)
+        if self.notifier is not None:
+            self.notifier.attach_context(self.context_engine)
+            self.action_gateway.attach_notifier(self.notifier)
+        self.event_engine.on_state_update(self._on_state_changed)
+        self.event_engine.on_batch(self.handle_event_batch)
+        self.ha_ws._on_reconnect = self.sync_ha_states
+
+        synced = await self.sync_ha_states()
+        self._last_ai_ok = await self.ai_brain.health_check()
+
+        self._ws_task = asyncio.create_task(self.ha_ws.run_forever(), name="ha_ws_listener")
+        self._watchdog_task = asyncio.create_task(self._watchdog_loop(), name="supervisor_watchdog")
+        logger.info("Supervisor started in mode=%s", self._runtime_mode)
+        if synced and self.notifier is not None and self.notifier.notify_on_startup:
+            await self.notifier.send(
+                title="🤖 AI House Manager đã khởi động",
+                message=(
+                    f"Chế độ: {self._runtime_mode}\n"
+                    f"Home Assistant: {self.context_engine.entity_count} entities\n"
+                    f"Model AI: {self.ai_brain.provider} / {self.ai_brain.active_model}"
+                ),
+            )
+
+    async def _on_state_changed(self, entity_id: str, state_obj: dict[str, Any]) -> None:
+        """Update ContextEngine and detect if the user manually overrode a recent AI action."""
+        prev_obj = self.context_engine.get_state(entity_id)
+        await self.context_engine.update_state(entity_id, state_obj)
+        new_state = state_obj.get("state")
+        recent = self.action_gateway.get_recent_ai_target(entity_id, window_sec=300.0)
+
+        # Detect manual temperature adjustment on climate.* entities
+        if entity_id.startswith("climate."):
+            new_temp = (state_obj.get("attributes") or {}).get("temperature")
+            old_temp = (prev_obj.get("attributes") or {}).get("temperature") if prev_obj else None
+            if new_temp is not None and old_temp is not None and str(new_temp) != str(old_temp):
+                is_our_recent = self.action_gateway.is_ai_action_in_flight(entity_id, grace_sec=12.0)
+                if not is_our_recent:
+                    self._climate_user_override_ts[entity_id] = time.time()
+                    logger.info(
+                        "Manual AC temperature override detected on %s: %s°C -> %s°C",
+                        entity_id,
+                        old_temp,
+                        new_temp,
+                    )
+                    await self.memory_engine.log_user_override(
+                        entity_id=entity_id,
+                        ai_state=f"{old_temp}°C",
+                        user_state=f"{new_temp}°C",
+                        note="Người dùng chỉnh tay nhiệt độ điều hòa",
+                    )
+
+        # Detect manual speed adjustment on fan.* entities (ignore turning fan off -> 0%)
+        if entity_id.startswith("fan."):
+            new_pct = (state_obj.get("attributes") or {}).get("percentage")
+            old_pct = (prev_obj.get("attributes") or {}).get("percentage") if prev_obj else None
+            if (
+                new_state == "on"
+                and new_pct is not None
+                and float(new_pct) > 0
+                and old_pct is not None
+                and str(new_pct) != str(old_pct)
+            ):
+                is_our_recent = self.action_gateway.is_ai_action_in_flight(entity_id, grace_sec=12.0)
+                if not is_our_recent:
+                    self._fan_user_override_ts[entity_id] = time.time()
+                    logger.info(
+                        "Manual fan speed override detected on %s: %s%% -> %s%%",
+                        entity_id,
+                        old_pct,
+                        new_pct,
+                    )
+                    await self.memory_engine.log_user_override(
+                        entity_id=entity_id,
+                        ai_state=f"{old_pct}%",
+                        user_state=f"{new_pct}%",
+                        note="Người dùng chỉnh tay tốc độ quạt",
+                    )
+
+        if (
+            recent
+            and not recent.get("in_flight")
+            and new_state != recent.get("after")
+            and (time.time() - float(recent["ts"])) >= 2.0
+        ):
+            if not entity_id.startswith("climate.") and not entity_id.startswith("fan."):
+                logger.info(
+                    "User override detected on %s: AI set '%s', user changed to '%s'",
+                    entity_id,
+                    recent.get("after"),
+                    new_state,
+                )
+                await self.memory_engine.log_user_override(
+                    entity_id=entity_id,
+                    ai_state=recent.get("after"),
+                    user_state=str(new_state),
+                    note="Phát hiện người dùng điều chỉnh thủ công sau hành động của AI",
+                )
+                self.action_gateway.clear_ai_target(entity_id)
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        self.ha_ws.stop()
+        for task in (self._ws_task, self._watchdog_task, *self._security_auto_off_tasks.values()):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._security_auto_off_tasks.clear()
+        await self.ha_rest.close()
+        await self.memory_engine.close()
+        logger.info("Supervisor stopped cleanly.")
+
+    async def sync_ha_states(self) -> bool:
+        """Pull full state snapshot from HA REST API."""
+        token = self.config.env.ha_token
+        if not token or token == "replace_with_long_lived_access_token":
+            logger.warning("HA_TOKEN chưa được cấu hình; bỏ qua sync_ha_states.")
+            self._last_ha_sync_ok = False
+            return False
+        try:
+            states = await self.ha_rest.get_states()
+            self.context_engine.load_all_states(states)
+            self._last_ha_sync_ok = True
+            logger.info("Synced %d entities from Home Assistant.", len(states))
+            return True
+        except Exception as exc:
+            self._last_ha_sync_ok = False
+            logger.error("Failed to sync HA states: %s", exc)
+            await self.memory_engine.log_anomaly("supervisor", "high", f"Mất kết nối HA REST: {exc}")
+            return False
+
+    def _extract_camera_keys_from_batch(self, batch: list[NormalizedEvent]) -> tuple[list[str], bool]:
+        """Identify camera keys triggered by person detection and whether non-camera security events exist."""
+        cam_map = self.config.settings.get("security_vision", {}).get("camera_map", {})
+        cam_keys: list[str] = []
+        has_other_security = False
+
+        for ev in batch:
+            if ev.category != "security":
+                continue
+            eid = ev.entity_id.lower()
+            matched_cam = None
+            for cam_key in cam_map:
+                if (
+                    eid == f"binary_sensor.{cam_key}_person_occupancy"
+                    or eid == f"image.{cam_key}_person"
+                ) and ev.new_state != "off":
+                    matched_cam = cam_key
+                    break
+            if matched_cam:
+                if matched_cam not in cam_keys:
+                    cam_keys.append(matched_cam)
+            else:
+                has_other_security = True
+        return cam_keys, has_other_security
+
+    async def verify_camera_security(
+        self,
+        camera_key: str,
+        trigger_alert: bool = True,
+    ) -> dict[str, Any]:
+        """Fetch real camera snapshot + Frigate person image and verify via AI Vision before alerting."""
+        vis_cfg = self.config.settings.get("security_vision", {})
+        cam_map = vis_cfg.get("camera_map", {})
+        cam_info = cam_map.get(camera_key)
+        if not cam_info:
+            raise ValueError(f"Camera '{camera_key}' không có trong security_vision.camera_map")
+
+        cam_entity = cam_info["camera"]
+        deterrent_light = cam_info.get("deterrent_light")
+        is_public_sidewalk = bool(cam_info.get("is_public_sidewalk", False))
+        zone_desc = cam_info.get("zone_desc", camera_key)
+        min_conf = float(vis_cfg.get("min_confidence", 0.82))
+        night_start = int(vis_cfg.get("night_start_hour", 21))
+        night_end = int(vis_cfg.get("night_end_hour", 6))
+        daytime_quiet = bool(vis_cfg.get("daytime_quiet_when_family_home", True))
+
+        # Capture ONE authoritative snapshot file and analyze THAT exact JPEG (never mix stale Frigate images!)
+        images: list[bytes] = []
+        captured_photo_path: str | None = None
+        try:
+            jpg_bytes, captured_photo_path = await self.ha_rest.capture_and_fetch_snapshot(cam_entity, camera_key)
+            images.append(jpg_bytes)
+        except Exception as exc:
+            logger.warning("capture_and_fetch_snapshot failed for %s, falling back to camera_proxy: %s", cam_entity, exc)
+            try:
+                images.append(await self.ha_rest.get_camera_snapshot(cam_entity))
+            except Exception as exc2:
+                logger.warning("Failed to fetch camera snapshot for %s: %s", cam_entity, exc2)
+
+        snap = self.context_engine.build_snapshot()
+        family_home = [
+            str(p.get("name") or p.get("entity_id"))
+            for p in snap.get("presence", [])
+            if str(p.get("entity_id", "")).startswith("person.") and p.get("state") == "home"
+        ]
+        local_hour = int(snap.get("local_hour", 12))
+        local_time = str(snap.get("local_time", ""))
+        is_night = local_hour >= night_start or local_hour < night_end
+
+        # During daytime when family is home (and NOT in Away Mode), skip routine public sidewalk triggers
+        if (
+            daytime_quiet
+            and is_public_sidewalk
+            and not is_night
+            and family_home
+            and not self.utilities.away_mode_active
+            and trigger_alert
+        ):
+            logger.info("Skipping daytime public-sidewalk alert for %s while family is home.", camera_key)
+            return {
+                "camera_key": camera_key,
+                "images_analyzed": 0,
+                "should_alert": False,
+                "zalo_sent": False,
+                "vision": {
+                    "camera_key": camera_key,
+                    "verified": True,
+                    "has_real_person": False,
+                    "suspicious": False,
+                    "confidence": 1.0,
+                    "activity": "Ban ngày có người nhà ở nhà",
+                    "reason": "Bỏ qua cảnh báo khu vực vỉa hè ban ngày khi gia đình đang ở nhà để tránh làm phiền.",
+                },
+                "actions": [],
+            }
+
+        res = await self.ai_brain.verify_camera_images(
+            camera_key=camera_key,
+            images_bytes=images,
+            zone_desc=zone_desc,
+            local_time=local_time,
+            local_hour=local_hour,
+            family_home=family_home,
+            max_width=int(vis_cfg.get("max_image_width", 1024)),
+            quality=int(vis_cfg.get("jpeg_quality", 82)),
+        )
+        should_alert = res.should_alert(min_confidence=min_conf)
+
+        await self.memory_engine.log_decision(
+            {
+                "manager": "security_vision",
+                "summary": (
+                    f"[{camera_key}] {'KHẢ NGHI' if should_alert else 'Bình thường/Chặn báo giả'} "
+                    f"(người={res.has_real_person}, khả_nghi={res.suspicious}, conf={res.confidence:.2f}): "
+                    f"{res.activity or res.reason}"
+                ),
+                "risk_level": "high" if should_alert else "low",
+                "no_action_needed": not should_alert,
+                "vision": res.to_dict(),
+            }
+        )
+
+        actions_executed: list[dict[str, Any]] = []
+        zalo_sent = False
+        if should_alert and trigger_alert:
+            area_name = CAMERA_LABELS.get(camera_key, camera_key)
+            caption = (
+                f"🚨 Quản gia báo động an ninh — {area_name}\n"
+                f"Dạ em quan sát thấy có người khả nghi ở khu vực {area_name.lower()} "
+                f"(mức độ chắc chắn {int(res.confidence * 100)}%).\n"
+                f"• Ghi nhận: {res.activity}\n"
+                f"• Nhận định: {res.reason}\n"
+                f"Gia đình kiểm tra giúp em ngay nhé ạ!"
+            )
+            if self.notifier is not None:
+                zalo_sent = await self.notifier.send_camera_alert_photo(
+                    cam_entity,
+                    camera_key,
+                    caption,
+                    existing_photo_path=captured_photo_path,
+                )
+
+            # Turn on deterrent light ONLY at night and auto-off after 5 minutes
+            if is_night and deterrent_light and self._runtime_mode in ("stage2_basic", "full_auto"):
+                exec_res = await self.action_gateway.execute_plan(
+                    [
+                        ProposedAction(
+                            domain="light",
+                            service="turn_on",
+                            entity_id=deterrent_light,
+                            reason=f"Em bật sáng khu vực {area_name.lower()} để cảnh giác và sẽ tự tắt lại sau 5 phút ạ.",
+                            manager="security_manager",
+                            expected_state="on",
+                        )
+                    ],
+                    mode=self._runtime_mode,
+                )
+                actions_executed = [r.to_dict() for r in exec_res]
+                auto_off_sec = float(
+                    self.config.settings.get("supervisor", {}).get("security_deterrent_auto_off_sec", 300)
+                )
+                for r in exec_res:
+                    if r.allowed and r.executed and r.verified and r.before_state == "off" and r.after_state == "on":
+                        self._schedule_security_light_auto_off(deterrent_light, delay_sec=auto_off_sec)
+        else:
+            logger.info(
+                "Security Vision [%s]: alert suppressed (verified=%s, person=%s, suspicious=%s, conf=%.2f) | %s",
+                camera_key,
+                res.verified,
+                res.has_real_person,
+                res.suspicious,
+                res.confidence,
+                res.reason,
+            )
+
+        return {
+            "camera_key": camera_key,
+            "images_analyzed": len(images),
+            "should_alert": should_alert,
+            "zalo_sent": zalo_sent,
+            "vision": res.to_dict(),
+            "actions": actions_executed,
+        }
+
+    async def handle_event_batch(self, batch: list[NormalizedEvent]) -> None:
+        """Route important/critical event batches to relevant managers (with Vision gate for cameras)."""
+        for ev in batch:
+            await self.memory_engine.log_event(ev.to_dict())
+
+        vis_cfg = self.config.settings.get("security_vision", {})
+        vision_enabled = bool(vis_cfg.get("enabled", True))
+        cam_keys, has_other_security = self._extract_camera_keys_from_batch(batch)
+
+        # Vision gate: verify camera person detections with actual images before alerting
+        if vision_enabled and cam_keys:
+            async with self._eval_lock:
+                for ck in cam_keys:
+                    await self.verify_camera_security(ck, trigger_alert=True)
+
+        categories = {ev.category for ev in batch}
+        target_managers: list[str] = []
+        if "energy" in categories:
+            target_managers.append("energy_manager")
+        if "security" in categories:
+            # Skip text-only security_manager if batch ONLY had camera detections already handled by Vision
+            if not (vision_enabled and cam_keys and not has_other_security):
+                target_managers.append("security_manager")
+        if "environment" in categories:
+            target_managers.append("environment_manager")
+        if "home" in categories:
+            target_managers.append("home_manager")
+
+        if not target_managers:
+            return
+
+        has_critical = any(ev.severity == "critical" for ev in batch)
+        min_interval = float(
+            self.config.settings.get("supervisor", {}).get("manager_min_interval_sec", 180)
+        )
+        now = time.time()
+
+        async with self._eval_lock:
+            for m_name in target_managers:
+                last_run = self._last_manager_run_ts.get(m_name, 0.0)
+                if not has_critical and (now - last_run) < min_interval:
+                    logger.debug(
+                        "Skipping %s batch run within cooldown (%.0fs remaining).",
+                        m_name,
+                        min_interval - (now - last_run),
+                    )
+                    continue
+                self._last_manager_run_ts[m_name] = time.time()
+                await self.run_manager_cycle(m_name)
+
+    async def run_manager_cycle(self, manager_name: str) -> dict[str, Any]:
+        """Run one analyze -> policy -> action cycle for a specific manager."""
+        manager = self.managers.get(manager_name)
+        if not manager:
+            raise ValueError(f"Unknown manager: {manager_name}")
+
+        snapshot = self.context_engine.build_snapshot()
+        respect_sec = float(self.config.settings.get("supervisor", {}).get("climate_user_override_respect_sec", 1800))
+        now_ts = time.time()
+        snapshot["climate_user_override_protected"] = [
+            eid for eid, ts in self._climate_user_override_ts.items() if (now_ts - ts) < respect_sec
+        ]
+        snapshot["fan_user_override_protected"] = [
+            eid for eid, ts in self._fan_user_override_ts.items() if (now_ts - ts) < respect_sec
+        ]
+        recent_events = self.event_engine.get_recent_events(limit=30)
+        plan = await manager.evaluate(self.ai_brain, snapshot, recent_events)
+        plan_dict = plan.to_dict()
+        await self.memory_engine.log_decision(plan_dict)
+
+        # Notify once when primary (e.g. 9router) fails over to backup (ollama)
+        now_fb = self.ai_brain.using_fallback
+        if now_fb and not self._was_using_fallback:
+            self._was_using_fallback = True
+            fb_msg = (
+                f"Đã tự động chuyển sang AI dự phòng '{self.ai_brain.active_provider}' "
+                f"({self.ai_brain.active_model}). Lý do: {self.ai_brain.fallback_reason}"
+            )
+            await self.memory_engine.log_anomaly("ai_brain", "medium", fb_msg)
+            if self.notifier is not None:
+                await self.notifier.report_anomaly("ai_brain", "medium", fb_msg)
+        elif not now_fb and self._was_using_fallback:
+            self._was_using_fallback = False
+
+        if plan.error:
+            await self.memory_engine.log_anomaly(
+                "ai_brain", "medium", f"AI lỗi ở {manager_name}: {plan.error}"
+            )
+            if self.notifier is not None and self.ai_brain.consecutive_failures >= 2:
+                await self.notifier.report_anomaly("ai_brain", "medium", f"AI lỗi ở {manager_name}: {plan.error}")
+            return {"plan": plan_dict, "execution": []}
+
+        if plan.risk_level in ("high", "critical") and self.notifier is not None:
+            await self.notifier.report_anomaly(
+                manager_name,
+                plan.risk_level,
+                plan.summary or "Phát hiện rủi ro mức cao",
+            )
+
+        if plan.no_action_needed or not plan.actions:
+            return {"plan": plan_dict, "execution": []}
+
+        # In readonly mode, PolicyEngine still logs/blocks any action; Gateway will not execute
+        results = await self.action_gateway.execute_plan(
+            plan.actions,
+            mode=self._runtime_mode,
+            context_overrides={
+                "climate_user_override_protected": snapshot["climate_user_override_protected"],
+                "fan_user_override_protected": snapshot["fan_user_override_protected"],
+            },
+        )
+        # Schedule auto-off for deterrent lights turned ON from off -> on by security_manager
+        if manager_name == "security_manager":
+            auto_off_sec = float(
+                self.config.settings.get("supervisor", {}).get("security_deterrent_auto_off_sec", 300)
+            )
+            for res in results:
+                if (
+                    res.allowed
+                    and res.executed
+                    and res.verified
+                    and res.service == "light.turn_on"
+                    and res.entity_id
+                    and res.before_state == "off"
+                    and res.after_state == "on"
+                ):
+                    self._schedule_security_light_auto_off(res.entity_id, delay_sec=auto_off_sec)
+        return {
+            "plan": plan_dict,
+            "execution": [r.to_dict() for r in results],
+        }
+
+    def _schedule_security_light_auto_off(self, entity_id: str, delay_sec: float = 300.0) -> None:
+        old = self._security_auto_off_tasks.get(entity_id)
+        if old and not old.done():
+            old.cancel()
+        logger.info("Scheduled security auto-off for %s in %.0fs.", entity_id, delay_sec)
+        self._security_auto_off_tasks[entity_id] = asyncio.create_task(
+            self._security_auto_off_worker(entity_id, delay_sec),
+            name=f"sec_auto_off_{entity_id}",
+        )
+
+    async def _security_auto_off_worker(self, entity_id: str, delay_sec: float) -> None:
+        try:
+            await asyncio.sleep(delay_sec)
+            # Extend up to 3 times if any configured exterior camera still detects a person
+            cam_map = (self.config.settings.get("security_vision") or {}).get("camera_map") or {}
+            person_sensors = [
+                f"binary_sensor.{cam_key}_person_occupancy"
+                for cam_key, ccfg in cam_map.items()
+                if isinstance(ccfg, dict) and ccfg.get("deterrent_light")
+            ]
+            for _ in range(3):
+                if person_sensors and any((self.context_engine.get_state(s) or {}).get("state") == "on" for s in person_sensors):
+                    await asyncio.sleep(120)
+                else:
+                    break
+
+            cur = self.context_engine.get_state(entity_id)
+            if not cur or cur.get("state") != "on":
+                return
+
+            self.action_gateway._policy.clear_cooldown(entity_id)
+            await self.action_gateway.execute_plan(
+                [
+                    ProposedAction(
+                        domain="light",
+                        service="turn_off",
+                        entity_id=entity_id,
+                        reason="Khu vực bên ngoài đã yên tĩnh và an toàn sau 5 phút nên em tắt đèn lại ạ.",
+                        manager="security_manager",
+                        expected_state="off",
+                    )
+                ],
+                mode=self._runtime_mode,
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Error in security auto-off worker for %s", entity_id)
+        finally:
+            self._security_auto_off_tasks.pop(entity_id, None)
+
+    async def _watchdog_loop(self) -> None:
+        sup_cfg = self.config.settings.get("supervisor", {})
+        interval = float(sup_cfg.get("health_check_interval_sec", 30))
+        stale_threshold = float(sup_cfg.get("ha_stale_threshold_sec", 120))
+        report_interval = float(sup_cfg.get("periodic_report_interval_sec", 1800))
+        climate_interval = float(sup_cfg.get("climate_optimize_interval_sec", 600))
+        last_report = time.time()
+        last_climate_opt = time.time()
+
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+
+            # 1. Check HA WS freshness
+            age = self.ha_ws.last_message_age_sec
+            if self.ha_ws.connected and age is not None and age > stale_threshold:
+                logger.warning("HA WebSocket stale (%.0fs); triggering REST re-sync.", age)
+                await self.sync_ha_states()
+
+            # 2. Check AI Brain health
+            self._last_ai_ok = await self.ai_brain.health_check()
+            max_ai_fail = int(sup_cfg.get("ai_max_consecutive_failures", 3))
+            if self.ai_brain.consecutive_failures >= max_ai_fail:
+                await self.memory_engine.log_anomaly(
+                    "supervisor",
+                    "high",
+                    f"AI Brain lỗi liên tiếp {self.ai_brain.consecutive_failures} lần",
+                    {"last_error": self.ai_brain.last_error},
+                )
+
+            # 3. Periodic smart AI climate & fan comfort optimization (when any AC or Fan is running)
+            if self._runtime_mode in ("stage2_basic", "full_auto") and (time.time() - last_climate_opt) >= climate_interval:
+                last_climate_opt = time.time()
+                snap = self.context_engine.build_snapshot()
+                units = (snap.get("climate_details") or {}).get("units") or []
+                fans = snap.get("fan_details") or []
+                active_acs = [u for u in units if u.get("hvac_mode") in ("cool", "dry")]
+                active_fans = [f for f in fans if f.get("state") == "on"]
+                if active_acs or active_fans:
+                    logger.info(
+                        "Running periodic AI comfort optimization for %d AC(s) and %d Fan(s).",
+                        len(active_acs),
+                        len(active_fans),
+                    )
+                    async with self._eval_lock:
+                        await self.run_manager_cycle("home_manager")
+
+            # 3b. Run 6 Butler Utilities (fridge/doors, 21:30 briefing, maintenance, away mode, solar surplus, TTS)
+            try:
+                await self.utilities.tick()
+            except Exception:
+                logger.exception("Error in ButlerUtilitiesEngine tick")
+
+            # 4. Periodic health report
+            if (time.time() - last_report) >= report_interval:
+                last_report = time.time()
+                logger.info(
+                    "Supervisor Periodic Report | uptime=%.0fs entities=%d ws_connected=%s ai_ok=%s",
+                    time.time() - self._started_at,
+                    self.context_engine.entity_count,
+                    self.ha_ws.connected,
+                    self._last_ai_ok,
+                )
+
+    def get_health(self) -> dict[str, Any]:
+        ai_status = self.ai_brain.get_status()
+        return {
+            "status": "ok" if (self._last_ha_sync_ok or not self.config.env.ha_token) else "degraded",
+            "mode": self._runtime_mode,
+            "uptime_sec": round(time.time() - self._started_at, 1),
+            "ha_rest_synced": self._last_ha_sync_ok,
+            "ha_ws_connected": self.ha_ws.connected,
+            "ha_ws_reconnects": self.ha_ws.reconnect_count,
+            "ha_ws_last_msg_age_sec": self.ha_ws.last_message_age_sec,
+            "ai_provider": self.ai_brain.provider,
+            "ai_fallback_provider": self.ai_brain.fallback_provider or None,
+            "ai_active_provider": self.ai_brain.active_provider,
+            "ai_using_fallback": self.ai_brain.using_fallback,
+            "ai_fallback_reason": self.ai_brain.fallback_reason,
+            "ai_model": self.ai_brain.active_model,
+            "ai_status": ai_status,
+            "ai_healthy": self._last_ai_ok,
+            "zalo_enabled": self.notifier.enabled if self.notifier is not None else False,
+            "entity_count": self.context_engine.entity_count,
+            "event_stats": self.event_engine.stats,
+        }

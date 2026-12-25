@@ -1,0 +1,1071 @@
+"""AI Brain: 9Router (primary) + Ollama (auto-backup) + OpenAI-compatible reasoning engine."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from house_manager.engines.policy_engine import ProposedAction
+
+logger = logging.getLogger(__name__)
+
+QUOTA_ERROR_KEYWORDS = (
+    "quota",
+    "insufficient_quota",
+    "rate_limit",
+    "rate limit",
+    "too many requests",
+    "credit",
+    "billing",
+    "exhausted",
+    "out of token",
+    "token limit",
+    "payment required",
+)
+
+
+@dataclass
+class VisionVerificationResult:
+    """Structured result from AI Vision verification of camera snapshots."""
+
+    camera_key: str
+    verified: bool
+    has_real_person: bool
+    suspicious: bool
+    confidence: float
+    activity: str
+    reason: str
+    provider_used: str = ""
+    model_used: str = ""
+    used_fallback: bool = False
+    error: str | None = None
+
+    def should_alert(self, min_confidence: float = 0.72) -> bool:
+        return (
+            self.verified
+            and self.has_real_person
+            and self.suspicious
+            and self.confidence >= min_confidence
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "camera_key": self.camera_key,
+            "verified": self.verified,
+            "has_real_person": self.has_real_person,
+            "suspicious": self.suspicious,
+            "confidence": self.confidence,
+            "activity": self.activity,
+            "reason": self.reason,
+            "provider_used": self.provider_used,
+            "model_used": self.model_used,
+            "used_fallback": self.used_fallback,
+            "error": self.error,
+        }
+
+
+@dataclass
+class AIPlan:
+    """Structured output from the AI Brain."""
+
+    manager: str
+    summary: str
+    risk_level: str = "low"  # low | medium | high | critical
+    no_action_needed: bool = True
+    conflicts: list[str] = field(default_factory=list)
+    actions: list[ProposedAction] = field(default_factory=list)
+    raw_response: str = ""
+    error: str | None = None
+    provider_used: str = ""
+    model_used: str = ""
+    used_fallback: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "manager": self.manager,
+            "summary": self.summary,
+            "risk_level": self.risk_level,
+            "no_action_needed": self.no_action_needed,
+            "conflicts": self.conflicts,
+            "actions": [
+                {
+                    "domain": a.domain,
+                    "service": a.service,
+                    "entity_id": a.entity_id,
+                    "data": a.data,
+                    "reason": a.reason,
+                    "expected_state": a.expected_state,
+                }
+                for a in self.actions
+            ],
+            "provider_used": self.provider_used,
+            "model_used": self.model_used,
+            "used_fallback": self.used_fallback,
+            "error": self.error,
+        }
+
+
+class AIBrain:
+    """Handles LLM inference with 9Router primary and automatic Ollama backup on quota/error."""
+
+    def __init__(
+        self,
+        provider: str = "9router",
+        fallback_provider: str = "ollama",
+        ninerouter_base_url: str = "http://127.0.0.1:20128/v1",
+        ninerouter_api_key: str = "",
+        ninerouter_model: str = "auto",
+        ninerouter_vision_model: str = "auto",
+        ninerouter_pool_cfg: dict[str, Any] | None = None,
+        ollama_base_url: str = "http://127.0.0.1:11434",
+        ollama_model: str = "qwen2.5:7b",
+        ollama_vision_model: str = "",
+        openai_base_url: str = "https://api.openai.com/v1",
+        openai_api_key: str = "",
+        openai_model: str = "gpt-4o-mini",
+        timeout_sec: float = 120.0,
+        primary_remote_timeout_sec: float = 35.0,
+        temperature: float = 0.1,
+        max_tokens: int = 800,
+        fallback_cooldown_sec: float = 300.0,
+    ) -> None:
+        self.provider = provider.lower().strip()
+        self.fallback_provider = fallback_provider.lower().strip() if fallback_provider else ""
+
+        self.ninerouter_base_url = ninerouter_base_url.rstrip("/")
+        self.ninerouter_api_key = ninerouter_api_key
+        self.ninerouter_model = ninerouter_model
+        self.ninerouter_vision_model = ninerouter_vision_model
+        pool_cfg = ninerouter_pool_cfg or {}
+        self.ninerouter_text_pool: list[str] = list(
+            pool_cfg.get("text_models")
+            or [
+                "kr/claude-haiku-4.5",
+                "oc/deepseek-v4.1-flash-free",
+                "gemini/gemini-3.1-flash-lite",
+                "kr/deepseek-3.2",
+                "kr/claude-sonnet-4.5",
+                "oc/mimo-v2.6-flash-free",
+                "kr/MiniMax-M2.5",
+            ]
+        )
+        self.ninerouter_vision_pool: list[str] = list(
+            pool_cfg.get("vision_models")
+            or [
+                "kr/claude-haiku-4.5",
+                "kr/claude-sonnet-4.5",
+                "gemini/gemini-3.1-flash-lite",
+            ]
+        )
+        self.max_attempts_per_call: int = int(pool_cfg.get("max_attempts_per_call", 4))
+        self.quota_cooldown_sec: float = float(pool_cfg.get("quota_cooldown_sec", 900))
+        self.error_cooldown_sec: float = float(pool_cfg.get("error_cooldown_sec", 300))
+        self.invalid_model_cooldown_sec: float = float(pool_cfg.get("invalid_model_cooldown_sec", 3600))
+
+        self.ollama_base_url = ollama_base_url.rstrip("/")
+        self.ollama_model = ollama_model
+        self.ollama_vision_model = ollama_vision_model
+
+        self.openai_base_url = openai_base_url.rstrip("/")
+        self.openai_api_key = openai_api_key
+        self.openai_model = openai_model
+
+        self.timeout_sec = timeout_sec
+        self.primary_remote_timeout_sec = primary_remote_timeout_sec
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.fallback_cooldown_sec = fallback_cooldown_sec
+
+        self.consecutive_failures = 0
+        self._last_error: str | None = None
+        self._fallback_until: float = 0.0
+        self._fallback_reason: str | None = None
+        self._last_used_provider: str = self.provider
+        self._last_used_model: str = self.get_model_for(self.provider)
+        self._primary_healthy: bool = False
+        self._fallback_healthy: bool = False
+        # Per-model rotation cursors and cooldowns: model_id -> (until_ts, reason)
+        self._model_cooldowns: dict[str, tuple[float, str]] = {}
+        self._text_rr_index: int = 0
+        self._vision_rr_index: int = 0
+        self._cached_9r_catalog: set[str] | None = None
+        self._cached_9r_catalog_ts: float = 0.0
+
+    def get_model_for(self, provider: str) -> str:
+        p = provider.lower()
+        if p == "9router":
+            m = self.ninerouter_model.strip()
+            return "auto (xoay vòng)" if (not m or m.lower() == "auto") else m
+        if p == "ollama":
+            return self.ollama_model
+        return self.openai_model
+
+    @property
+    def using_fallback(self) -> bool:
+        return bool(
+            self.fallback_provider
+            and self.fallback_provider != self.provider
+            and time.time() < self._fallback_until
+        )
+
+    @property
+    def active_provider(self) -> str:
+        return self.fallback_provider if self.using_fallback else self.provider
+
+    @property
+    def active_model(self) -> str:
+        return self.get_model_for(self.active_provider)
+
+    @property
+    def fallback_reason(self) -> str | None:
+        return self._fallback_reason if self.using_fallback else None
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    def reset_fallback(self) -> None:
+        """Immediately allow retrying the primary provider and clear per-model cooldowns."""
+        self._fallback_until = 0.0
+        self._fallback_reason = None
+        self._model_cooldowns.clear()
+
+    def switch_model(
+        self,
+        provider: str,
+        model: str,
+        fallback_provider: str | None = None,
+    ) -> None:
+        self.provider = provider.lower().strip()
+        if fallback_provider is not None:
+            self.fallback_provider = fallback_provider.lower().strip()
+        if self.provider == "9router":
+            self.ninerouter_model = model
+        elif self.provider == "ollama":
+            self.ollama_model = model
+        else:
+            self.openai_model = model
+        self.reset_fallback()
+        logger.info(
+            "AI Brain switched to primary=%s model=%s (backup=%s)",
+            self.provider,
+            model,
+            self.fallback_provider or "none",
+        )
+
+    def get_status(self) -> dict[str, Any]:
+        now = time.time()
+        remaining = max(0, int(self._fallback_until - now)) if self.using_fallback else 0
+        cooling = {
+            m: {"retry_in_sec": max(0, int(until - now)), "reason": reason}
+            for m, (until, reason) in self._model_cooldowns.items()
+            if until > now
+        }
+        return {
+            "primary_provider": self.provider,
+            "primary_model": self.get_model_for(self.provider),
+            "primary_healthy": self._primary_healthy,
+            "fallback_provider": self.fallback_provider or None,
+            "fallback_model": self.get_model_for(self.fallback_provider) if self.fallback_provider else None,
+            "fallback_healthy": self._fallback_healthy,
+            "active_provider": self.active_provider,
+            "active_model": self.active_model,
+            "using_fallback": self.using_fallback,
+            "fallback_reason": self.fallback_reason,
+            "fallback_retry_in_sec": remaining,
+            "last_used_provider": self._last_used_provider,
+            "last_used_model": self._last_used_model,
+            "text_pool_size": len(self.ninerouter_text_pool),
+            "vision_pool_size": len(self.ninerouter_vision_pool),
+            "cooling_down_models": cooling,
+        }
+
+    async def _get_9r_catalog(self) -> set[str]:
+        now = time.time()
+        if self._cached_9r_catalog is not None and (now - self._cached_9r_catalog_ts) < 600.0:
+            return self._cached_9r_catalog
+        models = await self.list_models("9router")
+        if models:
+            self._cached_9r_catalog = set(models)
+            self._cached_9r_catalog_ts = now
+            return self._cached_9r_catalog
+        return self._cached_9r_catalog or set()
+
+    async def _pick_ninerouter_candidates(self, kind: str = "text") -> list[str]:
+        """Build a round-robin ordered list of healthy 9Router models, skipping cooling-down ones."""
+        now = time.time()
+        pool = list(self.ninerouter_vision_pool if kind == "vision" else self.ninerouter_text_pool)
+        preferred = (self.ninerouter_vision_model if kind == "vision" else self.ninerouter_model).strip()
+
+        catalog = await self._get_9r_catalog()
+        if catalog:
+            filtered = [m for m in pool if m in catalog]
+            if filtered:
+                pool = filtered
+
+        if not pool and catalog:
+            # Fallback to live catalog excluding TTS/transcribe/image-gen/audio models
+            excluded = ("tts", "transcribe", "lyria", "nano-banana", "live", "genie", "computer-use")
+            pool = [m for m in sorted(catalog) if not any(x in m.lower() for x in excluded)][:12]
+
+        # Rotate starting position for round-robin quota spreading when in auto mode
+        is_auto = (not preferred) or preferred.lower() == "auto"
+        if pool:
+            if is_auto:
+                cursor = self._vision_rr_index if kind == "vision" else self._text_rr_index
+                start = cursor % len(pool)
+                ordered = pool[start:] + pool[:start]
+            else:
+                ordered = [preferred] + [m for m in pool if m != preferred]
+        else:
+            ordered = [preferred] if (preferred and preferred.lower() != "auto") else []
+
+        # Skip models currently on cooldown (quota/error)
+        ready = [m for m in ordered if self._model_cooldowns.get(m, (0.0, ""))[0] <= now]
+        return ready
+
+    def _mark_model_failed(self, model: str, exc: Exception) -> str:
+        reason = self._classify_failure_reason(f"9router/{model}", exc)
+        now = time.time()
+        if isinstance(exc, httpx.HTTPStatusError):
+            code = exc.response.status_code
+            body = (exc.response.text or "").lower()
+            if code in (402, 429) or any(k in body for k in QUOTA_ERROR_KEYWORDS):
+                cd = self.quota_cooldown_sec
+            elif code in (400, 404) and ("invalid model" in body or "not found" in body):
+                cd = self.invalid_model_cooldown_sec
+            else:
+                cd = self.error_cooldown_sec
+        else:
+            cd = self.error_cooldown_sec
+        self._model_cooldowns[model] = (now + cd, reason)
+        logger.warning("Model '%s' put on %.0fs cooldown: %s", model, cd, reason)
+        return reason
+
+    async def list_models(self, provider: str | None = None) -> list[str]:
+        """Discover live available models from 9Router, Ollama, or OpenAI."""
+        target = (provider or self.provider).lower()
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                if target == "ollama":
+                    resp = await client.get(f"{self.ollama_base_url}/api/tags")
+                    resp.raise_for_status()
+                    return [m["name"] for m in resp.json().get("models", []) if "name" in m]
+                if target == "9router":
+                    headers = (
+                        {"Authorization": f"Bearer {self.ninerouter_api_key}"}
+                        if self.ninerouter_api_key
+                        else {}
+                    )
+                    resp = await client.get(f"{self.ninerouter_base_url}/models", headers=headers)
+                    resp.raise_for_status()
+                    data = resp.json().get("data", [])
+                    return [str(m["id"]) for m in data if isinstance(m, dict) and m.get("id")]
+                if target == "openai" and self.openai_api_key:
+                    resp = await client.get(
+                        f"{self.openai_base_url}/models",
+                        headers={"Authorization": f"Bearer {self.openai_api_key}"},
+                    )
+                    resp.raise_for_status()
+                    return [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
+        except Exception as exc:
+            logger.debug("list_models(%s) failed: %s", target, exc)
+        return []
+
+    async def _check_provider_health(self, provider: str) -> bool:
+        p = provider.lower()
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                if p == "ollama":
+                    resp = await client.get(f"{self.ollama_base_url}/api/tags")
+                    return resp.status_code == 200
+                if p == "9router":
+                    headers = (
+                        {"Authorization": f"Bearer {self.ninerouter_api_key}"}
+                        if self.ninerouter_api_key
+                        else {}
+                    )
+                    resp = await client.get(f"{self.ninerouter_base_url}/models", headers=headers)
+                    return resp.status_code == 200
+                if p == "openai":
+                    if not self.openai_api_key:
+                        return False
+                    resp = await client.get(
+                        f"{self.openai_base_url}/models",
+                        headers={"Authorization": f"Bearer {self.openai_api_key}"},
+                    )
+                    return resp.status_code == 200
+        except Exception:
+            return False
+        return False
+
+    async def health_check(self) -> bool:
+        self._primary_healthy = await self._check_provider_health(self.provider)
+        if self.fallback_provider and self.fallback_provider != self.provider:
+            self._fallback_healthy = await self._check_provider_health(self.fallback_provider)
+        else:
+            self._fallback_healthy = self._primary_healthy
+        return self._primary_healthy or self._fallback_healthy
+
+    async def reason(
+        self,
+        manager_name: str,
+        system_prompt: str,
+        context_payload: dict[str, Any],
+        allowed_tools_desc: list[str],
+    ) -> AIPlan:
+        """Ask the primary LLM (e.g. 9Router), automatically falling back to Ollama on quota/error."""
+        user_msg = json.dumps(
+            {
+                "manager": manager_name,
+                "allowed_services": allowed_tools_desc,
+                "context": context_payload,
+                "instruction": (
+                    "Phân tích dữ liệu thực tế. Chỉ dùng entity_id có trong context và dịch vụ có trong allowed_services. "
+                    "Trường 'service' CHỈ ghi tên ngắn (vd: 'turn_on', 'close_cover', 'send_message'), KHÔNG lặp tên domain. "
+                    "VĂN PHONG QUẢN GIA: Các trường 'summary', 'reason' và nội dung gửi Zalo phải viết bằng tiếng Việt tự nhiên, "
+                    "lịch sự như người quản gia báo cáo cho chủ nhà (vd: 'Phòng đang mát nên em tăng nhẹ điều hòa cho dễ chịu ạ'), "
+                    "KHÔNG viết mã kỹ thuật hay tên entity_id vào trong câu văn lý do/tin nhắn. "
+                    "Nếu không cần can thiệp, đặt no_action_needed=true và actions=[]. "
+                    "Trả về DUY NHẤT JSON hợp lệ theo schema: "
+                    '{"summary": str, "risk_level": "low|medium|high|critical", '
+                    '"no_action_needed": bool, "conflicts": [str], '
+                    '"actions": [{"domain": str, "service": str, "entity_id": str|null, '
+                    '"data": object, "reason": str, "expected_state": str|null}]}'
+                ),
+            },
+            ensure_ascii=False,
+        )
+
+        has_backup = bool(self.fallback_provider and self.fallback_provider != self.provider)
+
+        # If currently in fallback cooldown, route straight to backup provider (Ollama)
+        if self.using_fallback and has_backup:
+            return await self._execute_on_provider(
+                self.fallback_provider,
+                manager_name,
+                system_prompt,
+                user_msg,
+                used_fallback=True,
+            )
+
+        # Try primary provider first (e.g. 9Router)
+        try:
+            raw, model_used = await self._call_provider(self.provider, system_prompt, user_msg)
+            self.consecutive_failures = 0
+            self._last_error = None
+            self._fallback_until = 0.0
+            self._fallback_reason = None
+            self._last_used_provider = self.provider
+            self._last_used_model = model_used
+            plan = self._parse_plan(manager_name, raw)
+            plan.provider_used = self.provider
+            plan.model_used = model_used
+            plan.used_fallback = False
+            return plan
+        except Exception as primary_exc:
+            reason_str = self._classify_failure_reason(self.provider, primary_exc)
+            logger.warning("Primary LLM (%s) failed: %s", self.provider, reason_str)
+
+            if has_backup:
+                self._fallback_until = time.time() + self.fallback_cooldown_sec
+                self._fallback_reason = reason_str
+                logger.warning(
+                    "Switching to backup LLM (%s) for %.0fs due to: %s",
+                    self.fallback_provider,
+                    self.fallback_cooldown_sec,
+                    reason_str,
+                )
+                return await self._execute_on_provider(
+                    self.fallback_provider,
+                    manager_name,
+                    system_prompt,
+                    user_msg,
+                    used_fallback=True,
+                )
+
+            self.consecutive_failures += 1
+            self._last_error = reason_str
+            return AIPlan(
+                manager=manager_name,
+                summary="AI không khả dụng; tạm dừng quyết định tự động.",
+                risk_level="low",
+                no_action_needed=True,
+                actions=[],
+                provider_used=self.provider,
+                error=reason_str,
+            )
+
+    async def _execute_on_provider(
+        self,
+        provider: str,
+        manager_name: str,
+        system_prompt: str,
+        user_msg: str,
+        used_fallback: bool,
+    ) -> AIPlan:
+        try:
+            raw, model_used = await self._call_provider(provider, system_prompt, user_msg)
+            self.consecutive_failures = 0
+            self._last_error = None
+            self._last_used_provider = provider
+            self._last_used_model = model_used
+            plan = self._parse_plan(manager_name, raw)
+            plan.provider_used = provider
+            plan.model_used = model_used
+            plan.used_fallback = used_fallback
+            return plan
+        except Exception as exc:
+            err_msg = self._classify_failure_reason(provider, exc)
+            self.consecutive_failures += 1
+            self._last_error = err_msg
+            logger.error("Backup/active LLM (%s) error: %s", provider, err_msg)
+            return AIPlan(
+                manager=manager_name,
+                summary="Cả AI chính và dự phòng đều không khả dụng; tạm dừng quyết định tự động.",
+                risk_level="low",
+                no_action_needed=True,
+                actions=[],
+                provider_used=provider,
+                used_fallback=used_fallback,
+                error=err_msg,
+            )
+
+    @staticmethod
+    def _classify_failure_reason(provider: str, exc: Exception) -> str:
+        if isinstance(exc, httpx.HTTPStatusError):
+            code = exc.response.status_code
+            body = (exc.response.text or "")[:300].lower()
+            if code in (402, 429) or any(k in body for k in QUOTA_ERROR_KEYWORDS):
+                return f"{provider} hết token/quota (HTTP {code})"
+            if code in (401, 403):
+                return f"{provider} lỗi xác thực API Key (HTTP {code})"
+            return f"{provider} lỗi HTTP {code}: {(exc.response.text or '')[:120]}"
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            return f"{provider} không kết nối được (chưa bật hoặc mất mạng)"
+        if isinstance(exc, httpx.TimeoutException):
+            return f"{provider} quá thời gian phản hồi (Timeout)"
+        text = str(exc)
+        if any(k in text.lower() for k in QUOTA_ERROR_KEYWORDS):
+            return f"{provider} hết token/quota: {text}"
+        return f"{provider} lỗi {type(exc).__name__}: {text}" if text else f"{provider} lỗi {type(exc).__name__}"
+
+    @staticmethod
+    def _try_parse_json_object(raw: str) -> dict[str, Any] | None:
+        """Parse a JSON object from raw LLM output (tolerating markdown fences or <think> blocks)."""
+        text = (raw or "").strip()
+        if not text:
+            return None
+        # Strip <think>...</think> reasoning blocks if present
+        if "</think>" in text:
+            text = text.split("</think>", 1)[1].strip()
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                obj = json.loads(text[start : end + 1])
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                return None
+        return None
+
+    async def _call_provider(self, provider: str, system_prompt: str, user_msg: str) -> tuple[str, str]:
+        p = provider.lower()
+        if p == "ollama":
+            async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+                resp = await client.post(
+                    f"{self.ollama_base_url}/api/chat",
+                    json={
+                        "model": self.ollama_model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_msg},
+                        ],
+                        "format": "json",
+                        "stream": False,
+                        "options": {
+                            "temperature": self.temperature,
+                            "num_predict": self.max_tokens,
+                        },
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                return str(data.get("message", {}).get("content", "{}")), self.ollama_model
+
+        if p == "9router":
+            candidates = await self._pick_ninerouter_candidates(kind="text")
+            if not candidates:
+                raise RuntimeError("Toàn bộ model 9router đang hết quota hoặc tạm nghỉ cooldown")
+            headers = {"Content-Type": "application/json"}
+            if self.ninerouter_api_key:
+                headers["Authorization"] = f"Bearer {self.ninerouter_api_key}"
+
+            last_exc: Exception | None = None
+            for model in candidates[: self.max_attempts_per_call]:
+                try:
+                    content = await self._call_openai_compat(
+                        base_url=self.ninerouter_base_url,
+                        headers=headers,
+                        model=model,
+                        system_prompt=system_prompt,
+                        user_msg=user_msg,
+                        timeout=self.primary_remote_timeout_sec,
+                    )
+                    if self._try_parse_json_object(content) is None:
+                        raise ValueError(f"Model '{model}' trả về JSON không hợp lệ hoặc bị cắt cụt")
+                    # Advance round-robin cursor past the model that just succeeded
+                    if model in self.ninerouter_text_pool:
+                        self._text_rr_index = (self.ninerouter_text_pool.index(model) + 1) % len(self.ninerouter_text_pool)
+                    else:
+                        self._text_rr_index += 1
+                    return content, model
+                except (httpx.ConnectError, httpx.ConnectTimeout) as conn_exc:
+                    # 9Router itself is unreachable -> immediately fail over to Ollama
+                    raise conn_exc
+                except Exception as exc:
+                    last_exc = exc
+                    self._mark_model_failed(model, exc)
+                    continue
+
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("Không có model 9router khả dụng")
+
+        if p == "openai":
+            if not self.openai_api_key:
+                raise RuntimeError("OPENAI_API_KEY chưa được cấu hình")
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.openai_api_key}",
+            }
+            content = await self._call_openai_compat(
+                base_url=self.openai_base_url,
+                headers=headers,
+                model=self.openai_model,
+                system_prompt=system_prompt,
+                user_msg=user_msg,
+                timeout=self.primary_remote_timeout_sec,
+            )
+            return content, self.openai_model
+
+        raise RuntimeError(f"Provider không được hỗ trợ: {provider}")
+
+    @staticmethod
+    def _compress_jpeg_b64(raw_bytes: bytes, max_width: int = 1024, quality: int = 82) -> str:
+        """Resize/compress image to JPEG base64 for fast Vision inference."""
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                rgb = img.convert("RGB")
+                if rgb.width > max_width:
+                    ratio = max_width / float(rgb.width)
+                    rgb = rgb.resize((max_width, max(1, int(rgb.height * ratio))), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+                return base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            return base64.b64encode(raw_bytes).decode("ascii")
+
+    async def verify_camera_images(
+        self,
+        camera_key: str,
+        images_bytes: list[bytes],
+        zone_desc: str,
+        local_time: str,
+        local_hour: int,
+        family_home: list[str],
+        max_width: int = 1024,
+        quality: int = 82,
+    ) -> VisionVerificationResult:
+        """Send camera snapshot(s) to AI Vision (9Router primary -> Ollama Vision backup) to filter false alarms."""
+        if not images_bytes:
+            return VisionVerificationResult(
+                camera_key=camera_key,
+                verified=False,
+                has_real_person=False,
+                suspicious=False,
+                confidence=0.0,
+                activity="",
+                reason="Không lấy được ảnh từ camera",
+                error="No image bytes",
+            )
+
+        b64_images = [self._compress_jpeg_b64(b, max_width=max_width, quality=quality) for b in images_bytes]
+        sys_prompt = (
+            "You are a strict smart-home false-alarm filter assisting a homeowner in Da Nang, Vietnam. "
+            "Inspect ONLY what is CLEARLY VISIBLE inside the attached single photo — NEVER guess or hallucinate a person! "
+            "RULES: "
+            "1) If you do NOT clearly see a human body/person inside this exact photo (e.g. empty sidewalk tiles, flower pots, trees, shadows, parked bike/car, gate only), "
+            "you MUST set has_real_person=false and suspicious=false! "
+            "2) Even if a person IS visible: during daytime (06:00-21:00) on the front sidewalk or when family is home, "
+            "normal walking/passing/delivering/household chores MUST be suspicious=false. "
+            "3) Set suspicious=true ONLY if a clearly visible person is actively climbing, prying/tampering with the gate/door, "
+            "hiding/loitering unusually at night (21:00-06:00), or inside the private yard/house when nobody is home. "
+            "Output ONLY valid JSON with natural Vietnamese for activity and reason: "
+            '{"has_real_person": bool, "suspicious": bool, "confidence": float(0..1), '
+            '"activity": str, "reason": str}'
+        )
+        user_text = (
+            f"Homeowner camera '{camera_key}' ({zone_desc}) at {local_time} (hour={local_hour}). "
+            f"Family currently home: {', '.join(family_home) if family_home else 'unknown'}. "
+            "Filter false motion alerts and return ONLY the JSON object."
+        )
+
+        # Build ordered candidate list: primary first (unless in fallback cooldown), then backup vision provider
+        candidates: list[tuple[str, bool]] = []
+        if self.provider == "9router" and not self.using_fallback:
+            candidates.append(("9router", False))
+        elif self.provider == "openai" and not self.using_fallback:
+            candidates.append(("openai", False))
+        elif self.provider == "ollama" and self.ollama_vision_model:
+            candidates.append(("ollama", False))
+
+        if self.fallback_provider == "ollama" and self.ollama_vision_model and ("ollama", False) not in candidates:
+            candidates.append(("ollama", True))
+
+        if not candidates:
+            return VisionVerificationResult(
+                camera_key=camera_key,
+                verified=False,
+                has_real_person=False,
+                suspicious=False,
+                confidence=0.0,
+                activity="Chưa xác minh được hình ảnh",
+                reason=(
+                    "Chưa có model AI Vision sẵn sàng (9Router đang offline/hết token và chưa cấu hình OLLAMA_VISION_MODEL). "
+                    "Tạm không bật cảnh báo để tránh báo giả."
+                ),
+                error="No vision model available",
+            )
+
+        last_err = ""
+        for prov, is_fb in candidates:
+            try:
+                raw, model_used = await self._call_vision_provider(prov, sys_prompt, user_text, b64_images)
+                return self._parse_vision_result(camera_key, raw, prov, model_used, is_fb)
+            except Exception as exc:
+                last_err = self._classify_failure_reason(prov, exc)
+                logger.warning("Vision verification failed on %s: %s", prov, last_err)
+                if prov == self.provider and self.fallback_provider:
+                    self._fallback_until = time.time() + self.fallback_cooldown_sec
+                    self._fallback_reason = last_err
+
+        return VisionVerificationResult(
+            camera_key=camera_key,
+            verified=False,
+            has_real_person=False,
+            suspicious=False,
+            confidence=0.0,
+            activity="Lỗi xác minh ảnh",
+            reason=f"Không thể xác minh ảnh camera ({last_err}). Tạm không bật cảnh báo để tránh báo giả.",
+            error=last_err,
+        )
+
+    async def _call_vision_provider(
+        self,
+        provider: str,
+        system_prompt: str,
+        user_text: str,
+        b64_images: list[str],
+    ) -> tuple[str, str]:
+        p = provider.lower()
+        if p == "ollama":
+            model = self.ollama_vision_model.strip()
+            if not model:
+                raise RuntimeError("OLLAMA_VISION_MODEL chưa được cấu hình")
+            async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+                resp = await client.post(
+                    f"{self.ollama_base_url}/api/chat",
+                    json={
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_text, "images": b64_images},
+                        ],
+                        "format": "json",
+                        "stream": False,
+                        "options": {"temperature": 0.1, "num_predict": 400},
+                    },
+                )
+                resp.raise_for_status()
+                return str(resp.json().get("message", {}).get("content", "{}")), model
+
+        if p == "9router":
+            candidates = await self._pick_ninerouter_candidates(kind="vision")
+            if not candidates:
+                raise RuntimeError("Toàn bộ model Vision 9router đang hết quota hoặc tạm nghỉ cooldown")
+            headers = {"Content-Type": "application/json"}
+            if self.ninerouter_api_key:
+                headers["Authorization"] = f"Bearer {self.ninerouter_api_key}"
+            content_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+            for b64 in b64_images:
+                content_parts.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                )
+
+            last_exc: Exception | None = None
+            for model in candidates[: self.max_attempts_per_call]:
+                payload: dict[str, Any] = {
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": content_parts},
+                    ],
+                    "temperature": 0.1,
+                    "max_tokens": 450,
+                    "stream": False,
+                    "response_format": {"type": "json_object"},
+                }
+                try:
+                    async with httpx.AsyncClient(timeout=self.primary_remote_timeout_sec) as client:
+                        resp = await client.post(
+                            f"{self.ninerouter_base_url}/chat/completions", headers=headers, json=payload
+                        )
+                        if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
+                            payload.pop("response_format", None)
+                            resp = await client.post(
+                                f"{self.ninerouter_base_url}/chat/completions", headers=headers, json=payload
+                            )
+                        resp.raise_for_status()
+                        raw_text = self._extract_openai_content(resp)
+                        # Verify it's valid JSON (not a refusal or truncated output) before accepting
+                        if self._try_parse_json_object(raw_text) is None:
+                            raise ValueError(f"Model Vision '{model}' không trả JSON hợp lệ")
+                        if model in self.ninerouter_vision_pool:
+                            self._vision_rr_index = (self.ninerouter_vision_pool.index(model) + 1) % len(self.ninerouter_vision_pool)
+                        else:
+                            self._vision_rr_index += 1
+                        return raw_text, model
+                except (httpx.ConnectError, httpx.ConnectTimeout) as conn_exc:
+                    raise conn_exc
+                except Exception as exc:
+                    last_exc = exc
+                    self._mark_model_failed(model, exc)
+                    continue
+
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("Không có model Vision 9router khả dụng")
+
+        if p == "openai":
+            if not self.openai_api_key:
+                raise RuntimeError("OPENAI_API_KEY chưa được cấu hình")
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.openai_api_key}",
+            }
+            content_parts = [{"type": "text", "text": user_text}]
+            for b64 in b64_images:
+                content_parts.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                )
+            payload = {
+                "model": self.openai_model.strip(),
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": content_parts},
+                ],
+                "temperature": 0.1,
+                "max_tokens": 450,
+                "stream": False,
+                "response_format": {"type": "json_object"},
+            }
+            async with httpx.AsyncClient(timeout=self.primary_remote_timeout_sec) as client:
+                resp = await client.post(f"{self.openai_base_url}/chat/completions", headers=headers, json=payload)
+                resp.raise_for_status()
+                return self._extract_openai_content(resp), self.openai_model.strip()
+
+        raise RuntimeError(f"Vision không hỗ trợ provider: {provider}")
+
+    @staticmethod
+    def _parse_vision_result(
+        camera_key: str,
+        raw: str,
+        provider: str,
+        model: str,
+        used_fallback: bool,
+    ) -> VisionVerificationResult:
+        parsed = AIBrain._try_parse_json_object(raw)
+        if parsed is None:
+            return VisionVerificationResult(
+                camera_key=camera_key,
+                verified=False,
+                has_real_person=False,
+                suspicious=False,
+                confidence=0.0,
+                activity="",
+                reason="Không đọc được JSON từ AI Vision",
+                provider_used=provider,
+                model_used=model,
+                used_fallback=used_fallback,
+                error="Invalid Vision JSON",
+            )
+
+        try:
+            conf = max(0.0, min(1.0, float(parsed.get("confidence", 0.0))))
+        except (TypeError, ValueError):
+            conf = 0.0
+
+        return VisionVerificationResult(
+            camera_key=camera_key,
+            verified=True,
+            has_real_person=bool(parsed.get("has_real_person", False)),
+            suspicious=bool(parsed.get("suspicious", False)),
+            confidence=conf,
+            activity=str(parsed.get("activity", "")),
+            reason=str(parsed.get("reason", "")),
+            provider_used=provider,
+            model_used=model,
+            used_fallback=used_fallback,
+        )
+
+    @staticmethod
+    def _extract_openai_content(resp: httpx.Response) -> str:
+        """Extract assistant text from either standard JSON or SSE stream chunks returned by proxies like 9Router."""
+        raw_text = (resp.text or "").strip()
+        if raw_text.startswith("data:"):
+            parts: list[str] = []
+            for line in raw_text.splitlines():
+                line = line.strip()
+                if not line.startswith("data:"):
+                    continue
+                chunk_str = line[5:].strip()
+                if not chunk_str or chunk_str == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(chunk_str)
+                    choice = (chunk.get("choices") or [{}])[0]
+                    delta = choice.get("delta") or choice.get("message") or {}
+                    content = delta.get("content")
+                    if isinstance(content, str):
+                        parts.append(content)
+                except json.JSONDecodeError:
+                    continue
+            if parts:
+                return "".join(parts)
+
+        data = resp.json()
+        msg_content = data["choices"][0]["message"]["content"]
+        if isinstance(msg_content, list):
+            return "".join(
+                str(p.get("text", "")) for p in msg_content if isinstance(p, dict) and p.get("type") == "text"
+            )
+        return str(msg_content)
+
+    async def _call_openai_compat(
+        self,
+        base_url: str,
+        headers: dict[str, str],
+        model: str,
+        system_prompt: str,
+        user_msg: str,
+        timeout: float,
+    ) -> str:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_msg},
+            ],
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "stream": False,
+            "response_format": {"type": "json_object"},
+        }
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+            # Some providers behind 9Router don't support response_format=json_object -> retry once without it
+            if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
+                payload.pop("response_format", None)
+                resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+            resp.raise_for_status()
+            return self._extract_openai_content(resp)
+
+    @staticmethod
+    def _parse_plan(manager_name: str, raw: str) -> AIPlan:
+        parsed = AIBrain._try_parse_json_object(raw)
+        if parsed is None:
+            return AIPlan(
+                manager=manager_name,
+                summary="Không phân tích được JSON từ AI",
+                no_action_needed=True,
+                raw_response=raw,
+                error="Invalid JSON",
+            )
+
+        actions: list[ProposedAction] = []
+        for item in parsed.get("actions", []) or []:
+            if not isinstance(item, dict):
+                continue
+            domain = str(item.get("domain", "")).strip().lower()
+            service = str(item.get("service", "")).strip().lower()
+            if not domain or not service:
+                continue
+            # Strip duplicate domain prefix emitted by LLMs (e.g. domain="cover", service="cover.close_cover")
+            if service.startswith(f"{domain}."):
+                service = service[len(domain) + 1 :]
+
+            data = dict(item.get("data")) if isinstance(item.get("data"), dict) else {}
+            reason = str(item.get("reason", ""))
+            raw_eid = item.get("entity_id")
+
+            # Normalize script.<script_name> emitted as service instead of script.turn_on + entity_id
+            if domain == "script" and service != "turn_on" and not raw_eid:
+                raw_eid = f"script.{service}"
+                service = "turn_on"
+
+            # Auto-route generic notify.send_message without entity_id to zalo_bot.send_message
+            if domain == "notify" and service == "send_message" and not raw_eid:
+                domain = "zalo_bot"
+                service = "send_message"
+                data.setdefault("title", "🏠 Quản gia báo cáo")
+                data.setdefault("message", reason or str(parsed.get("summary", "Dạ em xin báo tình hình ngôi nhà ạ.")))
+
+            if domain == "zalo_bot" and service == "send_message":
+                data.setdefault("title", "🏠 Quản gia báo cáo")
+                data.setdefault("message", reason or str(parsed.get("summary", "Dạ em xin báo tình hình ngôi nhà ạ.")))
+                raw_eid = None
+
+            eids = (
+                [e.strip() for e in str(raw_eid).split(",") if e.strip()]
+                if raw_eid
+                else [None]
+            )
+            for single_eid in eids:
+                actions.append(
+                    ProposedAction(
+                        domain=domain,
+                        service=service,
+                        entity_id=single_eid,
+                        data=dict(data),
+                        reason=reason,
+                        manager=manager_name,
+                        expected_state=item.get("expected_state"),
+                    )
+                )
+
+        return AIPlan(
+            manager=manager_name,
+            summary=str(parsed.get("summary", "")),
+            risk_level=str(parsed.get("risk_level", "low")),
+            no_action_needed=bool(parsed.get("no_action_needed", len(actions) == 0)),
+            conflicts=[str(c) for c in (parsed.get("conflicts") or [])],
+            actions=actions,
+            raw_response=raw,
+        )

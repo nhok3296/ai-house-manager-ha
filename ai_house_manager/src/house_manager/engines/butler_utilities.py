@@ -1,0 +1,2003 @@
+"""Butler Utilities Engine: 14 multi-home 24/7 household utilities driven dynamically by house_profile & settings."""
+
+from __future__ import annotations
+
+import datetime
+import logging
+import time
+from typing import Any
+
+from house_manager.engines.policy_engine import ProposedAction
+
+logger = logging.getLogger(__name__)
+
+RAIN_LEVEL_RANK: dict[str, int] = {
+    "none": 0,
+    "light": 1,
+    "moderate": 2,
+    "heavy": 3,
+}
+
+RAIN_LEVEL_LABELS_VI: dict[str, str] = {
+    "none": "Không mưa",
+    "light": "Mưa nhẹ",
+    "moderate": "Mưa vừa",
+    "heavy": "Mưa to / gió mạnh",
+}
+
+RAIN_STATE_STORAGE_KEY = "butler_rain_alert_state"
+ROOM_GUESTS_STORAGE_KEY = "butler_room_guests"
+BATTERY_STATE_STORAGE_KEY = "butler_battery_alert_state"
+FEATURE_TOGGLES_STORAGE_KEY = "butler_feature_toggles"
+
+ALL_UTILITY_KEYS: tuple[str, ...] = (
+    "fridge_and_doors",
+    "solar_summary",
+    "daily_briefing",
+    "battery_alerts",
+    "room_away",
+    "away_mode",
+    "smart_curtain",
+    "morning_ac_off",
+    "morning_routines",
+    "robot_vacuum",
+    "pump_heater_notify",
+    "maintenance_reminders",
+    "solar_surplus",
+    "google_home_tts",
+)
+
+
+class ButlerUtilitiesEngine:
+    """Runs deterministic, zero-spam household utilities dynamically configured for any Home Assistant home."""
+
+    def __init__(self, supervisor: Any, cfg: dict[str, Any] | None = None) -> None:
+        self._sup = supervisor
+        self._cfg: dict[str, Any] = dict(cfg or {})
+
+        # Runtime tracking state (anti-spam & timers)
+        self._fridge_open_since: float | None = None
+        self._last_fridge_alert_ts: float = 0.0
+        self._rain_started_ts: float | None = None
+        self._rain_dry_since: float | None = None
+        self._rain_episode_alerted_eids: set[str] = set()
+        self._rain_episode_max_rank: int = 0
+        self._last_rain_doors_alert_ts: float = 0.0
+        self._last_bedtime_check_date: str = ""
+        self._last_solar_summary_date: str = ""
+        self._last_daily_briefing_date: str = ""
+        self._last_maintenance_alert_date: str = ""
+        self._last_solar_surplus_date: str = ""
+        self._solar_surplus_since: float | None = None
+        self._away_since: float | None = None
+        self._away_mode_active: bool = False
+        self._away_handled: bool = False
+
+        # Per-room away tracking & guest mode (persisted in SQLite)
+        self._room_guests: dict[str, bool] = {}
+        self._room_away_since: dict[str, float | None] = {}
+        self._room_away_handled: dict[str, bool] = {}
+
+        # Battery SOC alert latches (persisted in SQLite)
+        self._bat_full_latched: bool = False
+        self._bat_low_latched: bool = False
+        self._bat_critical_latched: bool = False
+        self._bat_evening_insufficient_date: str = ""
+        self._bat_evening_soc_at_check: float | None = None
+        self._bat_evening_warned_date: str = ""
+
+        # Routines state
+        self._curtain_done_slots: set[str] = set()
+        self._last_morning_ac_off_date: str = ""
+        self._last_morning_weather_date: str = ""
+        self._last_holiday_check_date: str = ""
+        self._medicine_done_slots: set[str] = set()
+        self._last_rain_forecast_active: bool | None = None
+        self._last_rain_forecast_tts_ts: float = 0.0
+        self._last_robot_warn_date: str = ""
+        self._last_robot_start_date: str = ""
+        self._last_robot_idle_return_date: str = ""
+        self._last_robot_state: str | None = None
+        self._last_appliance_states: dict[str, str] = {}
+        self._last_offgrid_state: str | None = None
+        self._last_tts_ts: float = 0.0
+        self._last_briefing_preview: str = ""
+        self._last_solar_summary_preview: str = ""
+
+        self._sync_room_dicts()
+
+    # --- Dynamic House Profile accessors ---
+    def _house(self) -> dict[str, Any]:
+        return (self._sup.config.house_profile or {}).get("house") or {}
+
+    def _doors_cfg(self) -> dict[str, Any]:
+        return self._house().get("doors") or {}
+
+    def _weather_cfg(self) -> dict[str, Any]:
+        return self._house().get("weather_and_rain") or {}
+
+    def _energy_cfg(self) -> dict[str, Any]:
+        return self._house().get("energy_system") or {}
+
+    def _energy_keys(self) -> dict[str, str]:
+        return self._energy_cfg().get("key_entities") or {}
+
+    def _routines_cfg(self) -> dict[str, Any]:
+        return self._house().get("routines_entities") or {}
+
+    def _managed_bedrooms(self) -> list[dict[str, Any]]:
+        """Derive managed bedrooms dynamically from house_profile.rooms + member_profiles."""
+        rooms_cfg = (self._sup.config.house_profile or {}).get("rooms") or {}
+        member_profiles = self._house().get("member_profiles") or {}
+
+        # Map room_id -> person entity IDs assigned via member_profiles
+        members_by_room: dict[str, list[str]] = {}
+        for pid, prof in member_profiles.items():
+            if isinstance(prof, dict) and prof.get("room"):
+                members_by_room.setdefault(str(prof["room"]), []).append(str(pid))
+
+        bedrooms: list[dict[str, Any]] = []
+        for room_id, rcfg in rooms_cfg.items():
+            if not isinstance(rcfg, dict):
+                continue
+            explicit_members = [str(m) for m in (rcfg.get("members") or []) if str(m).strip()]
+            assigned_members = explicit_members or members_by_room.get(room_id, [])
+            is_bedroom = bool(
+                rcfg.get("guest_supported")
+                or assigned_members
+                or "phong_ngu" in room_id.lower()
+                or "bedroom" in room_id.lower()
+            )
+            if not is_bedroom:
+                continue
+
+            presence_sensors = [str(s) for s in (rcfg.get("presence_sensors") or []) if str(s).strip()]
+            if not presence_sensors:
+                presence_sensors = [
+                    str(s)
+                    for s in (rcfg.get("sensors") or [])
+                    if any(k in str(s).lower() for k in ("presence", "occupancy", "motion"))
+                ]
+
+            auto_away = bool(rcfg.get("auto_away", bool(assigned_members))) and bool(assigned_members)
+            bedrooms.append(
+                {
+                    "room_id": room_id,
+                    "name": str(rcfg.get("name") or room_id),
+                    "members": assigned_members,
+                    "presence_sensors": presence_sensors,
+                    "auto_away": auto_away,
+                }
+            )
+        return bedrooms
+
+    def _sync_room_dicts(self) -> None:
+        for room in self._managed_bedrooms():
+            rid = room["room_id"]
+            self._room_guests.setdefault(rid, False)
+            self._room_away_since.setdefault(rid, None)
+            self._room_away_handled.setdefault(rid, False)
+
+    def reload_config(self, cfg: dict[str, Any] | None = None) -> None:
+        self._cfg = dict(cfg or {})
+        self._sync_room_dicts()
+
+    # --- Config helpers ---
+    @property
+    def away_mode_active(self) -> bool:
+        return self._away_mode_active
+
+    def is_enabled(self, key: str, default: bool = True) -> bool:
+        sec = self._cfg.get(key)
+        if isinstance(sec, dict):
+            return bool(sec.get("enabled", default))
+        return bool(self._cfg.get(key, default))
+
+    def set_feature_enabled(self, key: str, enabled: bool) -> bool:
+        if key not in self._cfg or not isinstance(self._cfg.get(key), dict):
+            self._cfg[key] = {"enabled": enabled}
+        else:
+            self._cfg[key]["enabled"] = enabled
+        logger.info("Butler utility '%s' set to enabled=%s", key, enabled)
+        return enabled
+
+    async def set_feature_enabled_async(self, key: str, enabled: bool) -> bool:
+        res = self.set_feature_enabled(key, enabled)
+        await self._persist_feature_toggles()
+        return res
+
+    async def _persist_feature_toggles(self) -> None:
+        mem = getattr(self._sup, "memory_engine", None)
+        if mem is None or not hasattr(mem, "save_house_profile"):
+            return
+        try:
+            toggles = {k: self.is_enabled(k, True) for k in ALL_UTILITY_KEYS}
+            await mem.save_house_profile(FEATURE_TOGGLES_STORAGE_KEY, toggles)
+        except Exception as exc:
+            logger.debug("Could not persist feature toggles: %s", exc)
+
+    # --- Family, Doors & Rain helpers ---
+    def _family_members_status(self, snapshot: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+        """Return (home_names, away_names, unknown_names) for configured or discovered person.* members."""
+        members_cfg = self._house().get("members") or {}
+        if not members_cfg:
+            # Auto-discover from live HA person.* states if house_profile.members is empty
+            members_cfg = {}
+            for p in snapshot.get("presence") or []:
+                eid = str(p.get("entity_id", ""))
+                if eid.startswith("person."):
+                    members_cfg[eid] = str(p.get("name") or eid.split(".", 1)[-1])
+
+        home, away, unknown = [], [], []
+        for eid, label in members_cfg.items():
+            st = (self._sup.context_engine.get_state(eid) or {}).get("state", "unknown")
+            if st == "home":
+                home.append(str(label))
+            elif st == "not_home":
+                away.append(str(label))
+            else:
+                unknown.append(str(label))
+        return home, away, unknown
+
+    def _exterior_doors_map(self) -> dict[str, str]:
+        raw = self._doors_cfg().get("exterior_doors")
+        if isinstance(raw, dict):
+            return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(k).strip()}
+        return {}
+
+    def _sheltered_door_eids(self) -> set[str]:
+        raw_profile = self._doors_cfg().get("sheltered_doors")
+        if isinstance(raw_profile, list):
+            return {str(x).strip() for x in raw_profile if str(x).strip()}
+        cfg = self._cfg.get("fridge_and_doors") or {}
+        raw_cfg = cfg.get("sheltered_doors")
+        if isinstance(raw_cfg, list):
+            return {str(x).strip() for x in raw_cfg if str(x).strip()}
+        return set()
+
+    def _exterior_security_lights(self) -> set[str]:
+        raw = self._doors_cfg().get("exterior_security_lights")
+        if isinstance(raw, list):
+            return {str(x).strip() for x in raw if str(x).strip()}
+        return set()
+
+    def _main_lock_entity(self) -> str:
+        eid = str(self._doors_cfg().get("main_lock") or "").strip()
+        if eid:
+            return eid
+        # Auto-fallback to first lock.* in rooms if any
+        for rcfg in ((self._sup.config.house_profile or {}).get("rooms") or {}).values():
+            if isinstance(rcfg, dict) and rcfg.get("locks"):
+                return str(rcfg["locks"][0])
+        return ""
+
+    def _fridge_door_entity(self) -> str:
+        return str(self._doors_cfg().get("fridge_door") or "").strip()
+
+    def _weather_entity(self) -> str:
+        eid = str(self._weather_cfg().get("weather_entity") or "").strip()
+        if eid:
+            return eid
+        # Auto-pick first weather.* from ContextEngine
+        for k in sorted(getattr(self._sup.context_engine, "_states", {}).keys()):
+            if k.startswith("weather."):
+                return k
+        return ""
+
+    def _open_exterior_doors(self, include_sheltered: bool = True) -> list[str]:
+        sheltered = self._sheltered_door_eids()
+        opened: list[str] = []
+        for eid, label in self._exterior_doors_map().items():
+            if not include_sheltered and eid in sheltered:
+                continue
+            st = (self._sup.context_engine.get_state(eid) or {}).get("state")
+            if st == "on":
+                opened.append(label)
+        return opened
+
+    def _open_doors_for_rain_level(self, level: str) -> list[tuple[str, str]]:
+        if level == "none":
+            return []
+        sheltered = self._sheltered_door_eids()
+        include_sheltered = level == "heavy"
+        opened: list[tuple[str, str]] = []
+        for eid, label in self._exterior_doors_map().items():
+            if not include_sheltered and eid in sheltered:
+                continue
+            st = (self._sup.context_engine.get_state(eid) or {}).get("state")
+            if st == "on":
+                opened.append((eid, label))
+        return opened
+
+    @staticmethod
+    def _safe_float(val: Any) -> float | None:
+        if val is None:
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _assess_rain(self) -> tuple[str, list[str]]:
+        """Classify current rain into ('none', 'light', 'moderate', 'heavy') from configured sensors."""
+        cfg = self._cfg.get("fridge_and_doors") or {}
+        heavy_wind_kmh = float(cfg.get("rain_heavy_wind_kmh", 22.0))
+        wcfg = self._weather_cfg()
+
+        level = "none"
+        reasons: list[str] = []
+
+        def _promote(new_level: str, reason: str) -> None:
+            nonlocal level
+            if RAIN_LEVEL_RANK[new_level] > RAIN_LEVEL_RANK[level]:
+                level = new_level
+            if reason and reason not in reasons:
+                reasons.append(reason)
+
+        # 1. Local rain sensor on the house (optional)
+        rain_sensor = str(wcfg.get("rain_sensor") or "").strip()
+        cb_known_dry = False
+        cb_active = False
+        if rain_sensor:
+            cb_raw = str((self._sup.context_engine.get_state(rain_sensor) or {}).get("state", "none")).strip().lower()
+            cb_known_dry = cb_raw in ("none", "dry", "off", "0")
+            cb_active = cb_raw not in ("none", "dry", "off", "0", "unknown", "unavailable", "")
+            if cb_active:
+                _promote("light", "cảm biến mưa tại nhà báo có nước")
+
+        # 2. Heavy rain binary sensor (optional)
+        heavy_sensor = str(wcfg.get("heavy_rain_sensor") or "").strip()
+        if heavy_sensor:
+            heavy_raw = str((self._sup.context_engine.get_state(heavy_sensor) or {}).get("state", "off")).strip().lower()
+            if heavy_raw == "on":
+                _promote("heavy", "trạm đo báo mưa lớn")
+
+        # 3. Rain intensity label sensor (optional)
+        int_sensor = str(wcfg.get("rain_intensity_sensor") or "").strip()
+        if int_sensor:
+            intensity_raw = str((self._sup.context_engine.get_state(int_sensor) or {}).get("state", "")).strip()
+            intensity_low = intensity_raw.lower()
+            if intensity_low in ("mưa rất to", "mưa to", "heavy", "very heavy"):
+                _promote("heavy", f"trạm đo gần nhà báo {intensity_raw.lower()}")
+            elif intensity_low in ("mưa vừa", "moderate"):
+                _promote("moderate", "trạm đo gần nhà báo mưa vừa")
+            elif intensity_low in ("mưa nhỏ", "light") and not cb_known_dry:
+                _promote("light", "trạm đo gần nhà báo mưa nhỏ")
+
+        # 4. Precipitation rate sensors (optional)
+        r1h_eid = str(wcfg.get("rain_1h_sensor") or "").strip()
+        r10_eid = str(wcfg.get("rain_10m_sensor") or "").strip()
+        rain_1h = self._safe_float((self._sup.context_engine.get_state(r1h_eid) or {}).get("state")) if r1h_eid else None
+        rain_10m = self._safe_float((self._sup.context_engine.get_state(r10_eid) or {}).get("state")) if r10_eid else None
+        if (rain_1h is not None and rain_1h >= 16.0) or (rain_10m is not None and rain_10m >= 5.0):
+            _promote("heavy", f"lượng mưa lớn ({rain_1h or 0:.1f} mm/giờ)")
+        elif (rain_1h is not None and rain_1h >= 5.0) or (rain_10m is not None and rain_10m >= 1.5):
+            _promote("moderate", f"lượng mưa vừa ({rain_1h or 0:.1f} mm/giờ)")
+
+        # 5. Weather entity (pouring / lightning-rainy / strong wind while raining)
+        weather_eid = self._weather_entity()
+        if weather_eid:
+            weather_obj = self._sup.context_engine.get_state(weather_eid) or {}
+            weather_st = str(weather_obj.get("state", "")).strip().lower()
+            weather_attrs = weather_obj.get("attributes") or {}
+            wind_speed = self._safe_float(weather_attrs.get("wind_speed"))
+
+            if weather_st in ("pouring", "lightning-rainy") and (cb_active or not cb_known_dry):
+                _promote("heavy", "thời tiết báo mưa to/dông")
+
+            if level != "none" and wind_speed is not None and wind_speed >= heavy_wind_kmh:
+                _promote("heavy", f"kèm gió mạnh {wind_speed:.0f} km/h dễ tạt nước")
+
+        return level, reasons
+
+    def _is_raining_now(self) -> bool:
+        level, _ = self._assess_rain()
+        return level != "none"
+
+    # --- Persistent state (SQLite) ---
+    async def load_persisted_state(self, now_ts: float | None = None) -> None:
+        """Restore rain episode, per-room guest flags, battery latches, and utility toggles from SQLite."""
+        mem = getattr(self._sup, "memory_engine", None)
+        if mem is None or not hasattr(mem, "get_house_profile"):
+            return
+
+        # 1. Rain alert episode
+        try:
+            saved = await mem.get_house_profile(RAIN_STATE_STORAGE_KEY)
+        except Exception:
+            saved = None
+        if saved:
+            now_val = now_ts if now_ts is not None else time.time()
+            saved_ts = self._safe_float(saved.get("ts")) or 0.0
+            if saved_ts > 0.0 and (now_val - saved_ts) <= 21600.0:
+                eids = saved.get("alerted_eids")
+                if isinstance(eids, list):
+                    self._rain_episode_alerted_eids = {str(x) for x in eids if str(x)}
+                self._rain_episode_max_rank = int(saved.get("max_rank") or 0)
+                self._last_rain_doors_alert_ts = saved_ts
+
+        # 2. Per-room guest checkboxes
+        try:
+            saved_guests = await mem.get_house_profile(ROOM_GUESTS_STORAGE_KEY)
+        except Exception:
+            saved_guests = None
+        if isinstance(saved_guests, dict):
+            self._sync_room_dicts()
+            valid_ids = {r["room_id"] for r in self._managed_bedrooms()}
+            for rid in valid_ids:
+                if rid in saved_guests:
+                    self._room_guests[rid] = bool(saved_guests[rid])
+
+        # 3. Battery SOC alert latches
+        try:
+            saved_bat = await mem.get_house_profile(BATTERY_STATE_STORAGE_KEY)
+        except Exception:
+            saved_bat = None
+        if isinstance(saved_bat, dict):
+            self._bat_full_latched = bool(saved_bat.get("full_latched", False))
+            self._bat_low_latched = bool(saved_bat.get("low_latched", False))
+            self._bat_critical_latched = bool(saved_bat.get("critical_latched", False))
+            self._bat_evening_insufficient_date = str(saved_bat.get("evening_insufficient_date") or "")
+            self._bat_evening_soc_at_check = self._safe_float(saved_bat.get("evening_soc_at_check"))
+            self._bat_evening_warned_date = str(saved_bat.get("evening_warned_date") or "")
+
+        # 4. Persisted utility enabled/disabled toggles
+        try:
+            saved_toggles = await mem.get_house_profile(FEATURE_TOGGLES_STORAGE_KEY)
+        except Exception:
+            saved_toggles = None
+        if isinstance(saved_toggles, dict):
+            for key, val in saved_toggles.items():
+                if key in ALL_UTILITY_KEYS and isinstance(val, bool):
+                    self.set_feature_enabled(key, val)
+
+    async def _persist_rain_state(self, now_ts: float) -> None:
+        mem = getattr(self._sup, "memory_engine", None)
+        if mem is None or not hasattr(mem, "save_house_profile"):
+            return
+        try:
+            await mem.save_house_profile(
+                RAIN_STATE_STORAGE_KEY,
+                {
+                    "ts": now_ts if self._rain_episode_max_rank > 0 else 0.0,
+                    "max_rank": self._rain_episode_max_rank,
+                    "alerted_eids": sorted(self._rain_episode_alerted_eids),
+                },
+            )
+        except Exception as exc:
+            logger.debug("Could not persist rain alert state: %s", exc)
+
+    async def _persist_room_guests(self) -> None:
+        mem = getattr(self._sup, "memory_engine", None)
+        if mem is None or not hasattr(mem, "save_house_profile"):
+            return
+        try:
+            await mem.save_house_profile(ROOM_GUESTS_STORAGE_KEY, dict(self._room_guests))
+        except Exception as exc:
+            logger.debug("Could not persist room guest state: %s", exc)
+
+    async def _persist_battery_state(self) -> None:
+        mem = getattr(self._sup, "memory_engine", None)
+        if mem is None or not hasattr(mem, "save_house_profile"):
+            return
+        try:
+            await mem.save_house_profile(
+                BATTERY_STATE_STORAGE_KEY,
+                {
+                    "full_latched": self._bat_full_latched,
+                    "low_latched": self._bat_low_latched,
+                    "critical_latched": self._bat_critical_latched,
+                    "evening_insufficient_date": self._bat_evening_insufficient_date,
+                    "evening_soc_at_check": self._bat_evening_soc_at_check,
+                    "evening_warned_date": self._bat_evening_warned_date,
+                },
+            )
+        except Exception as exc:
+            logger.debug("Could not persist battery alert state: %s", exc)
+
+    async def set_room_guest(self, room_id: str, has_guest: bool) -> bool:
+        valid_ids = {r["room_id"] for r in self._managed_bedrooms()}
+        if room_id not in valid_ids:
+            raise ValueError(f"Phòng không hợp lệ: {room_id}. Hợp lệ: {sorted(valid_ids)}")
+        self._room_guests[room_id] = bool(has_guest)
+        self._room_away_since[room_id] = None
+        self._room_away_handled[room_id] = False
+        await self._persist_room_guests()
+        logger.info("Room guest mode for '%s' set to %s", room_id, bool(has_guest))
+        return bool(has_guest)
+
+    def _room_controllable_entities(self, room_id: str) -> list[str]:
+        rooms_cfg = ((self._sup.config.house_profile or {}).get("rooms") or {}).get(room_id) or {}
+        sec_lights = self._exterior_security_lights()
+        eids: list[str] = []
+        for group in ("lights", "fans", "climates"):
+            for eid in rooms_cfg.get(group) or []:
+                s = str(eid).strip()
+                if s and s not in sec_lights:
+                    eids.append(s)
+        return eids
+
+    def _guest_protected_entities(self) -> set[str]:
+        protected: set[str] = set()
+        for rid, has_guest in self._room_guests.items():
+            if has_guest:
+                protected.update(self._room_controllable_entities(rid))
+        return protected
+
+    def _guest_room_names(self) -> list[str]:
+        return [r["name"] for r in self._managed_bedrooms() if self._room_guests.get(r["room_id"])]
+
+    @staticmethod
+    def _parse_iso_days_ago(raw_val: str | None, now_dt: datetime.datetime) -> int | None:
+        if not raw_val or raw_val in ("unknown", "unavailable", "none"):
+            return None
+        text = str(raw_val).strip()
+        try:
+            if "T" in text:
+                dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+                if dt.tzinfo is not None:
+                    now_cmp = datetime.datetime.now(datetime.timezone.utc)
+                    return max(0, (now_cmp - dt).days)
+                return max(0, (now_dt - dt).days)
+            if len(text) >= 10:
+                d = datetime.date.fromisoformat(text[:10])
+                return max(0, (now_dt.date() - d).days)
+        except ValueError:
+            return None
+        return None
+
+    # --- TTS helper ---
+    def _in_tts_quiet_allowed_hours(self, now_dt: datetime.datetime) -> bool:
+        tts_cfg = self._cfg.get("google_home_tts") or {}
+        start_h, start_m = map(int, str(tts_cfg.get("start_time", "06:15")).split(":"))
+        end_h, end_m = map(int, str(tts_cfg.get("end_time", "22:30")).split(":"))
+        cur = now_dt.hour * 60 + now_dt.minute
+        return (start_h * 60 + start_m) <= cur <= (end_h * 60 + end_m)
+
+    async def speak_google_home(
+        self,
+        message: str,
+        force: bool = False,
+        now_dt: datetime.datetime | None = None,
+        skip_if_playing: bool = False,
+    ) -> bool:
+        """Speak Vietnamese notice on configured HA TTS speaker when family is home."""
+        if not force and not self.is_enabled("google_home_tts", True):
+            return False
+        tts_cfg = self._cfg.get("google_home_tts") or {}
+        tts_entity = str(tts_cfg.get("tts_entity") or "").strip()
+        speaker_entity = str(tts_cfg.get("speaker_entity") or "").strip()
+        if not tts_entity or not speaker_entity:
+            return False
+
+        now_dt = now_dt or datetime.datetime.now()
+        if not force:
+            if not self._in_tts_quiet_allowed_hours(now_dt):
+                return False
+            home, _, _ = self._family_members_status(self._sup.context_engine.build_snapshot())
+            if not home:
+                return False
+            if skip_if_playing:
+                spk_st = str((self._sup.context_engine.get_state(speaker_entity) or {}).get("state", "")).lower()
+                if spk_st == "playing":
+                    return False
+            if (time.time() - self._last_tts_ts) < 60.0:
+                return False
+
+        try:
+            await self._sup.ha_rest.call_service(
+                "tts",
+                "speak",
+                {
+                    "entity_id": tts_entity,
+                    "media_player_entity_id": speaker_entity,
+                    "message": message,
+                },
+            )
+            self._last_tts_ts = time.time()
+            logger.info("Spoke on TTS speaker (%s): %s", speaker_entity, message)
+            return True
+        except Exception as exc:
+            logger.warning("Failed to speak on TTS speaker (%s): %s", speaker_entity, exc)
+            return False
+
+    # --- Main periodic tick ---
+    async def tick(self, now_dt: datetime.datetime | None = None, now_ts: float | None = None) -> dict[str, Any]:
+        now_dt = now_dt or datetime.datetime.now()
+        now_ts = now_ts if now_ts is not None else time.time()
+        snapshot = self._sup.context_engine.build_snapshot()
+        triggered: dict[str, Any] = {}
+
+        if self.is_enabled("fridge_and_doors", True):
+            if await self._check_fridge_door(now_dt, now_ts):
+                triggered["fridge_door_alert"] = True
+            if await self._check_rain_open_doors(now_ts, now_dt=now_dt):
+                triggered["rain_doors_alert"] = True
+            if await self._check_bedtime_doors(now_dt):
+                triggered["bedtime_doors_alert"] = True
+
+        if self.is_enabled("google_home_tts", True):
+            if await self._check_offgrid_voice_alert(now_dt):
+                triggered["offgrid_tts_alert"] = True
+
+        if self.is_enabled("solar_summary", True):
+            if await self._check_solar_summary(now_dt, snapshot):
+                triggered["solar_summary_sent"] = True
+
+        if self.is_enabled("daily_briefing", True):
+            if await self._check_daily_briefing(now_dt, snapshot):
+                triggered["daily_briefing_sent"] = True
+
+        if self.is_enabled("maintenance_reminders", True):
+            if await self._check_maintenance_reminders(now_dt):
+                triggered["maintenance_alert"] = True
+
+        if self.is_enabled("room_away", True):
+            room_res = await self._check_room_away(now_ts)
+            if room_res:
+                triggered["room_away"] = room_res
+
+        if self.is_enabled("away_mode", True):
+            away_res = await self._check_away_mode(now_ts, snapshot)
+            if away_res:
+                triggered["away_mode"] = away_res
+
+        if self.is_enabled("solar_surplus", True):
+            if await self._check_solar_surplus(now_dt, now_ts, snapshot):
+                triggered["solar_surplus_alert"] = True
+
+        if self.is_enabled("battery_alerts", True):
+            bat_events = await self._check_battery_alerts(now_dt, snapshot)
+            if bat_events:
+                triggered["battery_alerts"] = bat_events
+
+        if self.is_enabled("smart_curtain", True):
+            curtain_res = await self._check_smart_curtain(now_dt)
+            if curtain_res:
+                triggered["smart_curtain"] = curtain_res
+
+        if self.is_enabled("morning_ac_off", True):
+            ac_res = await self._check_morning_ac_off(now_dt)
+            if ac_res:
+                triggered["morning_ac_off"] = ac_res
+
+        if self.is_enabled("morning_routines", True):
+            morn_res = await self._check_morning_routines(now_dt, now_ts)
+            if morn_res:
+                triggered["morning_routines"] = morn_res
+
+        if self.is_enabled("robot_vacuum", True):
+            robot_res = await self._check_robot_vacuum(now_dt)
+            if robot_res:
+                triggered["robot_vacuum"] = robot_res
+
+        if self.is_enabled("pump_heater_notify", True):
+            ph_res = await self._check_monitored_appliances_notify(snapshot)
+            if ph_res:
+                triggered["pump_heater_notify"] = ph_res
+
+        return triggered
+
+    # --- 1a. Fridge door ---
+    async def _check_fridge_door(self, now_dt: datetime.datetime, now_ts: float) -> bool:
+        fridge_eid = self._fridge_door_entity()
+        if not fridge_eid:
+            return False
+        st = (self._sup.context_engine.get_state(fridge_eid) or {}).get("state")
+        if st != "on":
+            self._fridge_open_since = None
+            return False
+
+        if self._fridge_open_since is None:
+            self._fridge_open_since = now_ts
+            return False
+
+        cfg = self._cfg.get("fridge_and_doors") or {}
+        threshold_sec = float(cfg.get("fridge_open_threshold_sec", 120))
+        repeat_sec = float(cfg.get("fridge_repeat_cooldown_sec", 300))
+
+        open_sec = now_ts - self._fridge_open_since
+        if open_sec >= threshold_sec and (now_ts - self._last_fridge_alert_ts) >= repeat_sec:
+            self._last_fridge_alert_ts = now_ts
+            mins = max(1, int(round(open_sec / 60)))
+            msg = f"Dạ cửa tủ lạnh đang mở khoảng {mins} phút chưa đóng, gia đình ra khép giúp em kẻo thoát hơi lạnh nhé ạ!"
+            if self._sup.notifier is not None:
+                await self._sup.notifier.send(title="🧊 Quản gia nhắc đóng tủ lạnh", message=msg)
+            await self.speak_google_home(
+                "Chú ý, cửa tủ lạnh đang mở hơn hai phút chưa đóng, mọi người ra đóng cửa tủ lạnh giúp em nhé ạ.",
+                now_dt=now_dt,
+            )
+            return True
+        return False
+
+    # --- 1b. Exterior doors open while raining ---
+    async def _check_rain_open_doors(self, now_ts: float, now_dt: datetime.datetime | None = None) -> bool:
+        if not self._exterior_doors_map():
+            return False
+        cfg = self._cfg.get("fridge_and_doors") or {}
+        confirm_sec = float(cfg.get("rain_confirm_sec", 150))
+        dry_reset_sec = float(cfg.get("rain_dry_reset_sec", 600))
+
+        level, reasons = self._assess_rain()
+        rank = RAIN_LEVEL_RANK[level]
+
+        if rank == 0:
+            self._rain_started_ts = None
+            if self._rain_episode_max_rank > 0 or self._rain_episode_alerted_eids:
+                if self._rain_dry_since is None:
+                    self._rain_dry_since = now_ts
+                elif (now_ts - self._rain_dry_since) >= dry_reset_sec:
+                    self._rain_dry_since = None
+                    self._rain_episode_alerted_eids.clear()
+                    self._rain_episode_max_rank = 0
+                    await self._persist_rain_state(now_ts)
+            return False
+
+        self._rain_dry_since = None
+        if self._rain_started_ts is None:
+            self._rain_started_ts = now_ts
+
+        if level == "heavy":
+            required_confirm = 0.0
+        elif level == "moderate":
+            required_confirm = min(60.0, confirm_sec)
+        else:
+            required_confirm = confirm_sec
+
+        if (now_ts - self._rain_started_ts) < required_confirm:
+            return False
+
+        relevant = self._open_doors_for_rain_level(level)
+        if not relevant:
+            return False
+
+        new_doors = [(eid, label) for eid, label in relevant if eid not in self._rain_episode_alerted_eids]
+        escalated = rank > self._rain_episode_max_rank and self._rain_episode_max_rank > 0
+        if not new_doors and not escalated:
+            return False
+
+        prev_max_rank = self._rain_episode_max_rank
+        self._rain_episode_max_rank = max(self._rain_episode_max_rank, rank)
+        for eid, _ in relevant:
+            self._rain_episode_alerted_eids.add(eid)
+        self._last_rain_doors_alert_ts = now_ts
+        await self._persist_rain_state(now_ts)
+
+        sheltered_set = self._sheltered_door_eids()
+        doors_to_name = relevant if (prev_max_rank == 0 or escalated) else new_doors
+        doors_txt = ", ".join(label for _, label in doors_to_name)
+        level_vi = RAIN_LEVEL_LABELS_VI[level]
+        reason_suffix = f" ({', '.join(reasons[:2])})" if reasons else ""
+
+        if level == "heavy":
+            title = "⛈️ Trời mưa to / gió mạnh — còn cửa chưa đóng"
+            has_sheltered = any(eid in sheltered_set for eid, _ in doors_to_name)
+            shelter_note = " (kể cả cửa có mái che cũng có thể bị gió tạt)" if has_sheltered else ""
+            verb = "vừa chuyển sang" if escalated else "đang"
+            msg = (
+                f"Dạ trời {verb} {level_vi.lower()}{reason_suffix}, em thấy các cửa sau vẫn đang mở: "
+                f"{doors_txt}{shelter_note}. Gia đình kiểm tra đóng giúp em kẻo hắt nước nhé ạ!"
+            )
+        else:
+            title = f"🌧️ Trời đang {level_vi.lower()} — còn cửa lộ thiên chưa đóng"
+            if prev_max_rank > 0 and new_doors and not escalated:
+                msg = (
+                    f"Dạ trời vẫn đang {level_vi.lower()} và em thấy có cửa lộ thiên mới mở thêm: {doors_txt}. "
+                    f"Gia đình kiểm tra khép giúp em kẻo hắt nước nhé ạ!"
+                )
+            else:
+                msg = (
+                    f"Dạ trời đang {level_vi.lower()}{reason_suffix} nhưng em thấy cửa lộ thiên vẫn đang mở: "
+                    f"{doors_txt}. Gia đình kiểm tra đóng giúp em kẻo hắt nước nhé ạ!"
+                )
+
+        if self._sup.notifier is not None:
+            await self._sup.notifier.send(title=title, message=msg)
+        tts_prefix = "Chú ý, trời đang mưa to gió mạnh!" if level == "heavy" else "Chú ý, trời đang mưa!"
+        await self.speak_google_home(
+            f"{tts_prefix} Các cửa chưa đóng: {doors_txt}. Mọi người kiểm tra đóng giúp em nhé ạ.",
+            now_dt=now_dt,
+        )
+        return True
+
+    # --- 1c. Bedtime 22:30 door & main lock audit ---
+    async def _check_bedtime_doors(self, now_dt: datetime.datetime) -> bool:
+        doors_map = self._exterior_doors_map()
+        lock_eid = self._main_lock_entity()
+        if not doors_map and not lock_eid:
+            return False
+
+        cfg = self._cfg.get("fridge_and_doors") or {}
+        th, tm = map(int, str(cfg.get("bedtime_check_time", "22:30")).split(":"))
+        today = now_dt.strftime("%Y-%m-%d")
+        if self._last_bedtime_check_date == today:
+            return False
+        cur_min = now_dt.hour * 60 + now_dt.minute
+        target_min = th * 60 + tm
+        if cur_min < target_min:
+            return False
+        if cur_min > target_min + 30:
+            self._last_bedtime_check_date = today
+            return False
+
+        self._last_bedtime_check_date = today
+        open_doors = self._open_exterior_doors()
+        lock_st = (self._sup.context_engine.get_state(lock_eid) or {}).get("state") if lock_eid else None
+        unlocked = lock_st is not None and lock_st not in ("locked", "unknown", "unavailable")
+
+        if not open_doors and not unlocked:
+            return False
+
+        issues: list[str] = []
+        if unlocked:
+            issues.append("Khóa cửa chính đang MỞ")
+        if open_doors:
+            issues.append(f"Cửa ngoài chưa đóng: {', '.join(open_doors)}")
+        if self._sup.notifier is not None:
+            await self._sup.notifier.send(
+                title="🌙 Quản gia kiểm tra cửa trước khi ngủ",
+                message="Dạ trước giờ nghỉ đêm em rà soát thấy:\n• " + "\n• ".join(issues) + "\nGia đình kiểm tra đóng khóa cẩn thận rồi ngủ ngon ạ!",
+            )
+        return True
+
+    # --- Off-grid voice alert ---
+    async def _check_offgrid_voice_alert(self, now_dt: datetime.datetime) -> bool:
+        offgrid_eid = str(self._energy_keys().get("offgrid_shed") or "").strip()
+        if not offgrid_eid:
+            return False
+        cur = str((self._sup.context_engine.get_state(offgrid_eid) or {}).get("state", "off")).lower()
+        prev = self._last_offgrid_state
+        self._last_offgrid_state = cur
+        if prev == "off" and cur == "on":
+            await self.speak_google_home(
+                "Chú ý, nhà vừa mất điện lưới và đang chạy bằng pin lưu trữ. Mọi người vui lòng giảm bớt thiết bị công suất lớn để bảo vệ hệ thống điện ạ.",
+                now_dt=now_dt,
+            )
+            return True
+        return False
+
+    # --- 2a. Daily 17:15 Solar Summary ---
+    def _has_solar_energy(self, es: dict[str, Any]) -> bool:
+        return bool(
+            self._energy_keys().get("today_pv")
+            or self._energy_keys().get("pv_total_power")
+            or self._energy_keys().get("battery_soc")
+            or es.get("today_pv")
+            or es.get("battery_soc")
+        )
+
+    def build_solar_summary_text(self, snapshot: dict[str, Any] | None = None) -> str:
+        snap = snapshot or self._sup.context_engine.build_snapshot()
+        es = snap.get("energy_summary") or {}
+
+        def _kwh(key: str) -> str:
+            raw = (es.get(key) or {}).get("state")
+            unit = str((es.get(key) or {}).get("unit") or "").lower()
+            try:
+                val = float(raw)
+                if unit == "kwh":
+                    return f"{val:.2f} kWh"
+                return f"{val / 1000.0:.2f} kWh"
+            except (TypeError, ValueError):
+                return "-- kWh"
+
+        pv_today = _kwh("today_pv")
+        load_today = _kwh("today_load")
+        soc_raw = (es.get("battery_soc") or {}).get("state", "--")
+        soc_val = self._safe_float(soc_raw)
+        bpw = es.get("battery_power_w") or {}
+        flow_vi = {"charging": "đang sạc", "discharging": "đang xả", "idle": "ổn định"}.get(
+            str(bpw.get("flow", "idle")), "ổn định"
+        )
+
+        if soc_val is not None and soc_val >= 80:
+            soc_note = "Pin đầy tốt, thoải mái dùng cho buổi tối ạ."
+        elif soc_val is not None and soc_val < 60:
+            soc_note = "Pin đầu tối hơi thấp, buổi tối nhà mình hạn chế thiết bị công suất lớn giúp em nhé ạ."
+        else:
+            soc_note = "Pin đầu tối ở mức ổn định ạ."
+
+        text = (
+            f"Dạ hết giờ nắng, em gửi tổng kết điện mặt trời hôm nay ạ:\n"
+            f"• Mặt trời thu được: {pv_today} | Nhà đã dùng: {load_today}.\n"
+            f"• Pin lưu trữ đầu tối: {soc_raw}% ({flow_vi}). {soc_note}"
+        )
+        self._last_solar_summary_preview = text
+        return text
+
+    async def send_solar_summary(self, snapshot: dict[str, Any] | None = None, force: bool = False) -> dict[str, Any]:
+        text = self.build_solar_summary_text(snapshot)
+        sent = False
+        if self._sup.notifier is not None:
+            sent = await self._sup.notifier.send(
+                title="☀️ Tổng kết điện mặt trời hôm nay",
+                message=text,
+                force=force,
+            )
+        return {"sent": sent, "message": text}
+
+    async def _check_solar_summary(self, now_dt: datetime.datetime, snapshot: dict[str, Any]) -> bool:
+        es = snapshot.get("energy_summary") or {}
+        if not self._has_solar_energy(es):
+            return False
+        cfg = self._cfg.get("solar_summary") or {}
+        th, tm = map(int, str(cfg.get("time", "17:15")).split(":"))
+        today = now_dt.strftime("%Y-%m-%d")
+        if self._last_solar_summary_date == today:
+            return False
+        cur_min = now_dt.hour * 60 + now_dt.minute
+        target_min = th * 60 + tm
+        if cur_min < target_min:
+            return False
+        if cur_min > target_min + 30:
+            self._last_solar_summary_date = today
+            return False
+
+        self._last_solar_summary_date = today
+        res = await self.send_solar_summary(snapshot, force=False)
+        return bool(res.get("sent"))
+
+    # --- 2b. Daily 21:30 Evening Briefing ---
+    def build_daily_briefing_text(self, snapshot: dict[str, Any] | None = None) -> str:
+        snap = snapshot or self._sup.context_engine.build_snapshot()
+        es = snap.get("energy_summary") or {}
+
+        lines: list[str] = ["Dạ em xin gửi bản tin buổi tối của ngôi nhà ạ:"]
+
+        soc = (es.get("battery_soc") or {}).get("state")
+        if soc not in (None, "unknown", "unavailable", ""):
+            bpw = es.get("battery_power_w") or {}
+            flow_vi = {"charging": "đang sạc", "discharging": "đang xả", "idle": "ổn định"}.get(
+                str(bpw.get("flow", "idle")), "ổn định"
+            )
+            lines.append(f"• Pin lưu trữ: còn {soc}% ({flow_vi}).")
+
+        doors_map = self._exterior_doors_map()
+        open_doors = self._open_exterior_doors()
+        lock_eid = self._main_lock_entity()
+        sec_parts: list[str] = []
+        if lock_eid:
+            lock_st = (self._sup.context_engine.get_state(lock_eid) or {}).get("state")
+            lock_txt = "đã khóa an toàn" if lock_st == "locked" else f"đang mở ({lock_st})" if lock_st else "chưa rõ"
+            sec_parts.append(f"Khóa cửa chính {lock_txt}")
+        if doors_map:
+            doors_txt = (
+                f"đã đóng kín cả {len(doors_map)} cửa ngoài"
+                if not open_doors
+                else f"còn mở: {', '.join(open_doors)}"
+            )
+            sec_parts.append(doors_txt)
+        if sec_parts:
+            lines.append(f"• An ninh: {'; '.join(sec_parts)}.")
+
+        active_devs = snap.get("active_devices") or []
+        on_lights = sum(1 for d in active_devs if str(d.get("entity_id", "")).startswith("light."))
+        on_fans = sum(1 for d in active_devs if str(d.get("entity_id", "")).startswith("fan."))
+        on_acs = sum(1 for d in active_devs if str(d.get("entity_id", "")).startswith("climate."))
+        lines.append(f"• Thiết bị đang bật: {on_lights} đèn, {on_fans} quạt, {on_acs} điều hòa.")
+
+        home, _, _ = self._family_members_status(snap)
+        home_txt = ", ".join(home) if home else "Chưa có ai ở nhà"
+        lines.append(f"• Thành viên ở nhà: {home_txt}.")
+
+        guest_rooms = self._guest_room_names()
+        if guest_rooms:
+            lines.append(f"• Phòng đang có khách: {', '.join(guest_rooms)}.")
+
+        maint = self.get_maintenance_status()
+        due_items = [m["name"] for m in maint if m["is_due"]]
+        if due_items:
+            lines.append(f"• Nhắc bảo trì: {', '.join(due_items)} đã đến kỳ kiểm tra ạ.")
+
+        lines.append("Chúc cả nhà buổi tối thật thoải mái và ngủ ngon ạ!")
+        text = "\n".join(lines)
+        self._last_briefing_preview = text
+        return text
+
+    async def send_daily_briefing(self, snapshot: dict[str, Any] | None = None, force: bool = False) -> dict[str, Any]:
+        text = self.build_daily_briefing_text(snapshot)
+        sent = False
+        if self._sup.notifier is not None:
+            sent = await self._sup.notifier.send(
+                title="🌙 Bản tin Quản gia cuối ngày",
+                message=text,
+                force=force,
+            )
+        return {"sent": sent, "message": text}
+
+    async def _check_daily_briefing(self, now_dt: datetime.datetime, snapshot: dict[str, Any]) -> bool:
+        cfg = self._cfg.get("daily_briefing") or {}
+        th, tm = map(int, str(cfg.get("time", "21:30")).split(":"))
+        today = now_dt.strftime("%Y-%m-%d")
+        if self._last_daily_briefing_date == today:
+            return False
+        cur_min = now_dt.hour * 60 + now_dt.minute
+        target_min = th * 60 + tm
+        if cur_min < target_min:
+            return False
+        if cur_min > target_min + 30:
+            self._last_daily_briefing_date = today
+            return False
+
+        self._last_daily_briefing_date = today
+        res = await self.send_daily_briefing(snapshot, force=False)
+        return bool(res.get("sent"))
+
+    # --- 3. Maintenance Reminders (dynamic list from house_profile) ---
+    def _maintenance_items_cfg(self) -> list[dict[str, Any]]:
+        raw = self._routines_cfg().get("maintenance_items")
+        if isinstance(raw, list):
+            return [it for it in raw if isinstance(it, dict) and it.get("key") and it.get("entity_id")]
+        return []
+
+    def get_maintenance_status(self, now_dt: datetime.datetime | None = None) -> list[dict[str, Any]]:
+        now_dt = now_dt or datetime.datetime.now()
+        results: list[dict[str, Any]] = []
+        for it in self._maintenance_items_cfg():
+            eid = str(it["entity_id"]).strip()
+            fb_eid = str(it.get("fallback_entity_id") or "").strip()
+            raw = (self._sup.context_engine.get_state(eid) or {}).get("state")
+            if (not raw or raw in ("unknown", "unavailable", "none")) and fb_eid:
+                raw = (self._sup.context_engine.get_state(fb_eid) or {}).get("state")
+            interval_days = int(it.get("interval_days", 180))
+            days_ago = self._parse_iso_days_ago(raw, now_dt)
+            remaining = (interval_days - days_ago) if days_ago is not None else None
+            results.append(
+                {
+                    "key": str(it["key"]),
+                    "entity_id": eid,
+                    "name": str(it.get("name") or it["key"]),
+                    "button_label": str(it.get("button_label") or "Ghi nhận hôm nay"),
+                    "can_press": eid.startswith("input_button."),
+                    "last_date": str(raw)[:10] if raw and raw not in ("unknown", "unavailable") else None,
+                    "days_ago": days_ago,
+                    "interval_days": interval_days,
+                    "days_remaining": remaining,
+                    "is_due": bool(days_ago is not None and days_ago >= interval_days),
+                }
+            )
+        return results
+
+    async def mark_maintenance_done(self, key: str) -> dict[str, Any]:
+        target = next((it for it in self._maintenance_items_cfg() if str(it.get("key")) == key), None)
+        if not target:
+            raise ValueError(f"Hạng mục bảo trì không hợp lệ: {key}")
+        entity_id = str(target["entity_id"]).strip()
+        if not entity_id.startswith("input_button."):
+            raise ValueError(f"Hạng mục '{key}' ({entity_id}) không phải input_button.*")
+        await self._sup.ha_rest.call_service("input_button", "press", {"entity_id": entity_id})
+        try:
+            fresh = await self._sup.ha_rest.get_state(entity_id)
+            if isinstance(fresh, dict) and fresh.get("entity_id"):
+                await self._sup.context_engine.update_state(entity_id, fresh)
+        except Exception as exc:
+            logger.debug("Could not immediately refresh %s after press: %s", entity_id, exc)
+        return self.get_status()
+
+    async def _check_maintenance_reminders(self, now_dt: datetime.datetime) -> bool:
+        if not self._maintenance_items_cfg():
+            return False
+        cfg = self._cfg.get("maintenance_reminders") or {}
+        check_hour = int(cfg.get("remind_hour", 9))
+        repeat_days = int(cfg.get("repeat_every_days", 3))
+        if now_dt.hour != check_hour:
+            return False
+
+        today = now_dt.strftime("%Y-%m-%d")
+        if self._last_maintenance_alert_date:
+            try:
+                prev_d = datetime.date.fromisoformat(self._last_maintenance_alert_date)
+                if (now_dt.date() - prev_d).days < repeat_days:
+                    return False
+            except ValueError:
+                pass
+
+        due = [m for m in self.get_maintenance_status(now_dt) if m["is_due"]]
+        if not due:
+            return False
+
+        self._last_maintenance_alert_date = today
+        lines = [
+            f"• {m['name']}: đã qua {m['days_ago']} ngày (chu kỳ {m['interval_days']} ngày, mốc gần nhất {m['last_date']})."
+            for m in due
+        ]
+        if self._sup.notifier is not None:
+            await self._sup.notifier.send(
+                title="🔧 Quản gia nhắc lịch bảo trì",
+                message="Dạ em điểm qua sổ bảo trì thấy có hạng mục đã đến hạn ạ:\n" + "\n".join(lines),
+            )
+        return True
+
+    # --- 4a. Per-Room Away Auto-Off ---
+    async def _check_room_away(self, now_ts: float) -> dict[str, list[str]]:
+        cfg = self._cfg.get("room_away") or {}
+        delay_sec = float(cfg.get("confirm_away_minutes", 15)) * 60.0
+        auto_off = bool(cfg.get("auto_turn_off", True))
+        results_by_room: dict[str, list[str]] = {}
+
+        for room in self._managed_bedrooms():
+            rid = room["room_id"]
+            members: list[str] = room.get("members") or []
+            if not room.get("auto_away") or not members:
+                continue
+
+            if self._room_guests.get(rid, False):
+                self._room_away_since[rid] = None
+                self._room_away_handled[rid] = False
+                continue
+
+            member_states = [
+                (self._sup.context_engine.get_state(pid) or {}).get("state", "unknown")
+                for pid in members
+            ]
+            if not all(st == "not_home" for st in member_states):
+                self._room_away_since[rid] = None
+                self._room_away_handled[rid] = False
+                continue
+
+            presence_on = any(
+                (self._sup.context_engine.get_state(ps) or {}).get("state") == "on"
+                for ps in (room.get("presence_sensors") or [])
+            )
+            if presence_on:
+                self._room_away_since[rid] = None
+                continue
+
+            since = self._room_away_since.get(rid)
+            if since is None:
+                self._room_away_since[rid] = now_ts
+                continue
+
+            if (now_ts - since) < delay_sec:
+                continue
+
+            if self._room_away_handled.get(rid):
+                continue
+            self._room_away_handled[rid] = True
+
+            actions: list[ProposedAction] = []
+            active_eids: list[str] = []
+            for eid in self._room_controllable_entities(rid):
+                st = (self._sup.context_engine.get_state(eid) or {}).get("state")
+                if not st or st in ("off", "unavailable", "unknown"):
+                    continue
+                active_eids.append(eid)
+                domain = eid.split(".", 1)[0]
+                if domain in ("light", "fan", "climate"):
+                    actions.append(
+                        ProposedAction(
+                            domain=domain,
+                            service="turn_off",
+                            entity_id=eid,
+                            reason=f"Chủ {room['name']} đã đi vắng hơn {int(round(delay_sec / 60))} phút nên em tắt giúp cho tiết kiệm điện ạ.",
+                            manager="butler_room_away",
+                            expected_state="off",
+                        )
+                    )
+
+            if not active_eids:
+                continue
+
+            turned_off: list[str] = []
+            if actions and auto_off and self._sup.current_mode in ("stage2_basic", "full_auto"):
+                exec_res = await self._sup.action_gateway.execute_plan(actions[:5], mode=self._sup.current_mode)
+                turned_off = [r.entity_id for r in exec_res if r.allowed and r.executed and r.entity_id]
+
+            mins = max(1, int(round(delay_sec / 60)))
+            if turned_off:
+                names = [self._sup.notifier.resolve_device_name(e) if self._sup.notifier else e for e in turned_off]
+                if self._sup.notifier is not None:
+                    await self._sup.notifier.send(
+                        title=f"🚪 Quản gia tắt điện {room['name']}",
+                        message=(
+                            f"Dạ em thấy chủ {room['name']} đã vắng nhà hơn {mins} phút nên em đã tắt giúp: {', '.join(names)}.\n"
+                            f"(Nếu phòng đang có khách, gia đình tích 'Có khách' cho phòng này trên giao diện Quản gia nhé ạ!)"
+                        ),
+                    )
+                results_by_room[rid] = turned_off
+            else:
+                names = [self._sup.notifier.resolve_device_name(e) if self._sup.notifier else e for e in active_eids]
+                if self._sup.notifier is not None:
+                    await self._sup.notifier.send(
+                        title=f"💡 {room['name']} đang vắng chủ nhưng còn bật điện",
+                        message=f"Dạ chủ {room['name']} đã vắng nhà hơn {mins} phút mà em thấy vẫn đang bật: {', '.join(names)}. Gia đình kiểm tra giúp em nhé ạ!",
+                    )
+                results_by_room[rid] = active_eids
+
+        return results_by_room
+
+    # --- 4b. Smart Away Mode ---
+    async def _check_away_mode(self, now_ts: float, snapshot: dict[str, Any]) -> dict[str, Any] | None:
+        home, away, unknown = self._family_members_status(snapshot)
+        all_away = len(home) == 0 and len(unknown) == 0 and len(away) > 0
+
+        if not all_away:
+            if self._away_mode_active:
+                logger.info("Family member returned home (%s); exiting Away Mode.", ", ".join(home))
+            self._away_since = None
+            self._away_mode_active = False
+            self._away_handled = False
+            return None
+
+        if self._away_since is None:
+            self._away_since = now_ts
+            return None
+
+        cfg = self._cfg.get("away_mode") or {}
+        delay_sec = float(cfg.get("confirm_away_minutes", 15)) * 60.0
+        if (now_ts - self._away_since) < delay_sec:
+            return None
+
+        self._away_mode_active = True
+        if self._away_handled:
+            return None
+        self._away_handled = True
+
+        guest_protected = self._guest_protected_entities()
+        guest_rooms = self._guest_room_names()
+        sec_lights = self._exterior_security_lights()
+
+        actions: list[ProposedAction] = []
+        active_devs = snapshot.get("active_devices") or []
+        for dev in active_devs:
+            eid = str(dev.get("entity_id", ""))
+            if eid in guest_protected:
+                continue
+            if eid.startswith("light.") and eid not in sec_lights:
+                actions.append(
+                    ProposedAction(
+                        domain="light",
+                        service="turn_off",
+                        entity_id=eid,
+                        reason="Cả nhà đã đi vắng hơn 15 phút nên em tắt giúp cho tiết kiệm điện ạ.",
+                        manager="butler_away",
+                        expected_state="off",
+                    )
+                )
+            elif eid.startswith("fan."):
+                actions.append(
+                    ProposedAction(
+                        domain="fan",
+                        service="turn_off",
+                        entity_id=eid,
+                        reason="Cả nhà đã đi vắng hơn 15 phút nên em tắt quạt giúp ạ.",
+                        manager="butler_away",
+                        expected_state="off",
+                    )
+                )
+            elif eid.startswith("climate."):
+                actions.append(
+                    ProposedAction(
+                        domain="climate",
+                        service="turn_off",
+                        entity_id=eid,
+                        reason="Cả nhà đã đi vắng hơn 15 phút nên em tắt điều hòa giúp ạ.",
+                        manager="butler_away",
+                        expected_state="off",
+                    )
+                )
+
+        turned_off: list[str] = []
+        if actions and bool(cfg.get("auto_turn_off_indoor", True)) and self._sup.current_mode in ("stage2_basic", "full_auto"):
+            results = await self._sup.action_gateway.execute_plan(actions[:5], mode=self._sup.current_mode)
+            turned_off = [r.entity_id for r in results if r.allowed and r.executed and r.entity_id]
+
+        open_doors = self._open_exterior_doors()
+        lock_eid = self._main_lock_entity()
+        lock_st = (self._sup.context_engine.get_state(lock_eid) or {}).get("state") if lock_eid else None
+        unlocked = lock_st is not None and lock_st not in ("locked", "unknown", "unavailable")
+
+        notes: list[str] = ["Em đã bật chế độ vắng nhà và tăng cường cảnh giác camera cả ban ngày ạ."]
+        if guest_rooms:
+            notes.append(f"Giữ nguyên điện cho phòng đang có khách: {', '.join(guest_rooms)}.")
+        if turned_off:
+            names = [self._sup.notifier.resolve_device_name(e) if self._sup.notifier else e for e in turned_off]
+            notes.append(f"Đã tắt giúp thiết bị quên tắt: {', '.join(names)}.")
+        if unlocked:
+            notes.append("⚠️ Khóa cửa chính hiện chưa khóa!")
+        if open_doors:
+            notes.append(f"⚠️ Cửa ngoài vẫn đang mở: {', '.join(open_doors)}.")
+
+        if self._sup.notifier is not None:
+            await self._sup.notifier.send(
+                title="🏡 Quản gia bật chế độ Cả nhà đi vắng",
+                message="Dạ em thấy cả nhà đều đã ra ngoài hơn 15 phút.\n• " + "\n• ".join(notes),
+            )
+        return {"turned_off": turned_off, "open_doors": open_doors, "unlocked": unlocked, "guest_rooms": guest_rooms}
+
+    # --- 5. Solar Surplus Advisor ---
+    async def _check_solar_surplus(
+        self,
+        now_dt: datetime.datetime,
+        now_ts: float,
+        snapshot: dict[str, Any],
+    ) -> bool:
+        cfg = self._cfg.get("solar_surplus") or {}
+        start_h = int(cfg.get("start_hour", 9))
+        end_h = int(cfg.get("end_hour", 15))
+        if not (start_h <= now_dt.hour < end_h):
+            self._solar_surplus_since = None
+            return False
+
+        today = now_dt.strftime("%Y-%m-%d")
+        if self._last_solar_surplus_date == today:
+            return False
+
+        es = snapshot.get("energy_summary") or {}
+        pv_w = self._safe_float((es.get("pv_total_power") or {}).get("state"))
+        soc = self._safe_float((es.get("battery_soc") or {}).get("state"))
+        load_w = self._safe_float((es.get("load_power") or {}).get("state"))
+        if pv_w is None or soc is None or load_w is None:
+            self._solar_surplus_since = None
+            return False
+
+        min_pv = float(cfg.get("min_pv_w", 3500))
+        min_soc = float(cfg.get("min_soc_pct", 85))
+        max_load = float(cfg.get("max_load_w", 1200))
+        sustain_sec = float(cfg.get("sustain_minutes", 5)) * 60.0
+
+        if pv_w >= min_pv and soc >= min_soc and load_w <= max_load:
+            if self._solar_surplus_since is None:
+                self._solar_surplus_since = now_ts
+                return False
+            if (now_ts - self._solar_surplus_since) >= sustain_sec:
+                self._last_solar_surplus_date = today
+                ev_name = str(self._energy_cfg().get("ev") or self._energy_cfg().get("ev_name") or "").strip()
+                ev_hint = f"cắm sạc xe {ev_name}, " if ev_name else ""
+                if self._sup.notifier is not None:
+                    await self._sup.notifier.send(
+                        title="☀️ Trời đang dư điện mặt trời",
+                        message=(
+                            f"Dạ trời đang nắng rất tốt (điện mặt trời {pv_w / 1000:.2f} kW, pin lưu trữ đã đạt {int(round(soc))}%, "
+                            f"tải nhà chỉ {int(round(load_w))} W).\n"
+                            f"Lúc này rất đẹp để {ev_hint}chạy máy giặt hoặc bật bình nước nóng tận dụng điện sạch miễn phí ạ!"
+                        ),
+                    )
+                return True
+        else:
+            self._solar_surplus_since = None
+        return False
+
+    # --- 6. Battery SOC Alerts ---
+    async def _check_battery_alerts(
+        self,
+        now_dt: datetime.datetime,
+        snapshot: dict[str, Any],
+    ) -> list[str]:
+        es = snapshot.get("energy_summary") or {}
+        soc = self._safe_float((es.get("battery_soc") or {}).get("state"))
+        if soc is None:
+            return []
+
+        cfg = self._cfg.get("battery_alerts") or {}
+        full_soc = float(cfg.get("full_soc_pct", 99.5))
+        full_reset_soc = float(cfg.get("full_reset_soc_pct", 94.0))
+        low_soc = float(cfg.get("low_soc_pct", 20.0))
+        low_reset_soc = float(cfg.get("low_reset_soc_pct", 26.0))
+        critical_soc = float(cfg.get("critical_soc_pct", 15.0))
+        critical_reset_soc = float(cfg.get("critical_reset_soc_pct", 22.0))
+        evening_min_soc = float(cfg.get("evening_min_soc_pct", 60.0))
+        evening_fast_drop_soc = float(cfg.get("evening_fast_drop_soc_pct", 45.0))
+
+        check_h, check_m = map(int, str(cfg.get("evening_check_time", "17:00")).split(":"))
+        notify_h, notify_m = map(int, str(cfg.get("evening_notify_time", "19:00")).split(":"))
+        cur_min = now_dt.hour * 60 + now_dt.minute
+        check_min = check_h * 60 + check_m
+        notify_min = notify_h * 60 + notify_m
+        today = now_dt.strftime("%Y-%m-%d")
+
+        pv_w = self._safe_float((es.get("pv_total_power") or {}).get("state"))
+        load_w = self._safe_float((es.get("load_power") or {}).get("state"))
+        offgrid_eid = str(self._energy_keys().get("offgrid_shed") or "").strip()
+        offgrid_on = (
+            bool(offgrid_eid)
+            and str((self._sup.context_engine.get_state(offgrid_eid) or {}).get("state", "off")).lower() == "on"
+        )
+        soc_txt = f"{int(round(soc))}%" if abs(soc - round(soc)) < 0.05 else f"{soc:.1f}%"
+        load_txt = f"{int(round(load_w))} W" if load_w is not None else "-- W"
+        ev_name = str(self._energy_cfg().get("ev") or self._energy_cfg().get("ev_name") or "").strip()
+        ev_tail = f" hoặc cắm sạc xe {ev_name}" if ev_name else ""
+
+        fired: list[str] = []
+        dirty = False
+
+        if soc >= full_soc:
+            if not self._bat_full_latched:
+                self._bat_full_latched = True
+                dirty = True
+                fired.append("full")
+                if pv_w is not None and pv_w >= 1000:
+                    msg = (
+                        f"Dạ pin lưu trữ đã sạc đầy {soc_txt} (mặt trời đang thu {pv_w / 1000:.2f} kW, tải nhà {load_txt}).\n"
+                        f"Gia đình có thể tận dụng điện mặt trời để chạy máy giặt, bật bình nước nóng{ev_tail} ạ!"
+                    )
+                else:
+                    msg = f"Dạ pin lưu trữ đã sạc đầy {soc_txt} (tải nhà hiện {load_txt}) ạ!"
+                if self._sup.notifier is not None:
+                    await self._sup.notifier.send(title="🔋 Pin lưu trữ đã sạc đầy", message=msg)
+        elif soc <= full_reset_soc and self._bat_full_latched:
+            self._bat_full_latched = False
+            dirty = True
+
+        if soc <= low_soc:
+            if not self._bat_low_latched:
+                self._bat_low_latched = True
+                dirty = True
+                fired.append("low")
+                if offgrid_on:
+                    msg = (
+                        f"Dạ nhà đang mất điện lưới và pin lưu trữ chỉ còn {soc_txt} (tải nhà {load_txt}). "
+                        f"Gia đình tắt bớt thiết bị công suất lớn ngay để giữ điện duy trì nhé ạ!"
+                    )
+                else:
+                    msg = (
+                        f"Dạ pin lưu trữ chỉ còn {soc_txt} (tải nhà {load_txt}), hệ thống sắp/đang chuyển sang điện lưới. "
+                        f"Gia đình hạn chế bật thêm thiết bị công suất lớn giúp em nhé ạ!"
+                    )
+                if self._sup.notifier is not None:
+                    await self._sup.notifier.send(title="🪫 Pin lưu trữ đang yếu", message=msg)
+                if offgrid_on:
+                    await self.speak_google_home(
+                        f"Chú ý, pin lưu trữ chỉ còn {int(round(soc))} phần trăm trong lúc mất điện lưới, mọi người vui lòng giảm tải ngay ạ.",
+                        now_dt=now_dt,
+                    )
+        elif soc >= low_reset_soc and self._bat_low_latched:
+            self._bat_low_latched = False
+            dirty = True
+
+        if soc <= critical_soc:
+            if not self._bat_critical_latched:
+                self._bat_critical_latched = True
+                dirty = True
+                fired.append("critical")
+                if self._sup.notifier is not None:
+                    await self._sup.notifier.send(
+                        title="🚨 Pin lưu trữ sắp cạn",
+                        message=(
+                            f"Dạ pin lưu trữ đã tụt xuống mức rất thấp ({soc_txt}, tải nhà {load_txt}). "
+                            f"Gia đình kiểm tra tắt các thiết bị tiêu thụ lớn để bảo vệ pin giúp em nhé ạ!"
+                        ),
+                    )
+                await self.speak_google_home(
+                    f"Chú ý, pin lưu trữ chỉ còn {int(round(soc))} phần trăm, mọi người vui lòng hạn chế thiết bị công suất lớn để bảo vệ pin ạ.",
+                    now_dt=now_dt,
+                )
+        elif soc >= critical_reset_soc and self._bat_critical_latched:
+            self._bat_critical_latched = False
+            dirty = True
+
+        if check_min <= cur_min <= (check_min + 45):
+            if self._bat_evening_insufficient_date != today and soc < evening_min_soc:
+                self._bat_evening_insufficient_date = today
+                self._bat_evening_soc_at_check = soc
+                dirty = True
+
+        if notify_min <= cur_min <= (notify_min + 45):
+            if self._bat_evening_warned_date != today and (
+                self._bat_evening_insufficient_date == today or soc < evening_min_soc
+            ):
+                self._bat_evening_warned_date = today
+                dirty = True
+                fired.append("evening_insufficient")
+                at_17_note = (
+                    f" (lúc 17h đạt {int(round(self._bat_evening_soc_at_check))}%)"
+                    if self._bat_evening_insufficient_date == today and self._bat_evening_soc_at_check is not None
+                    else ""
+                )
+                if self._sup.notifier is not None:
+                    await self._sup.notifier.send(
+                        title="⚠️ Pin lưu trữ không đủ dùng cho buổi tối",
+                        message=(
+                            f"Dạ pin lưu trữ hiện còn {soc_txt}{at_17_note}, không đủ dùng trọn buổi tối (tải nhà {load_txt}). "
+                            f"Gia đình hạn chế sử dụng các thiết bị công suất lớn để tránh phát sinh tiền điện lưới nhé ạ!"
+                        ),
+                    )
+                await self.speak_google_home(
+                    "Thông báo. Pin lưu trữ không đủ dùng cho buổi tối. Đề nghị mọi người hạn chế sử dụng các thiết bị điện công suất lớn để tránh phát sinh tiền điện ạ.",
+                    now_dt=now_dt,
+                )
+
+        elif (notify_min + 45) < cur_min <= (21 * 60 + 30):
+            if self._bat_evening_warned_date != today and low_soc < soc < evening_fast_drop_soc:
+                self._bat_evening_warned_date = today
+                dirty = True
+                fired.append("evening_insufficient")
+                if self._sup.notifier is not None:
+                    await self._sup.notifier.send(
+                        title="⚠️ Pin lưu trữ buổi tối đang tụt nhanh",
+                        message=(
+                            f"Dạ buổi tối mới đến {now_dt.strftime('%H:%M')} mà pin lưu trữ chỉ còn {soc_txt} (tải nhà {load_txt}), "
+                            f"có thể không đủ dùng qua đêm. Gia đình hạn chế tải lớn để tiết kiệm điện lưới nhé ạ!"
+                        ),
+                    )
+
+        if dirty:
+            await self._persist_battery_state()
+        return fired
+
+    # --- 7. Smart Indoor Sun-Shading Curtains (dynamic list, NOT for rain!) ---
+    async def _check_smart_curtain(self, now_dt: datetime.datetime) -> str | None:
+        curtains = self._routines_cfg().get("curtains") or []
+        if not curtains:
+            return None
+
+        today = now_dt.strftime("%Y-%m-%d")
+        cur_min = now_dt.hour * 60 + now_dt.minute
+        self._curtain_done_slots = {s for s in self._curtain_done_slots if s.startswith(today + ":")}
+
+        for idx, ccfg in enumerate(curtains):
+            if not isinstance(ccfg, dict) or not ccfg.get("entity_id"):
+                continue
+            entity_id = str(ccfg["entity_id"]).strip()
+            projector_id = str(ccfg.get("projector_entity") or "").strip()
+            room_id = str(ccfg.get("room_id") or "").strip()
+            schedule = [
+                ("open_morning", str(ccfg.get("open_morning") or "08:00"), "open_cover"),
+                ("close_noon", str(ccfg.get("close_noon") or "12:00"), "close_cover"),
+                ("open_afternoon", str(ccfg.get("open_afternoon") or "16:00"), "open_cover"),
+                ("close_evening", str(ccfg.get("close_evening") or "18:00"), "close_cover"),
+            ]
+
+            for slot_name, time_str, service in schedule:
+                if not time_str:
+                    continue
+                slot_key = f"{today}:{idx}:{slot_name}"
+                if slot_key in self._curtain_done_slots:
+                    continue
+                th, tm = map(int, time_str.split(":"))
+                target_min = th * 60 + tm
+                if cur_min < target_min:
+                    continue
+                if cur_min > target_min + 20:
+                    self._curtain_done_slots.add(slot_key)
+                    continue
+
+                self._curtain_done_slots.add(slot_key)
+                if self._sup.current_mode not in ("stage2_basic", "full_auto"):
+                    continue
+
+                if service == "open_cover":
+                    if projector_id:
+                        proj_st = str((self._sup.context_engine.get_state(projector_id) or {}).get("state", "")).lower()
+                        if proj_st == "playing":
+                            continue
+                    if slot_name == "open_morning" and room_id and self._room_guests.get(room_id, False):
+                        continue
+
+                cur_st = str((self._sup.context_engine.get_state(entity_id) or {}).get("state", "")).lower()
+                if (service == "open_cover" and cur_st in ("open", "opening")) or (
+                    service == "close_cover" and cur_st in ("closed", "closing")
+                ):
+                    continue
+
+                reason_map = {
+                    "open_morning": f"Mở rèm sáng đón ánh sáng tự nhiên ({time_str}).",
+                    "close_noon": f"Đóng rèm che nắng trưa giữ mát phòng ({time_str}).",
+                    "open_afternoon": f"Mở rèm chiều khi nắng đã dịu ({time_str}).",
+                    "close_evening": f"Đóng rèm buổi tối giữ riêng tư ({time_str}).",
+                }
+                action = ProposedAction(
+                    domain="cover",
+                    service=service,
+                    entity_id=entity_id,
+                    reason=reason_map[slot_name],
+                    manager="butler_curtain",
+                    expected_state="open" if service == "open_cover" else "closed",
+                )
+                results = await self._sup.action_gateway.execute_plan([action], mode=self._sup.current_mode)
+                if any(r.allowed and r.executed for r in results):
+                    return slot_name
+        return None
+
+    # --- 8. Morning AC Off (06:00, dynamic climates, respects Guest Mode) ---
+    async def _check_morning_ac_off(self, now_dt: datetime.datetime) -> list[str]:
+        cfg = self._cfg.get("morning_ac_off") or {}
+        th, tm = map(int, str(cfg.get("time", "06:00")).split(":"))
+        today = now_dt.strftime("%Y-%m-%d")
+        if self._last_morning_ac_off_date == today:
+            return []
+        cur_min = now_dt.hour * 60 + now_dt.minute
+        target_min = th * 60 + tm
+        if cur_min < target_min:
+            return []
+        if cur_min > target_min + 20:
+            self._last_morning_ac_off_date = today
+            return []
+
+        self._last_morning_ac_off_date = today
+        if self._sup.current_mode != "full_auto":
+            return []
+
+        ac_entities = [str(e).strip() for e in (self._routines_cfg().get("morning_ac_entities") or []) if str(e).strip()]
+        if not ac_entities:
+            # Auto-collect all climate.* configured across rooms
+            for rcfg in ((self._sup.config.house_profile or {}).get("rooms") or {}).values():
+                if isinstance(rcfg, dict):
+                    for ceid in rcfg.get("climates") or []:
+                        if str(ceid).strip() and str(ceid).strip() not in ac_entities:
+                            ac_entities.append(str(ceid).strip())
+        if not ac_entities:
+            return []
+
+        guest_protected = self._guest_protected_entities()
+        actions: list[ProposedAction] = []
+        for eid in ac_entities:
+            if eid in guest_protected:
+                continue
+            st = str((self._sup.context_engine.get_state(eid) or {}).get("state", "")).lower()
+            if st in ("cool", "dry"):
+                actions.append(
+                    ProposedAction(
+                        domain="climate",
+                        service="turn_off",
+                        entity_id=eid,
+                        reason=f"Đến {cfg.get('time', '06:00')} sáng, tắt điều hòa đang chạy cool/dry để tiết kiệm điện ạ.",
+                        manager="butler_morning_ac",
+                        expected_state="off",
+                    )
+                )
+        if not actions:
+            return []
+        results = await self._sup.action_gateway.execute_plan(actions[:5], mode=self._sup.current_mode)
+        return [r.entity_id for r in results if r.allowed and r.executed and r.entity_id]
+
+    # --- 9. Morning Routines (weather, holiday, custom reminders, rain forecast) ---
+    async def _check_morning_routines(self, now_dt: datetime.datetime, now_ts: float) -> list[str]:
+        cfg = self._cfg.get("morning_routines") or {}
+        today = now_dt.strftime("%Y-%m-%d")
+        cur_min = now_dt.hour * 60 + now_dt.minute
+        fired: list[str] = []
+
+        # 9a. Morning Weather Briefing
+        weather_eid = self._weather_entity()
+        if weather_eid:
+            w_h, w_m = map(int, str(cfg.get("weather_time", "06:20")).split(":"))
+            w_min = w_h * 60 + w_m
+            if self._last_morning_weather_date != today and cur_min >= w_min:
+                self._last_morning_weather_date = today
+                if cur_min <= w_min + 25:
+                    w_obj = self._sup.context_engine.get_state(weather_eid) or {}
+                    attrs = w_obj.get("attributes") or {}
+
+                    def _fmt_num(val: Any, unit: str, nd: int = 1) -> str:
+                        num = self._safe_float(val)
+                        if num is None:
+                            return "chưa rõ"
+                        v = round(num, nd)
+                        s = str(int(v)) if (nd == 0 or v == int(v)) else str(v).replace(".", " phẩy ")
+                        return f"{s} {unit}".strip()
+
+                    temp_s = _fmt_num(attrs.get("temperature"), "độ xê", 1)
+                    low_s = _fmt_num(attrs.get("tonight_temperature"), "độ xê", 1)
+                    high_s = _fmt_num(attrs.get("today_temperature"), "độ xê", 1)
+                    hum_s = _fmt_num(attrs.get("humidity"), "phần trăm", 0)
+                    cond = str(attrs.get("condition_text") or "").strip()
+                    cond_part = f" Thời tiết: {cond}." if cond and cond.lower() not in ("unknown", "unavailable", "none") else ""
+                    range_part = (
+                        f" Hôm nay thấp nhất {low_s}, cao nhất {high_s}."
+                        if attrs.get("tonight_temperature") is not None or attrs.get("today_temperature") is not None
+                        else ""
+                    )
+                    msg = f"Chào buổi sáng! Nhiệt độ hiện tại {temp_s}.{range_part} Độ ẩm {hum_s}.{cond_part} Chúc cả nhà một ngày tốt lành!"
+                    if await self.speak_google_home(msg, now_dt=now_dt, skip_if_playing=True):
+                        fired.append("morning_weather")
+
+        # 9b. Holiday / Calendar Reminder
+        cal_eid = str(self._routines_cfg().get("calendar_holiday") or "").strip()
+        if cal_eid:
+            h_h, h_m = map(int, str(cfg.get("holiday_time", "06:50")).split(":"))
+            h_min = h_h * 60 + h_m
+            if self._last_holiday_check_date != today and cur_min >= h_min:
+                self._last_holiday_check_date = today
+                if cur_min <= h_min + 25:
+                    cal = self._sup.context_engine.get_state(cal_eid) or {}
+                    cal_attrs = cal.get("attributes") or {}
+                    start_raw = str(cal_attrs.get("start_time") or "").strip()
+                    event_msg = str(cal_attrs.get("message") or "").strip()
+                    if start_raw and event_msg:
+                        try:
+                            st_dt = datetime.datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
+                            now_cmp = now_dt.replace(tzinfo=st_dt.tzinfo) if st_dt.tzinfo is not None else now_dt
+                            hours_left = (st_dt - now_cmp).total_seconds() / 3600.0
+                            if 0.0 <= hours_left < 24.0:
+                                if self._sup.notifier is not None:
+                                    await self._sup.notifier.send(
+                                        title="📅 Nhắc lịch ngày mai",
+                                        message=f"Dạ ngày mai là {event_msg} ạ!",
+                                    )
+                                await self.speak_google_home(
+                                    f"Thông báo, mai là {event_msg.replace('/', ' tháng ')}!",
+                                    now_dt=now_dt,
+                                    skip_if_playing=True,
+                                )
+                                fired.append("holiday_reminder")
+                        except ValueError:
+                            pass
+
+        # 9c. Personal / Medicine Reminders (list of custom reminders)
+        reminders = self._routines_cfg().get("medicine_reminders") or []
+        self._medicine_done_slots = {s for s in self._medicine_done_slots if s.startswith(today + ":")}
+        for idx, rcfg in enumerate(reminders):
+            if not isinstance(rcfg, dict) or not rcfg.get("time"):
+                continue
+            slot_key = f"{today}:{idx}"
+            if slot_key in self._medicine_done_slots:
+                continue
+            mh, mm = map(int, str(rcfg["time"]).split(":"))
+            m_min = mh * 60 + mm
+            if cur_min < m_min:
+                continue
+            self._medicine_done_slots.add(slot_key)
+            if cur_min > m_min + 25:
+                continue
+
+            person_eid = str(rcfg.get("person_entity") or "").strip()
+            tts_msg = str(rcfg.get("tts_message") or "Đến giờ uống thuốc rồi ạ!").strip()
+            zalo_title = str(rcfg.get("zalo_title") or "💊 Nhắc uống thuốc").strip()
+            zalo_msg = str(rcfg.get("zalo_message") or f"Dạ đã đến {rcfg['time']}, em nhắc uống thuốc đúng giờ ạ!").strip()
+
+            person_home = (
+                not person_eid
+                or str((self._sup.context_engine.get_state(person_eid) or {}).get("state", "unknown")).lower() == "home"
+            )
+            if person_home:
+                await self.speak_google_home(tts_msg, now_dt=now_dt)
+                fired.append("medicine_tts")
+            else:
+                if self._sup.notifier is not None:
+                    await self._sup.notifier.send(title=zalo_title, message=zalo_msg)
+                fired.append("medicine_zalo")
+
+        # 9d. Rain Forecast Transition Notice
+        int_sensor = str(self._weather_cfg().get("rain_intensity_sensor") or "").strip()
+        if weather_eid or int_sensor:
+            fc_start_h = int(cfg.get("rain_forecast_start_hour", 7))
+            fc_end_h = int(cfg.get("rain_forecast_end_hour", 21))
+            fc_cooldown = float(cfg.get("rain_forecast_cooldown_sec", 10800))
+            weather_st = (
+                str((self._sup.context_engine.get_state(weather_eid) or {}).get("state", "")).lower()
+                if weather_eid
+                else ""
+            )
+            dn_int = (
+                str((self._sup.context_engine.get_state(int_sensor) or {}).get("state", "")).strip()
+                if int_sensor
+                else ""
+            )
+            rain_fc_active = weather_st in ("rainy", "pouring", "lightning-rainy") or dn_int in (
+                "Mưa nhỏ",
+                "Mưa vừa",
+                "Mưa to",
+                "Mưa rất to",
+            )
+            prev_fc = self._last_rain_forecast_active
+            self._last_rain_forecast_active = rain_fc_active
+            if (
+                prev_fc is False
+                and rain_fc_active
+                and fc_start_h <= now_dt.hour < fc_end_h
+                and (now_ts - self._last_rain_forecast_tts_ts) >= fc_cooldown
+            ):
+                spoken = await self.speak_google_home(
+                    "Thông báo: khu vực đang có mưa hoặc chuyển mưa, chú ý khi ra ngoài nhớ mang áo mưa và kiểm tra cửa sổ nhé ạ!",
+                    now_dt=now_dt,
+                    skip_if_playing=True,
+                )
+                if spoken:
+                    self._last_rain_forecast_tts_ts = now_ts
+                    fired.append("rain_forecast_tts")
+
+        return fired
+
+    # --- 10. Robot Vacuum ---
+    async def _check_robot_vacuum(self, now_dt: datetime.datetime) -> list[str]:
+        vacuum_id = str(self._routines_cfg().get("robot_vacuum") or "").strip()
+        if not vacuum_id:
+            return []
+        cfg = self._cfg.get("robot_vacuum") or {}
+        today = now_dt.strftime("%Y-%m-%d")
+        cur_min = now_dt.hour * 60 + now_dt.minute
+        fired: list[str] = []
+
+        wh, wm = map(int, str(cfg.get("warn_time", "16:15")).split(":"))
+        w_min = wh * 60 + wm
+        if self._last_robot_warn_date != today and cur_min >= w_min:
+            self._last_robot_warn_date = today
+            if cur_min <= w_min + 10:
+                if await self.speak_google_home(
+                    "Robot chuẩn bị dọn nhà sau năm phút nữa! Chú ý mở cửa phòng và dọn đồ gọn gàng nhé ạ.",
+                    now_dt=now_dt,
+                    skip_if_playing=True,
+                ):
+                    fired.append("robot_warn")
+
+        sh, sm = map(int, str(cfg.get("start_time", "16:20")).split(":"))
+        s_min = sh * 60 + sm
+        if self._last_robot_start_date != today and cur_min >= s_min:
+            self._last_robot_start_date = today
+            if cur_min <= s_min + 15 and self._sup.current_mode in ("stage2_basic", "full_auto"):
+                act = ProposedAction(
+                    domain="vacuum",
+                    service="start",
+                    entity_id=vacuum_id,
+                    reason=f"Đến giờ dọn nhà định kỳ ({cfg.get('start_time', '16:20')}).",
+                    manager="butler_robot",
+                    expected_state="cleaning",
+                )
+                results = await self._sup.action_gateway.execute_plan([act], mode=self._sup.current_mode)
+                if any(r.allowed and r.executed for r in results):
+                    await self.speak_google_home(
+                        "Robot bắt đầu đi dọn nhà! Chú ý dọn dẹp đồ gọn gàng nhé ạ.",
+                        now_dt=now_dt,
+                        skip_if_playing=True,
+                    )
+                    if self._sup.notifier is not None:
+                        await self._sup.notifier.send(
+                            title="🤖 Robot bắt đầu dọn dẹp",
+                            message="Dạ đến giờ dọn nhà, em đã cho robot hút bụi bắt đầu chạy rồi ạ!",
+                        )
+                    fired.append("robot_started")
+
+        cur_vac_st = str((self._sup.context_engine.get_state(vacuum_id) or {}).get("state", "")).lower()
+        prev_vac_st = self._last_robot_state
+        if cur_vac_st:
+            self._last_robot_state = cur_vac_st
+        if prev_vac_st == "cleaning" and cur_vac_st == "returning":
+            await self.speak_google_home("Robot đã dọn xong rồi ạ!", now_dt=now_dt, skip_if_playing=True)
+            if self._sup.notifier is not None:
+                await self._sup.notifier.send(
+                    title="✅ Robot đã dọn dẹp xong",
+                    message="Dạ robot hút bụi đã dọn dẹp xong và đang quay về dock sạc rồi ạ!",
+                )
+            fired.append("robot_finished")
+
+        rh, rm = map(int, str(cfg.get("return_idle_time", "19:00")).split(":"))
+        r_min = rh * 60 + rm
+        if self._last_robot_idle_return_date != today and cur_min >= r_min:
+            self._last_robot_idle_return_date = today
+            if cur_min <= r_min + 20 and cur_vac_st == "idle" and self._sup.current_mode in ("stage2_basic", "full_auto"):
+                act = ProposedAction(
+                    domain="vacuum",
+                    service="return_to_base",
+                    entity_id=vacuum_id,
+                    reason="Robot đang đứng chờ nên em cho quay về dock sạc ạ.",
+                    manager="butler_robot",
+                    expected_state="returning",
+                )
+                results = await self._sup.action_gateway.execute_plan([act], mode=self._sup.current_mode)
+                if any(r.allowed and r.executed for r in results):
+                    fired.append("robot_returned_idle")
+
+        return fired
+
+    # --- 11. Monitored Appliances ON Notifications (dynamic list: pump, water heater, etc.) ---
+    async def _check_monitored_appliances_notify(self, snapshot: dict[str, Any]) -> list[str]:
+        appliances = self._routines_cfg().get("monitored_appliances") or []
+        if not appliances:
+            return []
+
+        fired: list[str] = []
+        es = snapshot.get("energy_summary") or {}
+        soc = (es.get("battery_soc") or {}).get("state")
+        pv_w = self._safe_float((es.get("pv_total_power") or {}).get("state"))
+        if pv_w is not None and pv_w > 50 and soc is not None:
+            energy_note = f" (PV {pv_w / 1000:.2f} kW, pin {soc}%)"
+        elif soc not in (None, "unknown", "unavailable", ""):
+            energy_note = f" (pin {soc}%)"
+        else:
+            energy_note = ""
+
+        for app in appliances:
+            if not isinstance(app, dict) or not app.get("entity_id"):
+                continue
+            eid = str(app["entity_id"]).strip()
+            name = str(app.get("name") or (self._sup.notifier.resolve_device_name(eid) if self._sup.notifier else eid))
+            title = str(app.get("title") or f"⚡ {name} đã bật")
+            auto_off = app.get("auto_off_minutes")
+            st = str((self._sup.context_engine.get_state(eid) or {}).get("state", "")).lower()
+            prev = self._last_appliance_states.get(eid)
+            if st in ("on", "off"):
+                self._last_appliance_states[eid] = st
+            if prev == "off" and st == "on":
+                safety_note = f" Hệ thống an toàn sẽ tự tắt sau {int(auto_off)} phút ạ." if auto_off else ""
+                if self._sup.notifier is not None:
+                    await self._sup.notifier.send(
+                        title=title,
+                        message=f"Dạ {name} vừa được bật{energy_note}.{safety_note}",
+                    )
+                fired.append(str(app.get("key") or eid))
+
+        return fired
+
+    # --- Dashboard live status ---
+    def get_rooms_away_status(self) -> list[dict[str, Any]]:
+        members_labels = self._house().get("members") or {}
+        now_ts = time.time()
+        out: list[dict[str, Any]] = []
+        for room in self._managed_bedrooms():
+            rid = room["room_id"]
+            r_home, r_away, r_unk = [], [], []
+            for pid in room.get("members") or []:
+                lbl = str(members_labels.get(pid) or pid.split(".", 1)[-1])
+                st = (self._sup.context_engine.get_state(pid) or {}).get("state", "unknown")
+                if st == "home":
+                    r_home.append(lbl)
+                elif st == "not_home":
+                    r_away.append(lbl)
+                else:
+                    r_unk.append(lbl)
+
+            active_names: list[str] = []
+            for eid in self._room_controllable_entities(rid):
+                st = (self._sup.context_engine.get_state(eid) or {}).get("state")
+                if st and st not in ("off", "unavailable", "unknown"):
+                    nm = self._sup.notifier.resolve_device_name(eid) if self._sup.notifier else eid
+                    active_names.append(nm)
+
+            since = self._room_away_since.get(rid)
+            away_min = int((now_ts - since) // 60) if since is not None else 0
+            has_guest = bool(self._room_guests.get(rid, False))
+            all_residents_away = bool(room.get("members")) and len(r_home) == 0 and len(r_unk) == 0 and len(r_away) > 0
+            out.append(
+                {
+                    "room_id": rid,
+                    "name": room["name"],
+                    "auto_away": bool(room.get("auto_away")),
+                    "has_guest": has_guest,
+                    "residents_home": r_home,
+                    "residents_away": r_away,
+                    "all_residents_away": all_residents_away,
+                    "away_minutes": away_min,
+                    "handled": bool(self._room_away_handled.get(rid, False)),
+                    "active_devices": active_names,
+                }
+            )
+        return out
+
+    def get_status(self) -> dict[str, Any]:
+        snap = self._sup.context_engine.build_snapshot()
+        home, away, unknown = self._family_members_status(snap)
+        fridge_open_sec = (
+            int(time.time() - self._fridge_open_since) if self._fridge_open_since is not None else 0
+        )
+        rain_level, rain_reasons = self._assess_rain()
+        sheltered = self._sheltered_door_eids()
+        open_exposed = self._open_exterior_doors(include_sheltered=False)
+        open_all = self._open_exterior_doors(include_sheltered=True)
+        open_sheltered = [
+            label
+            for eid, label in self._exterior_doors_map().items()
+            if eid in sheltered and (self._sup.context_engine.get_state(eid) or {}).get("state") == "on"
+        ]
+        return {
+            "features": {k: self.is_enabled(k, True) for k in ALL_UTILITY_KEYS},
+            "house_name": str(self._house().get("name") or "Ngôi nhà thông minh"),
+            "away_mode_active": self._away_mode_active,
+            "members_home": home,
+            "members_away": away,
+            "room_guests": dict(self._room_guests),
+            "rooms_status": self.get_rooms_away_status(),
+            "fridge_open_sec": fridge_open_sec,
+            "open_exterior_doors": open_all,
+            "open_exposed_doors": open_exposed,
+            "open_sheltered_doors": open_sheltered,
+            "is_raining": rain_level != "none",
+            "rain_level": rain_level,
+            "rain_level_vi": RAIN_LEVEL_LABELS_VI[rain_level],
+            "rain_reasons": rain_reasons,
+            "battery_alert_state": {
+                "full_latched": self._bat_full_latched,
+                "low_latched": self._bat_low_latched,
+                "critical_latched": self._bat_critical_latched,
+                "evening_insufficient_date": self._bat_evening_insufficient_date or None,
+                "evening_warned_date": self._bat_evening_warned_date or None,
+            },
+            "maintenance": self.get_maintenance_status(),
+            "last_solar_summary_date": self._last_solar_summary_date or None,
+            "last_daily_briefing_date": self._last_daily_briefing_date or None,
+            "last_solar_surplus_date": self._last_solar_surplus_date or None,
+            "solar_summary_time": str((self._cfg.get("solar_summary") or {}).get("time", "17:15")),
+            "daily_briefing_time": str((self._cfg.get("daily_briefing") or {}).get("time", "21:30")),
+            "bedtime_check_time": str((self._cfg.get("fridge_and_doors") or {}).get("bedtime_check_time", "22:30")),
+            "tts_speaker": str((self._cfg.get("google_home_tts") or {}).get("speaker_entity", "")),
+        }

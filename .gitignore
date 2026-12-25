@@ -1,0 +1,22 @@
+# Secrets & runtime data
+.env
+*.db
+*.db-shm
+*.db-wal
+*.log
+logs/
+data/
+scratch/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Desktop build artifacts
+build/
+dist/
+*.exe
+*.zip

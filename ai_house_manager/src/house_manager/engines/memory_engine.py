@@ -1,0 +1,246 @@
+"""Memory Engine: SQLite-backed persistent storage for events, decisions, actions, and anomalies."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+
+class MemoryEngine:
+    """Persistent operational memory using SQLite (upgradeable to PostgreSQL)."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+        self._conn: aiosqlite.Connection | None = None
+
+    async def initialize(self) -> None:
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(str(self._db_path))
+        self._conn.row_factory = aiosqlite.Row
+        await self._create_tables()
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    async def _create_tables(self) -> None:
+        assert self._conn is not None
+        await self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS house_profile (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                entity_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                old_state TEXT,
+                new_state TEXT,
+                severity TEXT NOT NULL,
+                category TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                manager TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                risk_level TEXT NOT NULL,
+                no_action_needed INTEGER NOT NULL,
+                plan_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS action_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                manager TEXT,
+                entity_id TEXT,
+                service TEXT NOT NULL,
+                allowed INTEGER NOT NULL,
+                executed INTEGER NOT NULL,
+                verified INTEGER NOT NULL,
+                policy_reason TEXT NOT NULL,
+                before_state TEXT,
+                after_state TEXT,
+                error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS user_overrides (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                entity_id TEXT NOT NULL,
+                ai_state TEXT,
+                user_state TEXT,
+                note TEXT
+            );
+            CREATE TABLE IF NOT EXISTS anomalies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                source TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                description TEXT NOT NULL,
+                details_json TEXT NOT NULL
+            );
+            """
+        )
+        await self._conn.commit()
+
+    async def log_event(self, event: dict[str, Any]) -> None:
+        if self._conn is None:
+            return
+        await self._conn.execute(
+            """
+            INSERT INTO events (ts, entity_id, domain, old_state, new_state, severity, category, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.get("timestamp", time.time()),
+                event.get("entity_id", ""),
+                event.get("domain", ""),
+                event.get("old_state"),
+                event.get("new_state"),
+                event.get("severity", "normal"),
+                event.get("category", "system"),
+                json.dumps(event, ensure_ascii=False),
+            ),
+        )
+        await self._conn.commit()
+
+    async def log_decision(self, plan_dict: dict[str, Any]) -> None:
+        if self._conn is None:
+            return
+        await self._conn.execute(
+            """
+            INSERT INTO decisions (ts, manager, summary, risk_level, no_action_needed, plan_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                time.time(),
+                plan_dict.get("manager", "unknown"),
+                plan_dict.get("summary", ""),
+                plan_dict.get("risk_level", "low"),
+                1 if plan_dict.get("no_action_needed", True) else 0,
+                json.dumps(plan_dict, ensure_ascii=False),
+            ),
+        )
+        await self._conn.commit()
+
+    async def log_action(self, rec: dict[str, Any]) -> None:
+        if self._conn is None:
+            return
+        await self._conn.execute(
+            """
+            INSERT INTO action_results (
+                ts, manager, entity_id, service, allowed, executed, verified,
+                policy_reason, before_state, after_state, error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rec.get("timestamp", time.time()),
+                rec.get("manager"),
+                rec.get("entity_id"),
+                rec.get("service", ""),
+                1 if rec.get("allowed") else 0,
+                1 if rec.get("executed") else 0,
+                1 if rec.get("verified") else 0,
+                rec.get("policy_reason", ""),
+                rec.get("before_state"),
+                rec.get("after_state"),
+                rec.get("error"),
+            ),
+        )
+        await self._conn.commit()
+
+    async def log_anomaly(self, source: str, severity: str, description: str, details: dict[str, Any] | None = None) -> None:
+        if self._conn is None:
+            return
+        await self._conn.execute(
+            """
+            INSERT INTO anomalies (ts, source, severity, description, details_json)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (time.time(), source, severity, description, json.dumps(details or {}, ensure_ascii=False)),
+        )
+        await self._conn.commit()
+
+    async def log_user_override(self, entity_id: str, ai_state: str | None, user_state: str | None, note: str = "") -> None:
+        if self._conn is None:
+            return
+        await self._conn.execute(
+            """
+            INSERT INTO user_overrides (ts, entity_id, ai_state, user_state, note)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (time.time(), entity_id, ai_state, user_state, note),
+        )
+        await self._conn.commit()
+
+    async def get_recent_decisions(self, limit: int = 30) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        async with self._conn.execute(
+            "SELECT * FROM decisions ORDER BY id DESC LIMIT ?", (limit,)
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def get_recent_actions(self, limit: int = 30) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        async with self._conn.execute(
+            "SELECT * FROM action_results ORDER BY id DESC LIMIT ?", (limit,)
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def save_house_profile(self, key: str, value: dict[str, Any]) -> None:
+        if self._conn is None:
+            return
+        await self._conn.execute(
+            """
+            INSERT INTO house_profile (key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+            """,
+            (key, json.dumps(value, ensure_ascii=False), time.time()),
+        )
+        await self._conn.commit()
+
+    async def get_house_profile(self, key: str) -> dict[str, Any] | None:
+        if self._conn is None:
+            return None
+        async with self._conn.execute(
+            "SELECT value_json, updated_at FROM house_profile WHERE key = ?", (key,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["value_json"])
+            return data if isinstance(data, dict) else None
+        except (TypeError, ValueError):
+            return None
+
+    async def get_recent_overrides(self, limit: int = 30) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        async with self._conn.execute(
+            "SELECT * FROM user_overrides ORDER BY id DESC LIMIT ?", (limit,)
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def get_recent_anomalies(self, limit: int = 30) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        async with self._conn.execute(
+            "SELECT * FROM anomalies ORDER BY id DESC LIMIT ?", (limit,)
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
