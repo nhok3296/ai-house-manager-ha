@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -16,17 +17,22 @@ class MemoryEngine:
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(str(self._db_path))
         self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL")
+        await self._conn.execute("PRAGMA synchronous=NORMAL")
+        await self._conn.execute("PRAGMA busy_timeout=5000")
         await self._create_tables()
 
     async def close(self) -> None:
-        if self._conn is not None:
-            await self._conn.close()
-            self._conn = None
+        async with self._write_lock:
+            if self._conn is not None:
+                await self._conn.close()
+                self._conn = None
 
     async def _create_tables(self) -> None:
         assert self._conn is not None
@@ -92,94 +98,118 @@ class MemoryEngine:
         await self._conn.commit()
 
     async def log_event(self, event: dict[str, Any]) -> None:
-        if self._conn is None:
-            return
-        await self._conn.execute(
-            """
-            INSERT INTO events (ts, entity_id, domain, old_state, new_state, severity, category, payload_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                event.get("timestamp", time.time()),
-                event.get("entity_id", ""),
-                event.get("domain", ""),
-                event.get("old_state"),
-                event.get("new_state"),
-                event.get("severity", "normal"),
-                event.get("category", "system"),
-                json.dumps(event, ensure_ascii=False),
-            ),
-        )
-        await self._conn.commit()
+        async with self._write_lock:
+            if self._conn is None:
+                return
+            await self._conn.execute(
+                """
+                INSERT INTO events (ts, entity_id, domain, old_state, new_state, severity, category, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event.get("timestamp", time.time()),
+                    event.get("entity_id", ""),
+                    event.get("domain", ""),
+                    event.get("old_state"),
+                    event.get("new_state"),
+                    event.get("severity", "normal"),
+                    event.get("category", "system"),
+                    json.dumps(event, ensure_ascii=False),
+                ),
+            )
+            await self._conn.commit()
 
     async def log_decision(self, plan_dict: dict[str, Any]) -> None:
-        if self._conn is None:
-            return
-        await self._conn.execute(
-            """
-            INSERT INTO decisions (ts, manager, summary, risk_level, no_action_needed, plan_json)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                time.time(),
-                plan_dict.get("manager", "unknown"),
-                plan_dict.get("summary", ""),
-                plan_dict.get("risk_level", "low"),
-                1 if plan_dict.get("no_action_needed", True) else 0,
-                json.dumps(plan_dict, ensure_ascii=False),
-            ),
-        )
-        await self._conn.commit()
+        async with self._write_lock:
+            if self._conn is None:
+                return
+            await self._conn.execute(
+                """
+                INSERT INTO decisions (ts, manager, summary, risk_level, no_action_needed, plan_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    time.time(),
+                    plan_dict.get("manager", "unknown"),
+                    plan_dict.get("summary", ""),
+                    plan_dict.get("risk_level", "low"),
+                    1 if plan_dict.get("no_action_needed", True) else 0,
+                    json.dumps(plan_dict, ensure_ascii=False),
+                ),
+            )
+            await self._conn.commit()
 
     async def log_action(self, rec: dict[str, Any]) -> None:
-        if self._conn is None:
-            return
-        await self._conn.execute(
-            """
-            INSERT INTO action_results (
-                ts, manager, entity_id, service, allowed, executed, verified,
-                policy_reason, before_state, after_state, error
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                rec.get("timestamp", time.time()),
-                rec.get("manager"),
-                rec.get("entity_id"),
-                rec.get("service", ""),
-                1 if rec.get("allowed") else 0,
-                1 if rec.get("executed") else 0,
-                1 if rec.get("verified") else 0,
-                rec.get("policy_reason", ""),
-                rec.get("before_state"),
-                rec.get("after_state"),
-                rec.get("error"),
-            ),
-        )
-        await self._conn.commit()
+        async with self._write_lock:
+            if self._conn is None:
+                return
+            await self._conn.execute(
+                """
+                INSERT INTO action_results (
+                    ts, manager, entity_id, service, allowed, executed, verified,
+                    policy_reason, before_state, after_state, error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec.get("timestamp", time.time()),
+                    rec.get("manager"),
+                    rec.get("entity_id"),
+                    rec.get("service", ""),
+                    1 if rec.get("allowed") else 0,
+                    1 if rec.get("executed") else 0,
+                    1 if rec.get("verified") else 0,
+                    rec.get("policy_reason", ""),
+                    rec.get("before_state"),
+                    rec.get("after_state"),
+                    rec.get("error"),
+                ),
+            )
+            await self._conn.commit()
 
     async def log_anomaly(self, source: str, severity: str, description: str, details: dict[str, Any] | None = None) -> None:
-        if self._conn is None:
-            return
-        await self._conn.execute(
-            """
-            INSERT INTO anomalies (ts, source, severity, description, details_json)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (time.time(), source, severity, description, json.dumps(details or {}, ensure_ascii=False)),
-        )
-        await self._conn.commit()
+        async with self._write_lock:
+            if self._conn is None:
+                return
+            await self._conn.execute(
+                """
+                INSERT INTO anomalies (ts, source, severity, description, details_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (time.time(), source, severity, description, json.dumps(details or {}, ensure_ascii=False)),
+            )
+            await self._conn.commit()
 
     async def log_user_override(self, entity_id: str, ai_state: str | None, user_state: str | None, note: str = "") -> None:
-        if self._conn is None:
-            return
-        await self._conn.execute(
-            """
-            INSERT INTO user_overrides (ts, entity_id, ai_state, user_state, note)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (time.time(), entity_id, ai_state, user_state, note),
-        )
-        await self._conn.commit()
+        async with self._write_lock:
+            if self._conn is None:
+                return
+            await self._conn.execute(
+                """
+                INSERT INTO user_overrides (ts, entity_id, ai_state, user_state, note)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (time.time(), entity_id, ai_state, user_state, note),
+            )
+            await self._conn.commit()
+
+    async def prune_old_records(self, keep_days: int = 30, max_rows: int = 5000) -> int:
+        """Keep SQLite DB compact for 24/7 HA Add-on operation on SD/eMMC storage."""
+        async with self._write_lock:
+            if self._conn is None:
+                return 0
+            cutoff = time.time() - (max(1, keep_days) * 86400.0)
+            deleted = 0
+            for table in ("events", "decisions", "action_results", "user_overrides", "anomalies"):
+                cur = await self._conn.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))
+                deleted += max(0, cur.rowcount or 0)
+                cur2 = await self._conn.execute(
+                    f"DELETE FROM {table} WHERE id NOT IN (SELECT id FROM {table} ORDER BY id DESC LIMIT ?)",
+                    (max(100, max_rows),),
+                )
+                deleted += max(0, cur2.rowcount or 0)
+            if deleted > 0:
+                await self._conn.commit()
+            return deleted
 
     async def get_recent_decisions(self, limit: int = 30) -> list[dict[str, Any]]:
         if self._conn is None:
@@ -200,17 +230,18 @@ class MemoryEngine:
         return [dict(r) for r in rows]
 
     async def save_house_profile(self, key: str, value: dict[str, Any]) -> None:
-        if self._conn is None:
-            return
-        await self._conn.execute(
-            """
-            INSERT INTO house_profile (key, value_json, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
-            """,
-            (key, json.dumps(value, ensure_ascii=False), time.time()),
-        )
-        await self._conn.commit()
+        async with self._write_lock:
+            if self._conn is None:
+                return
+            await self._conn.execute(
+                """
+                INSERT INTO house_profile (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                """,
+                (key, json.dumps(value, ensure_ascii=False), time.time()),
+            )
+            await self._conn.commit()
 
     async def get_house_profile(self, key: str) -> dict[str, Any] | None:
         if self._conn is None:

@@ -140,6 +140,11 @@ class ZaloNotifier:
                 ),
             )
 
+        # Avoid duplicate per-device Zalo spam for butler routines that already send a dedicated summary notice
+        mgr = str(action_rec.get("manager") or "").lower()
+        if mgr in ("butler_away", "butler_room_away", "butler_robot"):
+            return False
+
         # Natural phrasing by action type
         title, sentence = self._format_butler_action(service, device_name, before, after)
 
@@ -192,6 +197,10 @@ class ZaloNotifier:
             return "🪟 Quản gia báo cáo", f"Dạ em vừa đóng {device_name} rồi ạ."
         if service == "cover.stop_cover":
             return "🪟 Quản gia báo cáo", f"Dạ em vừa dừng {device_name} rồi ạ."
+        if service == "vacuum.start":
+            return "🤖 Quản gia báo cáo", f"Dạ em vừa cho {device_name} bắt đầu dọn dẹp rồi ạ."
+        if service == "vacuum.return_to_base":
+            return "🤖 Quản gia báo cáo", f"Dạ em vừa cho {device_name} quay về dock sạc rồi ạ."
         return "🏠 Quản gia báo cáo", f"Dạ em vừa điều chỉnh {device_name} giúp gia đình rồi ạ."
 
     async def report_anomaly(self, source: str, severity: str, description: str) -> bool:

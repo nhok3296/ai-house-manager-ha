@@ -318,6 +318,34 @@ class ButlerUtilitiesEngine:
         except (TypeError, ValueError):
             return None
 
+    @staticmethod
+    def _parse_hhmm(raw: Any, default: tuple[int, int]) -> tuple[int, int]:
+        """Safely parse 'HH:MM' (or 'HH:MM:SS'), falling back to default on malformed user config."""
+        if not raw:
+            return default
+        parts = str(raw).strip().split(":")
+        if len(parts) < 2:
+            return default
+        try:
+            h, m = int(parts[0]), int(parts[1])
+            if 0 <= h <= 23 and 0 <= m <= 59:
+                return h, m
+        except ValueError:
+            pass
+        return default
+
+    @classmethod
+    def _power_watts(cls, es: dict[str, Any], key: str) -> float | None:
+        """Read a power metric from energy_summary in Watts (converting kW -> W automatically)."""
+        entry = es.get(key)
+        if not isinstance(entry, dict):
+            return None
+        val = cls._safe_float(entry.get("state"))
+        if val is None:
+            return None
+        unit = str(entry.get("unit") or "").strip().lower()
+        return val * 1000.0 if unit == "kw" else val
+
     def _assess_rain(self) -> tuple[str, list[str]]:
         """Classify current rain into ('none', 'light', 'moderate', 'heavy') from configured sensors."""
         cfg = self._cfg.get("fridge_and_doors") or {}
@@ -554,8 +582,8 @@ class ButlerUtilitiesEngine:
     # --- TTS helper ---
     def _in_tts_quiet_allowed_hours(self, now_dt: datetime.datetime) -> bool:
         tts_cfg = self._cfg.get("google_home_tts") or {}
-        start_h, start_m = map(int, str(tts_cfg.get("start_time", "06:15")).split(":"))
-        end_h, end_m = map(int, str(tts_cfg.get("end_time", "22:30")).split(":"))
+        start_h, start_m = self._parse_hhmm(tts_cfg.get("start_time"), (6, 15))
+        end_h, end_m = self._parse_hhmm(tts_cfg.get("end_time"), (22, 30))
         cur = now_dt.hour * 60 + now_dt.minute
         return (start_h * 60 + start_m) <= cur <= (end_h * 60 + end_m)
 
@@ -565,6 +593,7 @@ class ButlerUtilitiesEngine:
         force: bool = False,
         now_dt: datetime.datetime | None = None,
         skip_if_playing: bool = False,
+        priority: bool = False,
     ) -> bool:
         """Speak Vietnamese notice on configured HA TTS speaker when family is home."""
         if not force and not self.is_enabled("google_home_tts", True):
@@ -586,7 +615,7 @@ class ButlerUtilitiesEngine:
                 spk_st = str((self._sup.context_engine.get_state(speaker_entity) or {}).get("state", "")).lower()
                 if spk_st == "playing":
                     return False
-            if (time.time() - self._last_tts_ts) < 60.0:
+            if not priority and (time.time() - self._last_tts_ts) < 60.0:
                 return False
 
         try:
@@ -813,7 +842,7 @@ class ButlerUtilitiesEngine:
             return False
 
         cfg = self._cfg.get("fridge_and_doors") or {}
-        th, tm = map(int, str(cfg.get("bedtime_check_time", "22:30")).split(":"))
+        th, tm = self._parse_hhmm(cfg.get("bedtime_check_time"), (22, 30))
         today = now_dt.strftime("%Y-%m-%d")
         if self._last_bedtime_check_date == today:
             return False
@@ -850,13 +879,16 @@ class ButlerUtilitiesEngine:
         offgrid_eid = str(self._energy_keys().get("offgrid_shed") or "").strip()
         if not offgrid_eid:
             return False
-        cur = str((self._sup.context_engine.get_state(offgrid_eid) or {}).get("state", "off")).lower()
+        cur = str((self._sup.context_engine.get_state(offgrid_eid) or {}).get("state", "")).lower()
+        if cur not in ("on", "off"):
+            return False
         prev = self._last_offgrid_state
         self._last_offgrid_state = cur
         if prev == "off" and cur == "on":
             await self.speak_google_home(
                 "Chú ý, nhà vừa mất điện lưới và đang chạy bằng pin lưu trữ. Mọi người vui lòng giảm bớt thiết bị công suất lớn để bảo vệ hệ thống điện ạ.",
                 now_dt=now_dt,
+                priority=True,
             )
             return True
         return False
@@ -926,7 +958,7 @@ class ButlerUtilitiesEngine:
         if not self._has_solar_energy(es):
             return False
         cfg = self._cfg.get("solar_summary") or {}
-        th, tm = map(int, str(cfg.get("time", "17:15")).split(":"))
+        th, tm = self._parse_hhmm(cfg.get("time"), (17, 15))
         today = now_dt.strftime("%Y-%m-%d")
         if self._last_solar_summary_date == today:
             return False
@@ -1012,7 +1044,7 @@ class ButlerUtilitiesEngine:
 
     async def _check_daily_briefing(self, now_dt: datetime.datetime, snapshot: dict[str, Any]) -> bool:
         cfg = self._cfg.get("daily_briefing") or {}
-        th, tm = map(int, str(cfg.get("time", "21:30")).split(":"))
+        th, tm = self._parse_hhmm(cfg.get("time"), (21, 30))
         today = now_dt.strftime("%Y-%m-%d")
         if self._last_daily_briefing_date == today:
             return False
@@ -1333,9 +1365,9 @@ class ButlerUtilitiesEngine:
             return False
 
         es = snapshot.get("energy_summary") or {}
-        pv_w = self._safe_float((es.get("pv_total_power") or {}).get("state"))
+        pv_w = self._power_watts(es, "pv_total_power")
         soc = self._safe_float((es.get("battery_soc") or {}).get("state"))
-        load_w = self._safe_float((es.get("load_power") or {}).get("state"))
+        load_w = self._power_watts(es, "load_power")
         if pv_w is None or soc is None or load_w is None:
             self._solar_surplus_since = None
             return False
@@ -1388,15 +1420,15 @@ class ButlerUtilitiesEngine:
         evening_min_soc = float(cfg.get("evening_min_soc_pct", 60.0))
         evening_fast_drop_soc = float(cfg.get("evening_fast_drop_soc_pct", 45.0))
 
-        check_h, check_m = map(int, str(cfg.get("evening_check_time", "17:00")).split(":"))
-        notify_h, notify_m = map(int, str(cfg.get("evening_notify_time", "19:00")).split(":"))
+        check_h, check_m = self._parse_hhmm(cfg.get("evening_check_time"), (17, 0))
+        notify_h, notify_m = self._parse_hhmm(cfg.get("evening_notify_time"), (19, 0))
         cur_min = now_dt.hour * 60 + now_dt.minute
         check_min = check_h * 60 + check_m
         notify_min = notify_h * 60 + notify_m
         today = now_dt.strftime("%Y-%m-%d")
 
-        pv_w = self._safe_float((es.get("pv_total_power") or {}).get("state"))
-        load_w = self._safe_float((es.get("load_power") or {}).get("state"))
+        pv_w = self._power_watts(es, "pv_total_power")
+        load_w = self._power_watts(es, "load_power")
         offgrid_eid = str(self._energy_keys().get("offgrid_shed") or "").strip()
         offgrid_on = (
             bool(offgrid_eid)
@@ -1470,6 +1502,7 @@ class ButlerUtilitiesEngine:
                 await self.speak_google_home(
                     f"Chú ý, pin lưu trữ chỉ còn {int(round(soc))} phần trăm, mọi người vui lòng hạn chế thiết bị công suất lớn để bảo vệ pin ạ.",
                     now_dt=now_dt,
+                    priority=True,
                 )
         elif soc >= critical_reset_soc and self._bat_critical_latched:
             self._bat_critical_latched = False
@@ -1543,19 +1576,19 @@ class ButlerUtilitiesEngine:
             projector_id = str(ccfg.get("projector_entity") or "").strip()
             room_id = str(ccfg.get("room_id") or "").strip()
             schedule = [
-                ("open_morning", str(ccfg.get("open_morning") or cfg.get("open_morning") or "08:00"), "open_cover"),
-                ("close_noon", str(ccfg.get("close_noon") or cfg.get("close_noon") or "12:00"), "close_cover"),
-                ("open_afternoon", str(ccfg.get("open_afternoon") or cfg.get("open_afternoon") or "16:00"), "open_cover"),
-                ("close_evening", str(ccfg.get("close_evening") or cfg.get("close_evening") or "18:00"), "close_cover"),
+                ("open_morning", str(ccfg.get("open_morning") or cfg.get("open_morning") or "08:00"), (8, 0), "open_cover"),
+                ("close_noon", str(ccfg.get("close_noon") or cfg.get("close_noon") or "12:00"), (12, 0), "close_cover"),
+                ("open_afternoon", str(ccfg.get("open_afternoon") or cfg.get("open_afternoon") or "16:00"), (16, 0), "open_cover"),
+                ("close_evening", str(ccfg.get("close_evening") or cfg.get("close_evening") or "18:00"), (18, 0), "close_cover"),
             ]
 
-            for slot_name, time_str, service in schedule:
+            for slot_name, time_str, default_hm, service in schedule:
                 if not time_str:
                     continue
                 slot_key = f"{today}:{idx}:{slot_name}"
                 if slot_key in self._curtain_done_slots:
                     continue
-                th, tm = map(int, time_str.split(":"))
+                th, tm = self._parse_hhmm(time_str, default_hm)
                 target_min = th * 60 + tm
                 if cur_min < target_min:
                     continue
@@ -1603,7 +1636,7 @@ class ButlerUtilitiesEngine:
     # --- 8. Morning AC Off (06:00, dynamic climates, respects Guest Mode) ---
     async def _check_morning_ac_off(self, now_dt: datetime.datetime) -> list[str]:
         cfg = self._cfg.get("morning_ac_off") or {}
-        th, tm = map(int, str(cfg.get("time", "06:00")).split(":"))
+        th, tm = self._parse_hhmm(cfg.get("time"), (6, 0))
         today = now_dt.strftime("%Y-%m-%d")
         if self._last_morning_ac_off_date == today:
             return []
@@ -1662,7 +1695,7 @@ class ButlerUtilitiesEngine:
         # 9a. Morning Weather Briefing
         weather_eid = self._weather_entity()
         if weather_eid:
-            w_h, w_m = map(int, str(cfg.get("weather_time", "06:20")).split(":"))
+            w_h, w_m = self._parse_hhmm(cfg.get("weather_time"), (6, 20))
             w_min = w_h * 60 + w_m
             if self._last_morning_weather_date != today and cur_min >= w_min:
                 self._last_morning_weather_date = today
@@ -1696,7 +1729,7 @@ class ButlerUtilitiesEngine:
         # 9b. Holiday / Calendar Reminder
         cal_eid = str(self._routines_cfg().get("calendar_holiday") or "").strip()
         if cal_eid:
-            h_h, h_m = map(int, str(cfg.get("holiday_time", "06:50")).split(":"))
+            h_h, h_m = self._parse_hhmm(cfg.get("holiday_time"), (6, 50))
             h_min = h_h * 60 + h_m
             if self._last_holiday_check_date != today and cur_min >= h_min:
                 self._last_holiday_check_date = today
@@ -1738,7 +1771,9 @@ class ButlerUtilitiesEngine:
             slot_key = f"{today}:{idx}"
             if slot_key in self._medicine_done_slots:
                 continue
-            mh, mm = map(int, str(rcfg["time"]).split(":"))
+            mh, mm = self._parse_hhmm(rcfg.get("time"), (-1, -1))
+            if mh < 0:
+                continue
             m_min = mh * 60 + mm
             if cur_min < m_min:
                 continue
@@ -1779,28 +1814,31 @@ class ButlerUtilitiesEngine:
                 if int_sensor
                 else ""
             )
-            rain_fc_active = weather_st in ("rainy", "pouring", "lightning-rainy") or dn_int in (
-                "Mưa nhỏ",
-                "Mưa vừa",
-                "Mưa to",
-                "Mưa rất to",
-            )
-            prev_fc = self._last_rain_forecast_active
-            self._last_rain_forecast_active = rain_fc_active
-            if (
-                prev_fc is False
-                and rain_fc_active
-                and fc_start_h <= now_dt.hour < fc_end_h
-                and (now_ts - self._last_rain_forecast_tts_ts) >= fc_cooldown
-            ):
-                spoken = await self.speak_google_home(
-                    "Thông báo: khu vực đang có mưa hoặc chuyển mưa, chú ý khi ra ngoài nhớ mang áo mưa và kiểm tra cửa sổ nhé ạ!",
-                    now_dt=now_dt,
-                    skip_if_playing=True,
+            has_valid_weather = weather_st not in ("", "unknown", "unavailable")
+            has_valid_int = dn_int.lower() not in ("", "unknown", "unavailable")
+            if has_valid_weather or has_valid_int:
+                rain_fc_active = weather_st in ("rainy", "pouring", "lightning-rainy") or dn_int in (
+                    "Mưa nhỏ",
+                    "Mưa vừa",
+                    "Mưa to",
+                    "Mưa rất to",
                 )
-                if spoken:
-                    self._last_rain_forecast_tts_ts = now_ts
-                    fired.append("rain_forecast_tts")
+                prev_fc = self._last_rain_forecast_active
+                self._last_rain_forecast_active = rain_fc_active
+                if (
+                    prev_fc is False
+                    and rain_fc_active
+                    and fc_start_h <= now_dt.hour < fc_end_h
+                    and (now_ts - self._last_rain_forecast_tts_ts) >= fc_cooldown
+                ):
+                    spoken = await self.speak_google_home(
+                        "Thông báo: khu vực đang có mưa hoặc chuyển mưa, chú ý khi ra ngoài nhớ mang áo mưa và kiểm tra cửa sổ nhé ạ!",
+                        now_dt=now_dt,
+                        skip_if_playing=True,
+                    )
+                    if spoken:
+                        self._last_rain_forecast_tts_ts = now_ts
+                        fired.append("rain_forecast_tts")
 
         return fired
 
@@ -1814,7 +1852,7 @@ class ButlerUtilitiesEngine:
         cur_min = now_dt.hour * 60 + now_dt.minute
         fired: list[str] = []
 
-        wh, wm = map(int, str(cfg.get("warn_time", "16:15")).split(":"))
+        wh, wm = self._parse_hhmm(cfg.get("warn_time"), (16, 15))
         w_min = wh * 60 + wm
         if self._last_robot_warn_date != today and cur_min >= w_min:
             self._last_robot_warn_date = today
@@ -1826,7 +1864,7 @@ class ButlerUtilitiesEngine:
                 ):
                     fired.append("robot_warn")
 
-        sh, sm = map(int, str(cfg.get("start_time", "16:20")).split(":"))
+        sh, sm = self._parse_hhmm(cfg.get("start_time"), (16, 20))
         s_min = sh * 60 + sm
         if self._last_robot_start_date != today and cur_min >= s_min:
             self._last_robot_start_date = today
@@ -1866,7 +1904,7 @@ class ButlerUtilitiesEngine:
                 )
             fired.append("robot_finished")
 
-        rh, rm = map(int, str(cfg.get("return_idle_time", "19:00")).split(":"))
+        rh, rm = self._parse_hhmm(cfg.get("return_idle_time"), (19, 0))
         r_min = rh * 60 + rm
         if self._last_robot_idle_return_date != today and cur_min >= r_min:
             self._last_robot_idle_return_date = today
@@ -1894,7 +1932,7 @@ class ButlerUtilitiesEngine:
         fired: list[str] = []
         es = snapshot.get("energy_summary") or {}
         soc = (es.get("battery_soc") or {}).get("state")
-        pv_w = self._safe_float((es.get("pv_total_power") or {}).get("state"))
+        pv_w = self._power_watts(es, "pv_total_power")
         if pv_w is not None and pv_w > 50 and soc is not None:
             energy_note = f" (PV {pv_w / 1000:.2f} kW, pin {soc}%)"
         elif soc not in (None, "unknown", "unavailable", ""):

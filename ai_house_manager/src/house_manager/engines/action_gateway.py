@@ -291,16 +291,16 @@ class ActionGateway:
             verified, after_state = await self._verify_entity_state(action)
 
         if action.entity_id:
-            if verified:
-                self._recent_ai_targets[action.entity_id] = {
-                    "before": before_state,
-                    "after": after_state,
-                    "domain": action.domain,
-                    "ts": time.time(),
-                    "in_flight": False,
-                }
-            else:
-                self._recent_ai_targets.pop(action.entity_id, None)
+            # Keep grace-window target even when verified=False so slow IR/Tuya echoes arriving
+            # right after verify_timeout aren't misclassified as manual user overrides.
+            self._recent_ai_targets[action.entity_id] = {
+                "before": before_state,
+                "after": after_state if verified else (action.expected_state or after_state),
+                "domain": action.domain,
+                "ts": time.time(),
+                "in_flight": False,
+                "verified": verified,
+            }
 
         logger.info(
             "Action executed [%s -> %s] | before=%s after=%s verified=%s",

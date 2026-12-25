@@ -172,12 +172,12 @@ class PolicyEngine:
         limits = self._policies.get("limits", {})
         if domain == "climate":
             climate_lim = limits.get("climate", {})
-            if context_snapshot and service == "set_temperature" and entity_id:
+            if context_snapshot and service in ("set_temperature", "set_hvac_mode") and entity_id:
                 protected_acs = set(context_snapshot.get("climate_user_override_protected") or [])
                 if entity_id in protected_acs:
                     return PolicyDecision(
                         False,
-                        f"Tôn trọng chỉnh tay của người dùng trên {entity_id}, tạm không đổi nhiệt độ",
+                        f"Tôn trọng chỉnh tay của người dùng trên {entity_id}, tạm không thay đổi điều hòa",
                         action,
                     )
             if "temperature" in action.data:
@@ -265,8 +265,13 @@ class PolicyEngine:
                         except (TypeError, ValueError):
                             pass
 
-        # 5. Energy & Off-grid protection when turning ON heavy loads
-        if context_snapshot and service == "turn_on" and domain in ("climate", "switch"):
+        # 5. Energy & Off-grid protection when turning ON heavy loads (including climate.set_hvac_mode cool/dry)
+        is_heavy_turn_on = (service == "turn_on" and domain in ("climate", "switch")) or (
+            domain == "climate"
+            and service == "set_hvac_mode"
+            and str(action.data.get("hvac_mode", "")).lower() in ("cool", "dry", "heat_cool", "heat")
+        )
+        if context_snapshot and is_heavy_turn_on:
             if self._is_energy_stressed(context_snapshot):
                 return PolicyDecision(
                     False,
@@ -331,14 +336,21 @@ class PolicyEngine:
                     break
 
         if cur_state is not None:
-            if service == "turn_on" and cur_state == "on":
-                return f"Bỏ qua lệnh trùng: {eid} đã đang ở trạng thái 'on'"
+            if service == "turn_on" and (
+                cur_state == "on"
+                or (domain == "climate" and cur_state not in ("off", "unavailable", "unknown", ""))
+            ):
+                return f"Bỏ qua lệnh trùng: {eid} đã đang ở trạng thái '{cur_state}'"
             if service == "turn_off" and cur_state == "off":
                 return f"Bỏ qua lệnh trùng: {eid} đã đang ở trạng thái 'off'"
             if service == "open_cover" and cur_state in ("open", "opening"):
                 return f"Bỏ qua lệnh trùng: {eid} đã đang mở ('{cur_state}')"
             if service == "close_cover" and cur_state in ("closed", "closing"):
                 return f"Bỏ qua lệnh trùng: {eid} đã đang đóng ('{cur_state}')"
+            if domain == "climate" and service == "set_hvac_mode" and "hvac_mode" in action.data:
+                target_mode = str(action.data["hvac_mode"]).strip().lower()
+                if cur_state == target_mode:
+                    return f"Bỏ qua lệnh trùng: {eid} đã đang ở chế độ '{cur_state}'"
 
         if domain == "climate" and service == "set_temperature" and "temperature" in action.data:
             units = (snapshot.get("climate_details") or {}).get("units") or []

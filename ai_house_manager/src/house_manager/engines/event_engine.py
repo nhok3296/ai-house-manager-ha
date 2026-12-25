@@ -99,6 +99,24 @@ class EventEngine:
             return True
         return domain == "sensor" and "battery_soc" in eid_lower
 
+    def stop(self) -> None:
+        if self._batch_task and not self._batch_task.done():
+            self._batch_task.cancel()
+        self._batch_task = None
+        self._pending_batch.clear()
+
+    def _prune_caches(self, now: float) -> None:
+        if len(self._last_seen_fingerprints) > 500:
+            cutoff = now - max(self._dedup_window_sec * 4, 60.0)
+            self._last_seen_fingerprints = {
+                k: ts for k, ts in self._last_seen_fingerprints.items() if ts >= cutoff
+            }
+        if len(self._last_wakeup_by_entity) > 500:
+            cutoff = now - max(self._entity_wakeup_cooldown_sec * 2, 300.0)
+            self._last_wakeup_by_entity = {
+                k: ts for k, ts in self._last_wakeup_by_entity.items() if ts >= cutoff
+            }
+
     def get_recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
         items = list(self._recent_events)[-limit:]
         return [e.to_dict() for e in reversed(items)]
@@ -152,6 +170,7 @@ class EventEngine:
             return None
 
         now = time.time()
+        self._prune_caches(now)
         fingerprint = (entity_id, str(new_val))
         last_ts = self._last_seen_fingerprints.get(fingerprint)
         if last_ts is not None and (now - last_ts) < self._dedup_window_sec and new_val == old_val:

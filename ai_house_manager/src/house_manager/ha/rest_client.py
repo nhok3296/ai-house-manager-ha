@@ -60,12 +60,21 @@ class HARestClient:
         return resp.json()
 
     async def get_states(self) -> list[dict[str, Any]]:
-        """Fetch all entity states from Home Assistant."""
-        client = await self._get_client()
-        resp = await client.get("/api/states")
-        resp.raise_for_status()
-        data = resp.json()
-        return data if isinstance(data, list) else []
+        """Fetch all entity states from Home Assistant with stale-socket retry."""
+        for attempt in range(2):
+            client = await self._get_client()
+            try:
+                resp = await client.get("/api/states")
+                resp.raise_for_status()
+                data = resp.json()
+                return data if isinstance(data, list) else []
+            except (httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                if attempt == 0:
+                    logger.debug("Retrying HA get_states after transient %s", type(exc).__name__)
+                    await self.close()
+                    continue
+                raise
+        return []
 
     async def get_state(self, entity_id: str) -> dict[str, Any]:
         """Fetch a single entity state."""
@@ -138,14 +147,18 @@ class HARestClient:
             {"entity_id": camera_entity_id, "filename": photo_path},
         )
         await asyncio.sleep(0.8)
-        client = await self._get_client()
-        try:
-            resp = await client.get(f"/local/ai_security_{camera_key}.jpg?t={int(time.time() * 1000)}")
-            resp.raise_for_status()
-            return resp.content, photo_path
-        except Exception:
-            # Fallback to camera_proxy (always available via HA Supervisor proxy http://supervisor/core/api/camera_proxy/...)
-            return await self.get_camera_snapshot(camera_entity_id), photo_path
+        # Home Assistant Supervisor proxy only proxies /core/api/* (not /core/local/*),
+        # so skip the guaranteed-404 /local/ fetch when running through Supervisor proxy.
+        is_supervisor_proxy = self.base_url.endswith("/core") and "supervisor" in self.base_url
+        if not is_supervisor_proxy:
+            client = await self._get_client()
+            try:
+                resp = await client.get(f"/local/ai_security_{camera_key}.jpg?t={int(time.time() * 1000)}")
+                resp.raise_for_status()
+                return resp.content, photo_path
+            except Exception:
+                pass
+        return await self.get_camera_snapshot(camera_entity_id), photo_path
 
     async def get_image_entity_bytes(self, image_entity_id: str) -> bytes | None:
         """Fetch raw image bytes from a Frigate/HA image.* entity via entity_picture."""

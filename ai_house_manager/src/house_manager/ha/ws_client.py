@@ -154,9 +154,13 @@ class HAWebSocketClient:
                 }
             )
         )
-        ack = json.loads(await ws.recv())
-        if not ack.get("success", False):
-            raise RuntimeError(f"Failed to subscribe to {event_type}: {ack}")
+        for _ in range(5):
+            ack = json.loads(await ws.recv())
+            if ack.get("id") == sub_id or ack.get("type") == "result":
+                if not ack.get("success", False):
+                    raise RuntimeError(f"Failed to subscribe to {event_type}: {ack}")
+                return
+        raise RuntimeError(f"Did not receive subscribe ack for {event_type}")
 
     async def _handle_message(self, raw: str) -> None:
         try:

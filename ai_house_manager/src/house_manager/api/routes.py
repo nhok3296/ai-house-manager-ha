@@ -199,31 +199,31 @@ async def get_context(request: Request) -> dict[str, Any]:
 @router.get("/events")
 async def get_events(request: Request, limit: int = 50) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    return {"events": sup.event_engine.get_recent_events(limit=limit)}
+    return {"events": sup.event_engine.get_recent_events(limit=max(1, min(limit, 500)))}
 
 
 @router.get("/decisions")
 async def get_decisions(request: Request, limit: int = 30) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    return {"decisions": await sup.memory_engine.get_recent_decisions(limit=limit)}
+    return {"decisions": await sup.memory_engine.get_recent_decisions(limit=max(1, min(limit, 500)))}
 
 
 @router.get("/actions")
 async def get_actions(request: Request, limit: int = 30) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    return {"actions": await sup.memory_engine.get_recent_actions(limit=limit)}
+    return {"actions": await sup.memory_engine.get_recent_actions(limit=max(1, min(limit, 500)))}
 
 
 @router.get("/anomalies")
 async def get_anomalies(request: Request, limit: int = 30) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    return {"anomalies": await sup.memory_engine.get_recent_anomalies(limit=limit)}
+    return {"anomalies": await sup.memory_engine.get_recent_anomalies(limit=max(1, min(limit, 500)))}
 
 
 @router.get("/overrides")
 async def get_overrides(request: Request, limit: int = 30) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    return {"overrides": await sup.memory_engine.get_recent_overrides(limit=limit)}
+    return {"overrides": await sup.memory_engine.get_recent_overrides(limit=max(1, min(limit, 500)))}
 
 
 @router.get("/mode")
@@ -290,7 +290,8 @@ async def evaluate_manager(manager_name: str, request: Request) -> dict[str, Any
     sup = request.app.state.supervisor
     if manager_name not in sup.managers:
         raise HTTPException(status_code=404, detail=f"Manager '{manager_name}' không tồn tại")
-    return await sup.run_manager_cycle(manager_name)
+    async with sup._eval_lock:
+        return await sup.run_manager_cycle(manager_name)
 
 
 @router.post("/security/verify-camera/{camera_key}")
@@ -298,7 +299,8 @@ async def verify_camera(camera_key: str, request: Request, trigger_alert: bool =
     """Capture snapshot from camera and verify via AI Vision (default dry-run trigger_alert=false)."""
     sup = request.app.state.supervisor
     try:
-        return await sup.verify_camera_security(camera_key, trigger_alert=trigger_alert)
+        async with sup._eval_lock:
+            return await sup.verify_camera_security(camera_key, trigger_alert=trigger_alert)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

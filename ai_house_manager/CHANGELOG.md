@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.3 — Gia cố chạy 24/7 (WebSocket không nghẽn, SQLite WAL & tự dọn DB, chống spam Zalo & vá Policy)
+- **Không làm treo WebSocket HA khi có sự kiện `critical`**:
+  - Tách xử lý `handle_event_batch()` sang background task được quản lý vòng đời trong `Supervisor`, tránh gọi LLM 30–120s trực tiếp trên vòng đọc WebSocket gây ngắt kết nối do timeout ping.
+  - Dọn bộ đệm chống lặp trên `EventEngine`, hủy sạch `_batch_task` khi dừng, và kiểm tra đúng `ack.id` khi subscribe sự kiện WebSocket HA.
+- **Gia cố SQLite chạy dài ngày trên HA (SD/eMMC)**:
+  - Bật `PRAGMA journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, thêm `asyncio.Lock` chống xung đột ghi đồng thời giữa WebSocket/Watchdog/FastAPI.
+  - Tự động dọn bản ghi cũ quá 30 ngày hoặc vượt 5.000 dòng mỗi ngày; chốt chống spam anomaly `AI Brain lỗi liên tiếp` (chỉ ghi 1 lần/đợt lỗi thay vì mỗi 30 giây).
+- **Chống spam Zalo gấp đôi & khóa chặt PolicyEngine**:
+  - Không gửi thêm tin Zalo lẻ cho từng đèn/quạt/robot khi tiện ích Vắng nhà (`butler_away`), Vắng phòng (`butler_room_away`) và Robot (`butler_robot`) đã gửi bản tin tổng hợp; bổ sung văn phong tự nhiên cho `vacuum.start` / `return_to_base`.
+  - Giữ dấu vết hành động AI trong grace window 12s kể cả khi thiết bị IR/Tuya phản hồi chậm hơn 6s, tránh nhận nhầm thành "người dùng chỉnh tay"; đồng thời nhận diện thêm chỉnh tay đổi chế độ `hvac_mode` (`cool ↔ dry`).
+  - Vá lỗ hổng `PolicyEngine` trên `climate.set_hvac_mode` (tôn trọng chỉnh tay, chống bật tải khi off-grid/SOC yếu, chống lệnh trùng) và `climate.turn_on` khi điều hòa đã chạy.
+  - Khóa `_eval_lock` cho API đánh giá thủ công & soi camera, giới hạn tham số `limit` (`1..500`).
+- **Tiện ích Quản gia, Proxy AI, Supervisor REST & Giao diện Web**:
+  - Hỗ trợ chuẩn hóa công suất `kW → W` cho `pv_total_power` và `load_power` (tương thích mọi hãng inverter).
+  - Thêm bộ đọc giờ `_parse_hhmm()` chịu lỗi (nhập sai định dạng giờ không làm dừng `tick()`), ưu tiên loa khẩn cấp (off-grid / pin ≤ 15%) vượt cooldown 60s, bỏ qua trạng thái `unavailable` ở off-grid và dự báo mưa.
+  - Bắt lỗi `{"error": ...}` trong payload HTTP 200 từ proxy AI và fallback bỏ `response_format` cho `openai` Vision.
+  - `HARestClient`: thêm retry 1 lần khi socket `get_states()` bị ngắt và bỏ qua bước gọi `/local/` luôn 404 qua Supervisor proxy.
+  - Giao diện Web: chống chồng chéo request `pollAll()` trên mạng 4G chậm, hiển thị `--%` trung tính khi nhà không có pin thay vì `0%` màu đỏ, và mã hóa URL camera bằng `encodeURIComponent`.
+
 ## 2.0.2 — Sửa toàn bộ lỗi vận hành Add-on, Camera Vision, Rèm, Vắng nhà & Đa nhà
 - **Lưu bền chế độ (`mode`), model AI và công tắc Zalo qua restart Add-on**:
   - Lưu runtime overrides vào SQLite (`/data/house_manager.db`) kèm kiểm tra baseline của `options.json` (đổi trên Web giữ nguyên sau restart, còn khi bạn đổi trực tiếp trong trang Cấu hình Add-on thì cấu hình mới tự động được ưu tiên).

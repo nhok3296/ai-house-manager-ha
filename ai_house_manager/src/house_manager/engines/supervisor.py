@@ -75,7 +75,11 @@ class Supervisor:
         self._last_manager_run_ts: dict[str, float] = {}
         # Track fallback transition so we only alert Zalo once when switching to backup
         self._was_using_fallback: bool = False
-        # 6 practical household butler utilities
+        # Latch AI failure anomaly so watchdog doesn't spam DB every 30s during prolonged outage
+        self._ai_fail_anomaly_logged: bool = False
+        # Track background event-batch tasks so critical events never block HA WebSocket reading
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        # 14 practical household butler utilities
         self.utilities = ButlerUtilitiesEngine(self, cfg=config.settings.get("butler_utilities"))
 
     @property
@@ -212,9 +216,17 @@ class Supervisor:
             await self.utilities._persist_feature_toggles()
         logger.info("Hot-reloaded house_profile, settings, and policies from %s", cfg_dir)
 
+    async def _dispatch_event_batch(self, batch: list[NormalizedEvent]) -> None:
+        """Schedule event batch processing off the WebSocket reader loop so LLM calls never stall WS heartbeats."""
+        task = asyncio.create_task(self.handle_event_batch(batch), name="event_batch_dispatch")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
     async def start(self) -> None:
         """Initialize memory, sync HA states, and launch background WS + watchdog."""
         await self.memory_engine.initialize()
+        if hasattr(self.memory_engine, "prune_old_records"):
+            await self.memory_engine.prune_old_records()
         if self.config.house_profile:
             await self.memory_engine.save_house_profile("default", self.config.house_profile)
         await self.restore_runtime_overrides()
@@ -224,7 +236,7 @@ class Supervisor:
             self.notifier.attach_context(self.context_engine)
             self.action_gateway.attach_notifier(self.notifier)
         self.event_engine.on_state_update(self._on_state_changed)
-        self.event_engine.on_batch(self.handle_event_batch)
+        self.event_engine.on_batch(self._dispatch_event_batch)
         self.ha_ws._on_reconnect = self.sync_ha_states
 
         synced = await self.sync_ha_states()
@@ -250,26 +262,48 @@ class Supervisor:
         new_state = state_obj.get("state")
         recent = self.action_gateway.get_recent_ai_target(entity_id, window_sec=300.0)
 
-        # Detect manual temperature adjustment on climate.* entities
+        # Detect manual temperature or HVAC mode adjustment on climate.* entities
         if entity_id.startswith("climate."):
             new_temp = (state_obj.get("attributes") or {}).get("temperature")
             old_temp = (prev_obj.get("attributes") or {}).get("temperature") if prev_obj else None
-            if new_temp is not None and old_temp is not None and str(new_temp) != str(old_temp):
+            old_mode = str(prev_obj.get("state") or "").lower() if prev_obj else ""
+            new_mode = str(new_state or "").lower()
+            temp_changed = new_temp is not None and old_temp is not None and str(new_temp) != str(old_temp)
+            mode_changed = (
+                old_mode in ("cool", "dry", "fan_only", "heat_cool")
+                and new_mode in ("cool", "dry", "fan_only", "heat_cool")
+                and new_mode != old_mode
+            )
+            if temp_changed or mode_changed:
                 is_our_recent = self.action_gateway.is_ai_action_in_flight(entity_id, grace_sec=12.0)
                 if not is_our_recent:
                     self._climate_user_override_ts[entity_id] = time.time()
-                    logger.info(
-                        "Manual AC temperature override detected on %s: %s°C -> %s°C",
-                        entity_id,
-                        old_temp,
-                        new_temp,
-                    )
-                    await self.memory_engine.log_user_override(
-                        entity_id=entity_id,
-                        ai_state=f"{old_temp}°C",
-                        user_state=f"{new_temp}°C",
-                        note="Người dùng chỉnh tay nhiệt độ điều hòa",
-                    )
+                    if temp_changed:
+                        logger.info(
+                            "Manual AC temperature override detected on %s: %s°C -> %s°C",
+                            entity_id,
+                            old_temp,
+                            new_temp,
+                        )
+                        await self.memory_engine.log_user_override(
+                            entity_id=entity_id,
+                            ai_state=f"{old_temp}°C",
+                            user_state=f"{new_temp}°C",
+                            note="Người dùng chỉnh tay nhiệt độ điều hòa",
+                        )
+                    else:
+                        logger.info(
+                            "Manual AC mode override detected on %s: %s -> %s",
+                            entity_id,
+                            old_mode,
+                            new_mode,
+                        )
+                        await self.memory_engine.log_user_override(
+                            entity_id=entity_id,
+                            ai_state=old_mode,
+                            user_state=new_mode,
+                            note="Người dùng chỉnh tay chế độ điều hòa",
+                        )
 
         # Detect manual speed adjustment on fan.* entities (ignore turning fan off -> 0%)
         if entity_id.startswith("fan."):
@@ -326,7 +360,15 @@ class Supervisor:
     async def stop(self) -> None:
         self._stop_event.set()
         self.ha_ws.stop()
-        for task in (self._ws_task, self._watchdog_task, *self._security_auto_off_tasks.values()):
+        if hasattr(self.event_engine, "stop"):
+            self.event_engine.stop()
+        tasks_to_cancel = [
+            self._ws_task,
+            self._watchdog_task,
+            *self._security_auto_off_tasks.values(),
+            *list(self._bg_tasks),
+        ]
+        for task in tasks_to_cancel:
             if task and not task.done():
                 task.cancel()
                 try:
@@ -334,6 +376,7 @@ class Supervisor:
                 except asyncio.CancelledError:
                     pass
         self._security_auto_off_tasks.clear()
+        self._bg_tasks.clear()
         await self.ha_rest.close()
         await self.memory_engine.close()
         logger.info("Supervisor stopped cleanly.")
@@ -604,12 +647,14 @@ class Supervisor:
         snapshot = self.context_engine.build_snapshot()
         respect_sec = float(self.config.settings.get("supervisor", {}).get("climate_user_override_respect_sec", 1800))
         now_ts = time.time()
-        snapshot["climate_user_override_protected"] = [
-            eid for eid, ts in self._climate_user_override_ts.items() if (now_ts - ts) < respect_sec
-        ]
-        snapshot["fan_user_override_protected"] = [
-            eid for eid, ts in self._fan_user_override_ts.items() if (now_ts - ts) < respect_sec
-        ]
+        self._climate_user_override_ts = {
+            eid: ts for eid, ts in self._climate_user_override_ts.items() if (now_ts - ts) < respect_sec
+        }
+        self._fan_user_override_ts = {
+            eid: ts for eid, ts in self._fan_user_override_ts.items() if (now_ts - ts) < respect_sec
+        }
+        snapshot["climate_user_override_protected"] = list(self._climate_user_override_ts.keys())
+        snapshot["fan_user_override_protected"] = list(self._fan_user_override_ts.keys())
         recent_events = self.event_engine.get_recent_events(limit=30)
         plan = await manager.evaluate(self.ai_brain, snapshot, recent_events)
         plan_dict = plan.to_dict()
@@ -736,6 +781,7 @@ class Supervisor:
         climate_interval = float(sup_cfg.get("climate_optimize_interval_sec", 600))
         last_report = time.time()
         last_climate_opt = time.time()
+        last_db_prune = time.time()
 
         while not self._stop_event.is_set():
             try:
@@ -750,16 +796,31 @@ class Supervisor:
                 logger.warning("HA WebSocket stale (%.0fs); triggering REST re-sync.", age)
                 await self.sync_ha_states()
 
-            # 2. Check AI Brain health
+            # 2. Check AI Brain health (latch anomaly once per outage episode to avoid DB spam every 30s)
             self._last_ai_ok = await self.ai_brain.health_check()
             max_ai_fail = int(sup_cfg.get("ai_max_consecutive_failures", 3))
             if self.ai_brain.consecutive_failures >= max_ai_fail:
-                await self.memory_engine.log_anomaly(
-                    "supervisor",
-                    "high",
-                    f"AI Brain lỗi liên tiếp {self.ai_brain.consecutive_failures} lần",
-                    {"last_error": self.ai_brain.last_error},
-                )
+                if not self._ai_fail_anomaly_logged:
+                    self._ai_fail_anomaly_logged = True
+                    await self.memory_engine.log_anomaly(
+                        "supervisor",
+                        "high",
+                        f"AI Brain lỗi liên tiếp {self.ai_brain.consecutive_failures} lần",
+                        {"last_error": self.ai_brain.last_error},
+                    )
+            elif self._ai_fail_anomaly_logged and self.ai_brain.consecutive_failures == 0:
+                self._ai_fail_anomaly_logged = False
+
+            # 2b. Daily SQLite maintenance prune to prevent unbounded SD card growth
+            if (time.time() - last_db_prune) >= 86400.0:
+                last_db_prune = time.time()
+                if hasattr(self.memory_engine, "prune_old_records"):
+                    try:
+                        pruned = await self.memory_engine.prune_old_records()
+                        if pruned > 0:
+                            logger.info("Pruned %d old records from SQLite database.", pruned)
+                    except Exception:
+                        logger.exception("Error pruning old SQLite records")
 
             # 3. Periodic smart AI climate & fan comfort optimization (when any AC or Fan is running)
             if self._runtime_mode in ("stage2_basic", "full_auto") and (time.time() - last_climate_opt) >= climate_interval:

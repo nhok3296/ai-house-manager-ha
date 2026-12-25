@@ -920,6 +920,9 @@ class AIBrain:
             }
             async with httpx.AsyncClient(timeout=self.primary_remote_timeout_sec) as client:
                 resp = await client.post(f"{self.openai_base_url}/chat/completions", headers=headers, json=payload)
+                if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
+                    payload.pop("response_format", None)
+                    resp = await client.post(f"{self.openai_base_url}/chat/completions", headers=headers, json=payload)
                 resp.raise_for_status()
                 return self._extract_openai_content(resp), self.openai_model.strip()
 
@@ -993,7 +996,14 @@ class AIBrain:
                 return "".join(parts)
 
         data = resp.json()
-        msg_content = data["choices"][0]["message"]["content"]
+        if isinstance(data, dict) and data.get("error"):
+            err_obj = data["error"]
+            err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+            raise RuntimeError(f"LLM API error: {err_msg}")
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices:
+            raise RuntimeError(f"LLM API trả về choices rỗng: {str(data)[:180]}")
+        msg_content = (choices[0].get("message") or {}).get("content", "")
         if isinstance(msg_content, list):
             return "".join(
                 str(p.get("text", "")) for p in msg_content if isinstance(p, dict) and p.get("type") == "text"

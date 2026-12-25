@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.0.2"
+    assert addon_cfg["version"] == "2.0.3"
     assert "ollama_vision_model" in addon_cfg["options"]
     assert "ollama_vision_model" in addon_cfg["schema"]
     assert addon_cfg["ingress"] is True
@@ -98,6 +98,8 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
     assert "safe-area-inset-bottom" in html
     assert "setup-form-grid" in html
     assert "function formatEnergyKwh(" in html
+    assert "function parsePowerW(" in html
+    assert "if (STATE.polling) return;" in html
     assert "m.can_press === false" in html
     assert "const fallback = provider === 'ollama' ? '' : 'ollama';" not in html
 
@@ -524,3 +526,142 @@ async def test_v202_camera_labels_daytime_skip_cover_verify_and_away_batching(tm
         assert v_res.verified is True and v_res.provider_used == "openai" and v_res.used_fallback is True
     finally:
         await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_v203_sqlite_prune_policy_hvac_notifier_dedup_kw_and_nonblocking_ws(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import datetime
+    import time
+    import httpx
+    from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
+    from house_manager.engines.policy_engine import ProposedAction
+
+    # 1. SQLite WAL + prune_old_records removes stale rows
+    mem = MemoryEngine(tmp_path / "prune.db")
+    await mem.initialize()
+    try:
+        old_ts = time.time() - (45 * 86400)
+        await mem.log_event({"timestamp": old_ts, "entity_id": "sensor.old", "domain": "sensor", "severity": "normal", "category": "system"})
+        await mem.log_event({"timestamp": time.time(), "entity_id": "sensor.new", "domain": "sensor", "severity": "normal", "category": "system"})
+        deleted = await mem.prune_old_records(keep_days=30, max_rows=500)
+        assert deleted >= 1
+    finally:
+        await mem.close()
+
+    # 2. PolicyEngine guards climate.set_hvac_mode (energy stress, user override, no-op) & climate.turn_on no-op
+    policies = load_yaml(ADDON_ROOT / "config" / "policies.yaml")
+    pe = PolicyEngine(policies)
+    snap_stressed = {
+        "devices": {"climates": [{"entity_id": "climate.bed_ac", "state": "off"}]},
+        "energy_summary": {"offgrid_shed": {"entity_id": "input_boolean.offgrid", "state": "on"}},
+    }
+    dec_stress = pe.validate_action(
+        ProposedAction(domain="climate", service="set_hvac_mode", entity_id="climate.bed_ac", data={"hvac_mode": "cool"}),
+        mode="full_auto",
+        context_snapshot=snap_stressed,
+    )
+    assert dec_stress.allowed is False and "năng lượng" in dec_stress.reason.lower()
+
+    snap_override = {
+        "devices": {"climates": [{"entity_id": "climate.bed_ac", "state": "dry"}]},
+        "climate_user_override_protected": ["climate.bed_ac"],
+    }
+    dec_ov = pe.validate_action(
+        ProposedAction(domain="climate", service="set_hvac_mode", entity_id="climate.bed_ac", data={"hvac_mode": "cool"}),
+        mode="full_auto",
+        context_snapshot=snap_override,
+    )
+    assert dec_ov.allowed is False and "chỉnh tay" in dec_ov.reason.lower()
+
+    snap_running = {"devices": {"climates": [{"entity_id": "climate.bed_ac", "state": "cool"}]}}
+    dec_noop_mode = pe.validate_action(
+        ProposedAction(domain="climate", service="set_hvac_mode", entity_id="climate.bed_ac", data={"hvac_mode": "cool"}),
+        mode="full_auto",
+        context_snapshot=snap_running,
+    )
+    assert dec_noop_mode.allowed is False and "trùng" in dec_noop_mode.reason.lower()
+    dec_noop_on = pe.validate_action(
+        ProposedAction(domain="climate", service="turn_on", entity_id="climate.bed_ac"),
+        mode="full_auto",
+        context_snapshot=snap_running,
+    )
+    assert dec_noop_on.allowed is False and "trùng" in dec_noop_on.reason.lower()
+
+    # 3. ActionGateway retains grace window when executed=True & verified=False (no false override on slow echo)
+    class _SlowEchoHA:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.calls.append((domain, service, dict(data or {})))
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            # Still old temp during verify window
+            return {"entity_id": entity_id, "state": "cool", "attributes": {"temperature": 26.0}}
+
+        async def close(self) -> None:
+            pass
+
+    ha = _SlowEchoHA()
+    ctx = ContextEngine()
+    ctx.load_all_states([{"entity_id": "climate.bed_ac", "state": "cool", "attributes": {"temperature": 26.0}}])
+    gw = ActionGateway(ha, PolicyEngine(policies), ctx, verify_timeout_sec=0.1, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
+    res_slow = await gw.execute_plan(
+        [ProposedAction(domain="climate", service="set_temperature", entity_id="climate.bed_ac", data={"temperature": 27.0})],
+        mode="full_auto",
+    )
+    assert res_slow[0].executed is True and res_slow[0].verified is False
+    assert gw.is_ai_action_in_flight("climate.bed_ac", grace_sec=12.0) is True
+
+    # 4. ZaloNotifier suppresses duplicate per-device messages for butler_away/room_away/robot
+    notifier = ZaloNotifier(ha, enabled=True)  # type: ignore[arg-type]
+    ha.calls.clear()
+    sent_dup = await notifier.report_action(
+        {"allowed": True, "executed": True, "verified": True, "service": "light.turn_off", "entity_id": "light.a", "manager": "butler_away"}
+    )
+    assert sent_dup is False and len(ha.calls) == 0
+
+    # 5. Butler _parse_hhmm + kW normalization + priority TTS + offgrid unavailable resilience
+    assert ButlerUtilitiesEngine._parse_hhmm("bad_time", (21, 30)) == (21, 30)
+    assert ButlerUtilitiesEngine._parse_hhmm("07:15:00", (6, 0)) == (7, 15)
+    assert ButlerUtilitiesEngine._power_watts({"pv_total_power": {"state": "4.2", "unit": "kW"}}, "pv_total_power") == 4200.0
+    assert ButlerUtilitiesEngine._power_watts({"pv_total_power": {"state": "4200", "unit": "W"}}, "pv_total_power") == 4200.0
+
+    # 6. AIBrain._extract_openai_content surfaces HTTP 200 {"error": ...} as quota-classifiable error
+    fake_resp = httpx.Response(200, json={"error": {"message": "rate_limit exceeded"}})
+    with pytest.raises(RuntimeError) as exc_info:
+        AIBrain._extract_openai_content(fake_resp)
+    assert "hết token/quota" in AIBrain._classify_failure_reason("9router", exc_info.value)
+
+    # 7. Supervisor._dispatch_event_batch does NOT block caller on slow LLM handle_event_batch
+    cfg = AppConfig(base_dir=tmp_path)
+    mem2 = MemoryEngine(tmp_path / "ws_nb.db")
+    await mem2.initialize()
+    try:
+        class _DummyWS:
+            connected = True
+            reconnect_count = 0
+            last_message_age_sec = 0.0
+            _on_reconnect = None
+
+            def stop(self) -> None:
+                pass
+
+        sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem2, notifier=notifier)  # type: ignore[arg-type]
+        started = asyncio.Event()
+
+        async def _slow_batch(batch: Any) -> None:
+            started.set()
+            await asyncio.sleep(0.5)
+
+        monkeypatch.setattr(sup, "handle_event_batch", _slow_batch)
+        t0 = time.monotonic()
+        await sup._dispatch_event_batch([])
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.1
+        await asyncio.wait_for(started.wait(), timeout=0.2)
+        await sup.stop()
+    finally:
+        await mem2.close()
