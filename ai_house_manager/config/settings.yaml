@@ -1,13 +1,13 @@
 app:
   name: "AI House Manager"
-  version: "2.0.0"
+  version: "2.0.1"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"
   bind_port: 8765
 
 home_assistant:
-  request_timeout_sec: 10
+  request_timeout_sec: 15
   ws_reconnect_min_sec: 2
   ws_reconnect_max_sec: 60
   ws_heartbeat_sec: 30

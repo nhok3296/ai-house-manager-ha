@@ -88,15 +88,32 @@ class HARestClient:
         service: str,
         service_data: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Invoke a Home Assistant service."""
-        client = await self._get_client()
-        resp = await client.post(
-            f"/api/services/{domain}/{service}",
-            json=service_data or {},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        return data if isinstance(data, list) else []
+        """Invoke a Home Assistant service with generous timeout and stale-connection retry."""
+        call_timeout = max(float(self._timeout), 25.0)
+        for attempt in range(2):
+            client = await self._get_client()
+            try:
+                resp = await client.post(
+                    f"/api/services/{domain}/{service}",
+                    json=service_data or {},
+                    timeout=call_timeout,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                return data if isinstance(data, list) else []
+            except (httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                # Supervisor proxy / HA keep-alive pool occasionally drops idle sockets; reset & retry once
+                if attempt == 0:
+                    logger.debug(
+                        "Retrying HA call_service %s.%s after transient %s",
+                        domain,
+                        service,
+                        type(exc).__name__,
+                    )
+                    await self.close()
+                    continue
+                raise
+        return []
 
     async def get_camera_snapshot(self, camera_entity_id: str) -> bytes:
         """Fetch raw JPEG bytes from Home Assistant camera_proxy."""

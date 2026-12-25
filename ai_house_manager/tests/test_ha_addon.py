@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.0.0"
+    assert addon_cfg["version"] == "2.0.1"
     assert addon_cfg["ingress"] is True
     assert addon_cfg["ingress_port"] == 8765
     assert addon_cfg["homeassistant_api"] is True
@@ -92,6 +92,9 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
     assert "apiUrl(`/camera/snapshot/" in html
     assert 'id="view-setup"' in html
     assert "/setup/auto-generate" in html
+    assert "@media (max-width: 768px)" in html
+    assert "safe-area-inset-bottom" in html
+    assert "setup-form-grid" in html
 
     run_sh_bytes = (ADDON_ROOT / "run.sh").read_bytes()
     assert b"\r\n" not in run_sh_bytes
@@ -190,3 +193,49 @@ async def test_multi_home_setup_discover_autogenerate_import_and_toggle_persiste
         assert sup.utilities.is_enabled("solar_summary") is False
     finally:
         await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_action_gateway_handles_silent_read_timeout_and_formats_error() -> None:
+    import httpx
+    from house_manager.engines.policy_engine import ProposedAction
+
+    policies = load_yaml(ADDON_ROOT / "config" / "policies.yaml")
+    pe = PolicyEngine(policies)
+    ctx = ContextEngine()
+    ctx.load_all_states([{"entity_id": "fan.bedroom_fan", "state": "on", "attributes": {}}])
+
+    # Case 1: call_service raises silent ReadTimeout("") but fan actually turned OFF -> succeeds!
+    class _SlowSuccessHA:
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            raise httpx.ReadTimeout("")
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            return {"entity_id": entity_id, "state": "off", "attributes": {}}
+
+    gw_ok = ActionGateway(_SlowSuccessHA(), pe, ctx, verify_timeout_sec=0.3, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
+    res_ok = await gw_ok.execute_plan(
+        [ProposedAction(domain="fan", service="turn_off", entity_id="fan.bedroom_fan")],
+        mode="full_auto",
+    )
+    assert res_ok[0].allowed and res_ok[0].executed and res_ok[0].verified
+    assert res_ok[0].after_state == "off"
+
+    # Case 2: call_service raises silent ReadTimeout("") and fan stayed ON -> non-empty diagnostic error
+    pe.clear_cooldown("fan.bedroom_fan")
+    await ctx.update_state("fan.bedroom_fan", {"entity_id": "fan.bedroom_fan", "state": "on", "attributes": {}})
+
+    class _SlowFailHA:
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            raise httpx.ReadTimeout("")
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            return {"entity_id": entity_id, "state": "on", "attributes": {}}
+
+    gw_fail = ActionGateway(_SlowFailHA(), pe, ctx, verify_timeout_sec=0.2, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
+    res_fail = await gw_fail.execute_plan(
+        [ProposedAction(domain="fan", service="turn_off", entity_id="fan.bedroom_fan")],
+        mode="full_auto",
+    )
+    assert res_fail[0].allowed and not res_fail[0].executed
+    assert res_fail[0].error and "ReadTimeout" in res_fail[0].error

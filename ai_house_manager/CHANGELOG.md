@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.1 — Giao diện Mobile chuyên dụng & Xử lý timeout gọi dịch vụ HA
+- **Giao diện Mobile chuẩn App (HA Companion App Ingress / điện thoại)**:
+  - Chuyển thanh điều hướng sang **Bottom Navigation Bar** cố định dưới đáy màn hình (`safe-area-inset-bottom`, `100dvh`), mở rộng vùng nội dung 100% chiều rộng trên màn hình `≤768px`.
+  - Topbar gọn 2 hàng cho điện thoại (tiêu đề + chấm trạng thái + đồng hồ; thanh chọn chế độ + nút đồng bộ/Zalo gọn).
+  - Chuyển toàn bộ lưới phòng ngủ Có khách, Sổ bảo trì, Form Thiết lập Nhà và thẻ KPI sang bố cục 1 cột thoáng mắt trên điện thoại; bảng Audit vuốt ngang mượt không bị bóp cột.
+- **Sửa lỗi `Failed HA call_service` bị trống chi tiết & chống timeout giả**:
+  - Tăng timeout riêng cho `call_service` lên `25s` và tự retry 1 lần khi gặp lỗi socket keep-alive (`RemoteProtocolError` / `ConnectError`) qua Supervisor proxy.
+  - Luôn ghi rõ tên ngoại lệ (`ReadTimeout`, `HTTPStatusError`, ...) trong log thay vì để trống sau dấu `:`.
+  - Khi gặp `ReadTimeout` trên lệnh điều khiển chậm (quạt/IR/Tuya), tự động kiểm tra trạng thái thực tế của thiết bị trước khi kết luận lỗi.
+
 ## 2.0.0 — Kiến trúc Đa nhà (Multi-Home)
 - **Hỗ trợ mọi ngôi nhà Home Assistant (Multi-Home 100% động)**:
   - Loại bỏ toàn bộ entity ID và tên riêng cứng khỏi mã nguồn; toàn bộ thành viên, phòng ngủ, cửa ngoài/cửa có mái che, điện mặt trời/pin lưu trữ, rèm che nắng, robot hút bụi, lịch nhắc cá nhân, thiết bị công suất lớn, sổ bảo trì, camera AI Vision và loa TTS đều đọc động từ `/data/config/house_profile.yaml` và `/data/config/settings.yaml`.

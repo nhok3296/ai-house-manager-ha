@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>AI House Manager — Quản Gia AI 24/7</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -74,7 +74,9 @@
       display: grid;
       grid-template-columns: var(--sidebar-w) 1fr;
       height: 100vh;
+      height: 100dvh;
       width: 100vw;
+      width: 100%;
     }
 
     /* Sidebar */
@@ -218,6 +220,7 @@
       display: flex;
       flex-direction: column;
       height: 100vh;
+      height: 100dvh;
       min-width: 0;
       overflow: hidden;
       background:
@@ -377,6 +380,24 @@
       grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 14px;
     }
+    .two-col-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .three-col-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .setup-form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .nav-short { display: none; }
+    .mobile-status-dot { display: none; }
 
     .card {
       background: var(--bg-card);
@@ -391,6 +412,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
       gap: 8px;
       margin-bottom: 10px;
     }
@@ -727,6 +749,7 @@
     /* Tables */
     .table-wrap {
       overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
       border: 1px solid var(--border-subtle);
       border-radius: var(--radius-md);
       background: var(--bg-input);
@@ -820,13 +843,169 @@
     /* Responsive breakpoints */
     @media (max-width: 1120px) {
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .three-col-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .split-grid { grid-template-columns: 1fr; }
     }
-    @media (max-width: 820px) {
+    @media (max-width: 900px) and (min-width: 769px) {
       :root { --sidebar-w: 68px; }
       .brand-text, .nav-label, .nav-badge, .sys-text, .sidebar-actions { display: none; }
       .nav-item { justify-content: center; padding: 11px; }
       .rooms-grid, .cam-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 768px) {
+      .app-shell {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        height: 100dvh;
+        width: 100%;
+      }
+      .main-area {
+        flex: 1;
+        height: auto;
+        min-height: 0;
+        width: 100%;
+      }
+      /* Mobile Bottom Navigation Bar */
+      .sidebar {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 60;
+        width: 100%;
+        flex-direction: row;
+        padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+        gap: 0;
+        border-right: none;
+        border-top: 1px solid var(--border-strong);
+        background: rgba(11, 18, 34, 0.96);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+      }
+      .brand, .sidebar-footer { display: none; }
+      .nav-list {
+        flex-direction: row;
+        align-items: stretch;
+        gap: 2px;
+        overflow-x: auto;
+        scrollbar-width: none;
+        -webkit-overflow-scrolling: touch;
+      }
+      .nav-list::-webkit-scrollbar { display: none; }
+      .nav-item {
+        flex: 1 0 54px;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        padding: 6px 3px;
+        font-size: 10px;
+        line-height: 1.15;
+        text-align: center;
+        border-radius: 9px;
+        position: relative;
+        min-height: 48px;
+      }
+      .nav-item svg { width: 19px; height: 19px; }
+      .nav-label { display: none; }
+      .nav-short {
+        display: block;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 62px;
+        font-weight: 500;
+      }
+      .nav-badge {
+        position: absolute;
+        top: 2px;
+        right: 3px;
+        margin-left: 0;
+        padding: 0 4px;
+        font-size: 9px;
+        line-height: 14px;
+      }
+
+      /* Compact Mobile Topbar */
+      .topbar {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+        padding: 10px 12px;
+      }
+      .topbar-left {
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .mobile-status-dot { display: inline-block; }
+      .page-title {
+        font-size: 15px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex: 1;
+      }
+      .live-clock {
+        font-size: 11px;
+        padding: 3px 8px;
+        flex-shrink: 0;
+      }
+      .topbar-controls {
+        flex-wrap: nowrap;
+        gap: 6px;
+        width: 100%;
+      }
+      .mode-seg {
+        flex: 1;
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+      .mode-btn {
+        padding: 6px 4px;
+        font-size: 11.5px;
+        text-align: center;
+        white-space: nowrap;
+      }
+      #btn-sync-ha, #btn-test-zalo {
+        padding: 6px 8px;
+        font-size: 11.5px;
+        flex-shrink: 0;
+      }
+
+      /* Mobile Viewport & Single-Column Grids */
+      .viewport {
+        padding: 12px 12px calc(78px + env(safe-area-inset-bottom));
+        -webkit-overflow-scrolling: touch;
+      }
+      .view-panel { gap: 12px; }
+      .card { padding: 13px 14px; border-radius: 12px; }
+      .rooms-grid, .cam-grid, .two-col-grid, .three-col-grid, .setup-form-grid {
+        grid-template-columns: 1fr;
+      }
+      .kpi-value { font-size: 21px; }
+      .chart-box { height: 165px; }
+      .dispatch-grid { gap: 8px; }
+      .dispatch-btn { padding: 9px 10px; gap: 8px; }
+      .dispatch-icon { width: 28px; height: 28px; }
+      .dispatch-title { font-size: 12.5px; }
+      .dispatch-sub { font-size: 10.5px; }
+
+      /* Swipeable Audit Tables on Mobile */
+      table.audit-table { min-width: 640px; }
+      .log-terminal { height: 280px; font-size: 11px; }
+      .select, .input, textarea { font-size: 14px; }
+
+      .toast-stack {
+        left: 12px;
+        right: 12px;
+        bottom: calc(74px + env(safe-area-inset-bottom));
+      }
+      .toast { max-width: 100%; }
+    }
+    @media (max-width: 600px) {
+      .kpi-grid { grid-template-columns: 1fr; gap: 10px; }
+      .btn-mobile-hide { display: none; }
     }
   </style>
 </head>
@@ -852,33 +1031,40 @@
         <button class="nav-item active" data-view="overview">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
           <span class="nav-label">Tổng quan</span>
+          <span class="nav-short">Tổng quan</span>
         </button>
         <button class="nav-item" data-view="rooms">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9.5Z"/><path d="M9 21v-7h6v7"/></svg>
           <span class="nav-label">Các phòng</span>
-          <span class="nav-badge" id="badge-rooms">8</span>
+          <span class="nav-short">Phòng</span>
+          <span class="nav-badge" id="badge-rooms">0</span>
         </button>
         <button class="nav-item" data-view="vision">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.8"/></svg>
           <span class="nav-label">AI &amp; Camera</span>
+          <span class="nav-short">Camera</span>
           <span class="nav-badge" id="badge-ai-pool">7/3</span>
         </button>
         <button class="nav-item" data-view="utilities">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
           <span class="nav-label">Tiện ích Quản gia</span>
+          <span class="nav-short">Tiện ích</span>
           <span class="nav-badge" id="badge-util-due">14</span>
         </button>
         <button class="nav-item" data-view="audit">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>
           <span class="nav-label">Quyết định &amp; Lệnh</span>
+          <span class="nav-short">Lịch sử</span>
         </button>
         <button class="nav-item" data-view="setup">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V19a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/><path d="M9 21v-6h6v6"/></svg>
           <span class="nav-label">Thiết lập Nhà</span>
+          <span class="nav-short">Nhà</span>
         </button>
         <button class="nav-item" data-view="settings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
           <span class="nav-label">Nhật ký &amp; Cài đặt</span>
+          <span class="nav-short">Nhật ký</span>
         </button>
       </nav>
 
@@ -904,6 +1090,7 @@
     <div class="main-area">
       <header class="topbar">
         <div class="topbar-left">
+          <span class="pulse-dot mobile-status-dot" id="mobile-dot" title="Trạng thái kết nối"></span>
           <h1 class="page-title" id="topbar-title">Tổng quan &amp; Năng lượng</h1>
           <span class="live-clock" id="live-clock">--:-- --/--</span>
         </div>
@@ -911,15 +1098,15 @@
           <div class="mode-seg" role="group" aria-label="Chế độ vận hành">
             <button class="mode-btn" data-mode="readonly">Chỉ đọc</button>
             <button class="mode-btn" data-mode="stage2_basic">Cơ bản</button>
-            <button class="mode-btn" data-mode="full_auto">Tự động 24/7</button>
+            <button class="mode-btn" data-mode="full_auto">Tự động</button>
           </div>
-          <button class="btn btn-sky btn-sm" id="btn-sync-ha">
+          <button class="btn btn-sky btn-sm" id="btn-sync-ha" title="Đồng bộ HA">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
-            Đồng bộ HA
+            <span class="btn-mobile-hide">Đồng bộ HA</span>
           </button>
-          <button class="btn btn-sm" id="btn-test-zalo">
+          <button class="btn btn-sm" id="btn-test-zalo" title="Test Zalo">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-            Test Zalo
+            <span class="btn-mobile-hide">Test Zalo</span>
           </button>
         </div>
       </header>
@@ -1160,7 +1347,7 @@
             <div style="font-size:12.5px; color:var(--text-secondary); margin-bottom:10px;">
               Tích <strong>Có khách</strong> cho từng phòng riêng biệt để Quản gia giữ nguyên đèn/quạt/điều hòa phòng đó (kể cả khi chủ phòng hoặc cả nhà đều ra ngoài). Trạng thái được lưu bền trong hệ thống.
             </div>
-            <div class="kpi-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));" id="room-guests-grid"></div>
+            <div class="two-col-grid" id="room-guests-grid"></div>
           </div>
 
           <div class="card">
@@ -1171,7 +1358,7 @@
               </span>
               <span class="badge badge-sky" id="util-away-pill">Đang có người ở nhà</span>
             </div>
-            <div class="kpi-grid" style="grid-template-columns: repeat(3, minmax(0, 1fr));" id="maintenance-grid"></div>
+            <div class="three-col-grid" id="maintenance-grid"></div>
           </div>
         </section>
 
@@ -1253,7 +1440,7 @@
             </div>
             <div id="setup-discovery-summary" class="dev-pills" style="margin-bottom:12px;"></div>
 
-            <div style="display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:12px; margin-bottom:12px;">
+            <div class="setup-form-grid">
               <div>
                 <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Tên ngôi nhà</label>
                 <input id="setup-house-name" class="select" style="width:100%;" placeholder="VD: Nhà thông minh Đà Nẵng"/>
@@ -2038,7 +2225,10 @@
         const aiOk = Boolean(h.ai_healthy);
         const fb = Boolean(h.ai_using_fallback);
         const dot = $('sidebar-dot');
-        dot.className = 'pulse-dot' + (!wsOk || !aiOk ? ' err' : fb ? ' warn' : '');
+        const dotCls = 'pulse-dot' + (!wsOk || !aiOk ? ' err' : fb ? ' warn' : '');
+        dot.className = dotCls;
+        const mDot = $('mobile-dot');
+        if (mDot) mDot.className = dotCls + ' mobile-status-dot';
         $('sidebar-status-text').textContent = wsOk
           ? (fb ? `Dự phòng: ${h.ai_active_provider}` : `Trực tuyến • ${h.ai_active_provider}`)
           : 'Mất kết nối HA';
@@ -2158,6 +2348,8 @@
         </tr>`).join('') || '<tr><td colspan="6" style="color:var(--text-muted);">Chưa có hành động nào.</td></tr>';
       } catch (e) {
         $('sidebar-dot').className = 'pulse-dot err';
+        const mDot = $('mobile-dot');
+        if (mDot) mDot.className = 'pulse-dot err mobile-status-dot';
         $('sidebar-status-text').textContent = 'Đang kết nối lại...';
       }
     }

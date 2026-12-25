@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
+
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.policy_engine import PolicyEngine, ProposedAction
 from house_manager.ha.rest_client import HARestClient
@@ -215,19 +217,66 @@ class ActionGateway:
                 "in_flight": True,
             }
 
+        timed_out_but_sent = False
         try:
             await self._ha.call_service(action.domain, action.service, service_data)
             self._policy.mark_executed(action)
         except Exception as exc:
+            err_msg = self._format_exc(exc)
+            # If HA accepted the command (e.g. slow IR/RF/Tuya fan script) and only the HTTP read timed out,
+            # verify the actual entity state before declaring failure to prevent false alarms.
+            if isinstance(exc, (httpx.ReadTimeout, asyncio.TimeoutError)) and action.entity_id and action.domain not in ("notify", "zalo_bot", "tts", "script"):
+                logger.warning(
+                    "HA call_service %s (%s) timed out (%s) — checking live entity state before failing",
+                    action.full_service,
+                    action.entity_id,
+                    err_msg,
+                )
+                verified_after_to, after_after_to = await self._verify_entity_state(action)
+                if verified_after_to:
+                    self._policy.mark_executed(action)
+                    self._recent_ai_targets[action.entity_id] = {
+                        "before": before_state,
+                        "after": after_after_to,
+                        "domain": action.domain,
+                        "ts": time.time(),
+                        "in_flight": False,
+                    }
+                    logger.info(
+                        "Action [%s -> %s] succeeded despite slow HA response | before=%s after=%s",
+                        action.full_service,
+                        action.entity_id,
+                        before_state,
+                        after_after_to,
+                    )
+                    return ActionExecutionResult(
+                        allowed=True,
+                        executed=True,
+                        verified=True,
+                        policy_reason=policy_reason,
+                        error=None,
+                        entity_id=action.entity_id,
+                        service=action.full_service,
+                        before_state=before_state,
+                        after_state=after_after_to,
+                        timestamp=time.time(),
+                    )
+                timed_out_but_sent = True
+
             if action.entity_id:
                 self._recent_ai_targets.pop(action.entity_id, None)
-            logger.error("Failed HA call_service %s (%s): %s", action.full_service, action.entity_id, exc)
+            logger.error(
+                "Failed HA call_service %s (%s): %s",
+                action.full_service,
+                action.entity_id,
+                err_msg,
+            )
             return ActionExecutionResult(
                 allowed=True,
                 executed=False,
                 verified=False,
                 policy_reason=policy_reason,
-                error=str(exc),
+                error=f"{err_msg} (thiết bị chưa đổi trạng thái)" if timed_out_but_sent else err_msg,
                 entity_id=action.entity_id,
                 service=action.full_service,
                 before_state=before_state,
@@ -328,6 +377,16 @@ class ActionGateway:
             await asyncio.sleep(self._verify_poll)
 
         return (expected is None), last_state
+
+    @staticmethod
+    def _format_exc(exc: Exception) -> str:
+        """Return a non-empty, diagnostic error string even for silent httpx timeout exceptions."""
+        name = type(exc).__name__
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+            body = (exc.response.text or "").strip().replace("\n", " ")[:180]
+            return f"HTTP {exc.response.status_code} ({name}): {body}" if body else f"HTTP {exc.response.status_code} ({name})"
+        msg = str(exc).strip()
+        return f"{name}: {msg}" if msg else name
 
     @staticmethod
     def _extract_display_state(action: ProposedAction, state_obj: dict[str, Any] | None) -> str | None:
