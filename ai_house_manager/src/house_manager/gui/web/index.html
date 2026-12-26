@@ -41,12 +41,15 @@
 
     html, body {
       height: 100%;
+      width: 100%;
+      max-width: 100%;
       background: var(--bg-canvas);
       color: var(--text-primary);
       font-family: var(--font-sans);
       font-size: 14px;
       line-height: 1.5;
       overflow: hidden;
+      overflow-x: clip;
       -webkit-font-smoothing: antialiased;
     }
 
@@ -69,14 +72,15 @@
       }
     }
 
-    /* App Shell */
+    /* App Shell — strictly 100% (never 100vw which overflows inside HA Ingress iframes) */
     .app-shell {
       display: grid;
-      grid-template-columns: var(--sidebar-w) 1fr;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
       height: 100vh;
       height: 100dvh;
-      width: 100vw;
       width: 100%;
+      max-width: 100%;
+      overflow: hidden;
     }
 
     /* Sidebar */
@@ -368,10 +372,22 @@
     .viewport {
       flex: 1;
       overflow-y: auto;
+      overflow-x: clip;
+      overscroll-behavior: contain;
       padding: 20px 22px 26px;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
     }
 
-    .view-panel { display: none; flex-direction: column; gap: 18px; }
+    .view-panel {
+      display: none;
+      flex-direction: column;
+      gap: 18px;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+    }
     .view-panel.active { display: flex; }
 
     /* Cards & Grids */
@@ -379,22 +395,30 @@
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 14px;
+      width: 100%;
     }
     .two-col-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px;
+      width: 100%;
     }
     .three-col-grid {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 12px;
+      width: 100%;
     }
     .setup-form-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px;
       margin-bottom: 12px;
+      width: 100%;
+    }
+    .setup-form-grid > *, .kpi-grid > *, .two-col-grid > *, .three-col-grid > *, .split-grid > *, .rooms-grid > *, .cam-grid > * {
+      min-width: 0;
+      max-width: 100%;
     }
     .nav-short { display: none; }
     .mobile-status-dot { display: none; }
@@ -404,9 +428,121 @@
       border: 1px solid var(--border-subtle);
       border-radius: var(--radius-lg);
       padding: 16px 18px;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
       transition: border-color 180ms ease;
     }
     .card:hover { border-color: rgba(148, 163, 184, 0.24); }
+
+    /* Interactive AI Butler Chat */
+    .chat-box {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 12px;
+      min-height: 170px;
+      max-height: 310px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+    .chat-msg {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-width: 88%;
+      padding: 9px 12px;
+      border-radius: 12px;
+      font-size: 13px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .chat-msg.user {
+      align-self: flex-end;
+      background: rgba(56, 189, 248, 0.16);
+      border: 1px solid rgba(56, 189, 248, 0.34);
+      color: var(--text-primary);
+      border-bottom-right-radius: 4px;
+    }
+    .chat-msg.bot {
+      align-self: flex-start;
+      background: rgba(30, 41, 59, 0.85);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      border-bottom-left-radius: 4px;
+    }
+    .chat-meta {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+    .chat-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .chat-chip {
+      border: 1px solid var(--border-subtle);
+      background: rgba(15, 23, 42, 0.85);
+      color: var(--text-secondary);
+      border-radius: 99px;
+      padding: 5px 11px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+    }
+    .chat-chip:hover {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.36);
+      color: var(--accent-sky);
+    }
+    .chat-input-row {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+      width: 100%;
+      min-width: 0;
+    }
+    .chat-input-row input {
+      flex: 1;
+      min-width: 0;
+      min-height: 40px;
+    }
+
+    /* Custom utility item row */
+    .cu-item-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 11px 12px;
+      border-radius: var(--radius-md);
+      background: rgba(11, 18, 34, 0.72);
+      border: 1px solid var(--border-subtle);
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+    }
+    .cu-item-info {
+      flex: 1 1 220px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .cu-item-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
 
     .card-head {
       display: flex;
@@ -701,6 +837,8 @@
       padding: 7px 10px;
       font-family: var(--font-sans);
       font-size: 13px;
+      max-width: 100%;
+      min-width: 0;
     }
     .select:hover, .input:hover { border-color: var(--border-strong); }
 
@@ -709,9 +847,16 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 14px;
+      gap: 12px;
       padding: 12px 0;
       border-bottom: 1px solid var(--border-subtle);
+      width: 100%;
+      min-width: 0;
+    }
+    .toggle-row > div:first-child {
+      min-width: 0;
+      flex: 1;
+      overflow-wrap: anywhere;
     }
     .toggle-row:last-child { border-bottom: none; }
     .toggle-title { font-weight: 600; font-size: 13.5px; }
@@ -719,7 +864,7 @@
 
     .switch {
       position: relative;
-      width: 42px;
+      width: 44px;
       height: 24px;
       flex-shrink: 0;
     }
@@ -744,10 +889,13 @@
       transition: transform 180ms ease;
     }
     .switch input:checked + .slider { background: var(--accent-green); }
-    .switch input:checked + .slider::before { transform: translateX(18px); }
+    .switch input:checked + .slider::before { transform: translateX(20px); }
 
     /* Tables */
     .table-wrap {
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
       overflow-x: auto;
       -webkit-overflow-scrolling: touch;
       border: 1px solid var(--border-subtle);
@@ -859,14 +1007,18 @@
         height: 100vh;
         height: 100dvh;
         width: 100%;
+        max-width: 100%;
+        overflow: hidden;
       }
       .main-area {
         flex: 1;
         height: auto;
         min-height: 0;
         width: 100%;
+        max-width: 100%;
+        overflow: hidden;
       }
-      /* Mobile Bottom Navigation Bar */
+      /* Mobile Bottom Navigation Bar — 7-column exact fit, ZERO horizontal spill */
       .sidebar {
         position: fixed;
         left: 0;
@@ -874,69 +1026,74 @@
         bottom: 0;
         z-index: 60;
         width: 100%;
+        max-width: 100%;
         flex-direction: row;
-        padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+        padding: 5px 4px calc(6px + env(safe-area-inset-bottom));
         gap: 0;
         border-right: none;
         border-top: 1px solid var(--border-strong);
-        background: rgba(11, 18, 34, 0.96);
-        backdrop-filter: blur(14px);
-        -webkit-backdrop-filter: blur(14px);
+        background: rgba(9, 14, 26, 0.96);
+        backdrop-filter: blur(16px);
+        -webkit-backdrop-filter: blur(16px);
       }
       .brand, .sidebar-footer { display: none; }
       .nav-list {
-        flex-direction: row;
+        display: grid;
+        grid-template-columns: repeat(7, minmax(0, 1fr));
         align-items: stretch;
         gap: 2px;
-        overflow-x: auto;
-        scrollbar-width: none;
-        -webkit-overflow-scrolling: touch;
+        width: 100%;
+        overflow: hidden;
       }
-      .nav-list::-webkit-scrollbar { display: none; }
       .nav-item {
-        flex: 1 0 54px;
         flex-direction: column;
         align-items: center;
         justify-content: center;
         gap: 3px;
-        padding: 6px 3px;
-        font-size: 10px;
+        padding: 6px 2px;
+        font-size: 9.5px;
         line-height: 1.15;
         text-align: center;
-        border-radius: 9px;
+        border-radius: 10px;
         position: relative;
         min-height: 48px;
+        min-width: 0;
+        width: 100%;
       }
-      .nav-item svg { width: 19px; height: 19px; }
+      .nav-item svg { width: 18px; height: 18px; }
       .nav-label { display: none; }
       .nav-short {
         display: block;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        max-width: 62px;
+        max-width: 100%;
         font-weight: 500;
       }
       .nav-badge {
         position: absolute;
         top: 2px;
-        right: 3px;
+        right: 2px;
         margin-left: 0;
         padding: 0 4px;
-        font-size: 9px;
-        line-height: 14px;
+        font-size: 8.5px;
+        line-height: 13px;
       }
 
-      /* Compact Mobile Topbar */
+      /* Compact Mobile Topbar — guaranteed fit at 360px+ */
       .topbar {
         flex-direction: column;
         align-items: stretch;
         gap: 8px;
         padding: 10px 12px;
+        width: 100%;
+        max-width: 100%;
       }
       .topbar-left {
         justify-content: space-between;
         gap: 8px;
+        width: 100%;
+        min-width: 0;
       }
       .mobile-status-dot { display: inline-block; }
       .page-title {
@@ -945,6 +1102,7 @@
         overflow: hidden;
         text-overflow: ellipsis;
         flex: 1;
+        min-width: 0;
       }
       .live-clock {
         font-size: 11px;
@@ -955,57 +1113,177 @@
         flex-wrap: nowrap;
         gap: 6px;
         width: 100%;
+        min-width: 0;
       }
       .mode-seg {
         flex: 1;
+        min-width: 0;
         display: grid;
         grid-template-columns: repeat(3, minmax(0, 1fr));
       }
       .mode-btn {
-        padding: 6px 4px;
+        padding: 8px 4px;
+        min-height: 36px;
         font-size: 11.5px;
         text-align: center;
         white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
+      .btn-mobile-hide { display: none; }
       #btn-sync-ha, #btn-test-zalo {
-        padding: 6px 8px;
-        font-size: 11.5px;
+        padding: 8px 10px;
+        min-height: 38px;
+        min-width: 38px;
         flex-shrink: 0;
       }
 
-      /* Mobile Viewport & Single-Column Grids */
+      /* Mobile Viewport & Zero-Overflow Single-Column Grids */
       .viewport {
-        padding: 12px 12px calc(78px + env(safe-area-inset-bottom));
+        padding: 12px 10px calc(82px + env(safe-area-inset-bottom));
+        overflow-x: clip;
         -webkit-overflow-scrolling: touch;
       }
       .view-panel { gap: 12px; }
-      .card { padding: 13px 14px; border-radius: 12px; }
-      .rooms-grid, .cam-grid, .two-col-grid, .three-col-grid, .setup-form-grid {
-        grid-template-columns: 1fr;
+      .card {
+        padding: 13px 12px;
+        border-radius: 12px;
+        overflow: hidden;
       }
-      .kpi-value { font-size: 21px; }
+      .card-head {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 8px;
+      }
+      .card-head > div {
+        width: 100%;
+        flex-wrap: wrap;
+      }
+      .rooms-grid, .cam-grid, .two-col-grid, .three-col-grid, .setup-form-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+      }
+      .kpi-value { font-size: 20px; }
       .chart-box { height: 165px; }
-      .dispatch-grid { gap: 8px; }
-      .dispatch-btn { padding: 9px 10px; gap: 8px; }
+      .dispatch-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .dispatch-btn { padding: 10px; gap: 8px; min-height: 52px; min-width: 0; }
       .dispatch-icon { width: 28px; height: 28px; }
       .dispatch-title { font-size: 12.5px; }
       .dispatch-sub { font-size: 10.5px; }
 
-      /* Swipeable Audit Tables on Mobile */
-      table.audit-table { min-width: 640px; }
-      .log-terminal { height: 280px; font-size: 11px; }
-      .select, .input, textarea { font-size: 14px; }
+      /* Mobile wrapping for badges, pills, buttons, toggles, and selects */
+      .badge, .dev-pill, .member-chip {
+        white-space: normal;
+        word-break: break-word;
+        max-width: 100%;
+      }
+      .btn {
+        white-space: normal;
+        text-align: center;
+        min-height: 38px;
+        max-width: 100%;
+      }
+      .btn-sm { min-height: 36px; padding: 6px 10px; }
+      .select, .input, textarea {
+        font-size: 14px;
+        width: 100%;
+        max-width: 100%;
+        min-height: 40px;
+      }
+      .toggle-row {
+        flex-wrap: wrap;
+        gap: 10px;
+        align-items: center;
+      }
+      .toggle-row > div:last-child {
+        margin-left: auto;
+      }
+      .cu-item-row {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .cu-item-info { flex: 1 1 auto; }
+      .cu-item-actions {
+        width: 100%;
+        justify-content: space-between;
+        border-top: 1px solid var(--border-subtle);
+        padding-top: 8px;
+      }
+      .chat-msg { max-width: 94%; }
+      .chat-input-row {
+        flex-wrap: nowrap;
+      }
+      .chat-input-row .btn {
+        min-height: 44px;
+        flex-shrink: 0;
+        padding: 8px 14px;
+      }
 
+      /* Mobile Audit Cards instead of overflowing 640px wide tables */
+      .table-wrap {
+        border: none;
+        background: transparent;
+        overflow-x: visible;
+      }
+      table.audit-table, table.audit-table tbody, table.audit-table tr, table.audit-table td {
+        display: block;
+        width: 100%;
+        min-width: 0;
+      }
+      table.audit-table thead, table.audit-table colgroup {
+        display: none;
+      }
+      table.audit-table tr {
+        background: var(--bg-input);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md);
+        padding: 10px 12px;
+        margin-bottom: 10px;
+      }
+      table.audit-table td {
+        padding: 4px 0;
+        border-bottom: none;
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 10px;
+        white-space: normal !important;
+      }
+      table.audit-table td[data-label]::before {
+        content: attr(data-label);
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+        color: var(--text-muted);
+        flex-shrink: 0;
+      }
+      table.audit-table td[data-label="Nhận định"],
+      table.audit-table td[data-label="Trạng thái"] {
+        flex-direction: column;
+        gap: 3px;
+        padding-top: 6px;
+        margin-top: 4px;
+        border-top: 1px solid rgba(148, 163, 184, 0.1);
+      }
+
+      .log-terminal { height: 260px; font-size: 11px; }
       .toast-stack {
-        left: 12px;
-        right: 12px;
+        left: 10px;
+        right: 10px;
         bottom: calc(74px + env(safe-area-inset-bottom));
       }
       .toast { max-width: 100%; }
     }
-    @media (max-width: 600px) {
-      .kpi-grid { grid-template-columns: 1fr; gap: 10px; }
-      .btn-mobile-hide { display: none; }
+    @media (max-width: 480px) {
+      .kpi-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+      .dispatch-grid { grid-template-columns: minmax(0, 1fr); }
     }
   </style>
 </head>
@@ -1197,7 +1475,7 @@
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
                   Biểu đồ Công suất Thời gian thực
                 </span>
-                <div style="display:flex; align-items:center; gap:10px;">
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                   <div class="chart-legend">
                     <span><i class="legend-dot" style="background:#f59e0b;"></i>PV (W)</span>
                     <span><i class="legend-dot" style="background:#38bdf8;"></i>Tải nhà (W)</span>
@@ -1268,6 +1546,40 @@
               </div>
             </div>
           </div>
+
+          <!-- Interactive 2-Way AI Butler Chat Card -->
+          <div class="card" id="butler-chat-card">
+            <div class="card-head">
+              <span class="card-label" style="color: var(--accent-sky);">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                Trò chuyện &amp; Ra lệnh trực tiếp cho Quản gia AI
+              </span>
+              <div style="display:flex; gap:8px; align-items:center;">
+                <span class="badge badge-sky">Hỏi đáp • Điều khiển qua Policy • Soi Camera</span>
+                <button class="btn btn-sm" id="btn-clear-chat" title="Xóa lịch sử trò chuyện">Xóa chat</button>
+              </div>
+            </div>
+            <div class="chat-chips" id="chat-quick-chips">
+              <button type="button" class="chat-chip" data-q="Tình hình ngôi nhà lúc này thế nào?">Tình hình nhà</button>
+              <button type="button" class="chat-chip" data-q="Pin lưu trữ và điện mặt trời hôm nay thế nào, tối nay đủ dùng không?">Pin &amp; Mặt trời</button>
+              <button type="button" class="chat-chip" data-q="Hiện đang có thiết bị nào bật trong nhà?">Thiết bị đang bật</button>
+              <button type="button" class="chat-chip" data-q="Kiểm tra xem cửa nào đang mở và khóa cửa chính đã khóa chưa?">Kiểm tra cửa</button>
+              <button type="button" class="chat-chip" data-q="Cho anh vài gợi ý tối ưu điện và sinh hoạt lúc này.">Gợi ý tối ưu</button>
+            </div>
+            <div class="chat-box" id="butler-chat-log">
+              <div class="chat-msg bot">
+                <div>Dạ Quản gia AI xin chào cả nhà ạ! Bạn có thể hỏi tình trạng điện mặt trời, kiểm tra cửa/camera, hoặc nhờ em bật tắt đèn/quạt/rèm/điều hòa trực tiếp tại đây nhé ạ.</div>
+                <div class="chat-meta">Quản gia AI • Sẵn sàng</div>
+              </div>
+            </div>
+            <form class="chat-input-row" id="butler-chat-form">
+              <input id="inp-chat-msg" class="input" autocomplete="off" placeholder="Hỏi Quản gia hoặc ra lệnh (vd: Tắt đèn phòng khách, Soi camera trước cổng)..." />
+              <button type="submit" class="btn btn-primary" id="btn-send-chat">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                Gửi
+              </button>
+            </form>
+          </div>
         </section>
 
         <!-- VIEW 2: ROOMS & DEVICES -->
@@ -1294,22 +1606,69 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>
                 Cấu hình Bộ não AI (9Router / AI Proxy Router / Ollama)
               </span>
-              <button class="btn btn-sm btn-sky" id="btn-retry-primary">Thử lại nguồn AI chính</button>
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button class="btn btn-sm btn-purple" id="btn-test-provider">Kiểm tra kết nối</button>
+                <button class="btn btn-sm btn-sky" id="btn-retry-primary">Thử lại nguồn chính</button>
+              </div>
             </div>
-            <div style="display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-bottom:12px;">
-              <label style="font-size:12.5px; color:var(--text-secondary);">Nguồn AI chính:</label>
-              <select class="select" id="sel-provider">
-                <option value="9router">9Router (Tự xoay vòng đa nguồn :20128)</option>
-                <option value="ai_proxy_router">AI Proxy Router (Addon đa nguồn :1236)</option>
-                <option value="ollama">Ollama (Chạy nội bộ máy nhà)</option>
-              </select>
-              <label style="font-size:12.5px; color:var(--text-secondary);">Model:</label>
-              <select class="select" id="sel-model" style="min-width:220px;">
-                <option value="auto">auto (Tự xoay vòng)</option>
-              </select>
+
+            <div class="setup-form-grid" style="margin-bottom:10px;">
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Nguồn AI chính</label>
+                <select class="select" id="sel-provider" style="width:100%;">
+                  <option value="9router">9Router (Tự xoay vòng đa nguồn :20128)</option>
+                  <option value="ai_proxy_router">AI Proxy Router (Addon đa nguồn :1236)</option>
+                  <option value="ollama">Ollama (Chạy nội bộ máy nhà)</option>
+                </select>
+              </div>
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Model chính (Text / Suy luận)</label>
+                <select class="select" id="sel-model" style="width:100%;">
+                  <option value="auto">auto (Tự xoay vòng)</option>
+                </select>
+              </div>
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Base URL của nguồn đang chọn</label>
+                <input id="inp-ai-url" class="input mono" style="width:100%;" placeholder="http://homeassistant.local:1236/v1"/>
+              </div>
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">API / Proxy Key (để trống nếu không cần hoặc giữ nguyên key cũ)</label>
+                <input id="inp-ai-key" type="password" autocomplete="off" class="input mono" style="width:100%;" placeholder="Để trống nếu không dùng key, hoặc dán sk-proxy-..."/>
+              </div>
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Vision Model (soi ảnh camera)</label>
+                <input id="inp-ai-vision" class="input mono" style="width:100%;" placeholder="auto-vision / auto / llava"/>
+              </div>
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Nguồn AI dự phòng tự động</label>
+                <select class="select" id="sel-fallback" style="width:100%;">
+                  <option value="">Không dùng dự phòng</option>
+                  <option value="ollama">Ollama (Nội bộ)</option>
+                  <option value="9router">9Router (:20128)</option>
+                  <option value="ai_proxy_router">AI Proxy Router (:1236)</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:12px;">
+              <div id="ai-test-result" style="font-size:12px; color:var(--text-secondary); flex:1; min-width:0;">
+                Nhập Base URL &amp; Key (nếu có) ngay tại đây rồi bấm <strong>Lưu &amp; Áp dụng</strong> — áp dụng nóng không cần khởi động lại Add-on.
+              </div>
               <button class="btn btn-primary btn-sm" id="btn-apply-model">Lưu &amp; Áp dụng</button>
             </div>
             <div id="ai-pool-summary" class="dev-pills"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 6L9 19h6l.7-4c2-1.3 3.3-3.5 3.3-6a7 7 0 0 0-7-7Z"/><path d="M9 22h6"/></svg>
+                Thói quen gia đình AI đã tự học (30 ngày)
+              </span>
+              <button class="btn btn-sm" id="btn-refresh-insights">Làm mới</button>
+            </div>
+            <div id="learned-prefs-box" class="dev-pills">
+              <span style="font-size:12.5px; color:var(--text-muted);">Hệ thống tự ghi nhận khi bạn chỉnh tay điều hòa/quạt để AI học theo thói quen riêng của gia đình.</span>
+            </div>
           </div>
 
           <div class="cam-grid" id="cam-grid"></div>
@@ -1351,10 +1710,10 @@
                 <div>
                   <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Loại tiện ích</label>
                   <select id="cu-type" class="select" style="width:100%;">
-                    <option value="schedule_action">⏰ Hẹn giờ điều khiển thiết bị</option>
-                    <option value="schedule_reminder">🔔 Nhắc lịch / Lời nhắc định kỳ</option>
-                    <option value="state_watch">⚡ Theo dõi cảm biến / Trạng thái thiết bị</option>
-                    <option value="maintenance">🔧 Sổ bảo trì định kỳ</option>
+                    <option value="schedule_action">Hẹn giờ điều khiển thiết bị</option>
+                    <option value="schedule_reminder">Nhắc lịch / Lời nhắc định kỳ</option>
+                    <option value="state_watch">Theo dõi cảm biến / Trạng thái thiết bị</option>
+                    <option value="maintenance">Sổ bảo trì định kỳ</option>
                   </select>
                 </div>
                 <div>
@@ -1779,6 +2138,8 @@
       security_manager: 'An ninh',
       security_vision: 'AI Vision',
       environment_manager: 'Môi trường',
+      butler_chat: 'Chat Quản gia',
+      butler_custom: 'Tiện ích tự thêm',
       api_gateway: 'Thủ công',
       rollback: 'Khôi phục',
     };
@@ -1845,7 +2206,7 @@
         document.querySelectorAll('.view-panel').forEach(p => p.classList.toggle('active', p.id === 'view-' + v));
         $('topbar-title').textContent = VIEW_TITLES[v] || 'AI House Manager';
         if (v === 'settings') refreshLogs();
-        if (v === 'vision') refreshCameraThumbs();
+        if (v === 'vision') { refreshCameraThumbs(); loadAIInsights(); }
         if (v === 'setup') loadSetupConfig();
       });
     });
@@ -1968,27 +2329,150 @@
       } catch {}
     }
 
-    $('sel-provider').addEventListener('change', () => loadModelsForProvider($('sel-provider').value));
+    function fillProviderConfigInputs(prov) {
+      const cfgs = (STATE.aiStatus && STATE.aiStatus.provider_configs) || {};
+      const c = cfgs[prov] || {};
+      if ($('inp-ai-url')) $('inp-ai-url').value = c.base_url || (prov === 'ai_proxy_router' ? 'http://homeassistant.local:1236/v1' : prov === '9router' ? 'http://homeassistant.local:20128/v1' : 'http://127.0.0.1:11434');
+      if ($('inp-ai-key')) {
+        $('inp-ai-key').value = '';
+        $('inp-ai-key').placeholder = c.has_api_key
+          ? `Đã lưu key (${c.api_key_masked}) — để trống để giữ nguyên`
+          : (prov === 'ollama' ? 'Ollama nội bộ không cần API Key' : 'Để trống nếu không dùng key, hoặc dán sk-proxy-...');
+      }
+      if ($('inp-ai-vision')) $('inp-ai-vision').value = c.vision_model || (prov === 'ai_proxy_router' ? 'auto-vision' : prov === '9router' ? 'auto' : '');
+      if ($('sel-fallback') && STATE.aiStatus) $('sel-fallback').value = STATE.aiStatus.fallback_provider || '';
+    }
+
+    $('sel-provider').addEventListener('change', () => {
+      const prov = $('sel-provider').value;
+      fillProviderConfigInputs(prov);
+      loadModelsForProvider(prov);
+    });
 
     $('btn-apply-model').addEventListener('click', async function() {
       this.disabled = true;
       const provider = $('sel-provider').value;
       const model = $('sel-model').value;
-      const curFb = (STATE.aiStatus && STATE.aiStatus.fallback_provider) || '';
-      const payload = { provider, model, persist: true };
-      if (curFb && curFb === provider) {
-        payload.fallback_provider = '';
-      }
+      const base_url = $('inp-ai-url') ? $('inp-ai-url').value.trim() : '';
+      const api_key = $('inp-ai-key') ? $('inp-ai-key').value.trim() : '';
+      const vision_model = $('inp-ai-vision') ? $('inp-ai-vision').value.trim() : '';
+      let fallback_provider = $('sel-fallback') ? $('sel-fallback').value : '';
+      if (fallback_provider === provider) fallback_provider = '';
+      const payload = {
+        provider,
+        model,
+        vision_model,
+        set_as_primary: true,
+        fallback_provider,
+      };
+      if (base_url) payload.base_url = base_url;
+      if (api_key) payload.api_key = api_key;
       try {
-        await api('/model/switch', {
+        const st = await api('/model/config', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
-        showToast(`Đã chuyển AI chính sang ${provider} (${model})`, 'ok');
-        await pollAll();
+        STATE.aiStatus = st;
+        fillProviderConfigInputs(provider);
+        showToast(`Đã lưu & áp dụng nóng AI chính: ${provider} (${model})`, 'ok');
+        await pollAll(true);
       } catch (e) {
-        showToast('Lỗi đổi AI: ' + e.message, 'err');
+        showToast('Lỗi lưu cấu hình AI: ' + e.message, 'err');
       } finally { this.disabled = false; }
+    });
+
+    $('btn-test-provider').addEventListener('click', async function() {
+      this.disabled = true;
+      const provider = $('sel-provider').value;
+      const box = $('ai-test-result');
+      box.innerHTML = `<span style="color:var(--accent-sky);">Đang kiểm tra kết nối tới ${esc(provider)}...</span>`;
+      try {
+        // Save endpoint/key first if user typed them before testing
+        const base_url = $('inp-ai-url') ? $('inp-ai-url').value.trim() : '';
+        const api_key = $('inp-ai-key') ? $('inp-ai-key').value.trim() : '';
+        if (base_url || api_key) {
+          await api('/model/config', {
+            method: 'POST',
+            body: JSON.stringify({ provider, base_url: base_url || null, api_key: api_key || null, set_as_primary: false }),
+          });
+        }
+        const r = await api('/model/test', { method: 'POST', body: JSON.stringify({ provider }) });
+        box.innerHTML = r.ok
+          ? `<span style="color:#4ade80;">Kết nối OK (${r.latency_ms} ms) — ${esc(r.detail)}</span>`
+          : `<span style="color:#fca5a5;">Chưa kết nối được (${r.latency_ms} ms) — ${esc(r.detail)}</span>`;
+        if (r.ok) loadModelsForProvider(provider, $('sel-model').value);
+      } catch (e) {
+        box.innerHTML = `<span style="color:#fca5a5;">Lỗi kiểm tra: ${esc(e.message)}</span>`;
+      } finally { this.disabled = false; }
+    });
+
+    // Learned family habits insights
+    async function loadAIInsights() {
+      const box = $('learned-prefs-box');
+      if (!box) return;
+      try {
+        const r = await api('/ai/insights');
+        const prefs = r.learned_preferences || [];
+        if (!prefs.length) {
+          box.innerHTML = `<span style="font-size:12.5px; color:var(--text-muted);">Chưa đủ dữ liệu chỉnh tay lặp lại (cần ít nhất 2 lần chỉnh tay cùng thiết bị trong 30 ngày để AI tự rút ra thói quen).</span>`;
+          return;
+        }
+        box.innerHTML = prefs.map(p => `<span class="badge badge-sky">${esc(friendlyName(p.entity_id))}: ${esc(p.summary)}</span>`).join('');
+      } catch {}
+    }
+    $('btn-refresh-insights').addEventListener('click', loadAIInsights);
+
+    // Interactive 2-Way AI Butler Chat
+    const CHAT_HISTORY = [];
+    function appendChatBubble(role, text, metaText = '', actions = []) {
+      const box = $('butler-chat-log');
+      if (!box) return;
+      const div = document.createElement('div');
+      div.className = 'chat-msg ' + (role === 'user' ? 'user' : 'bot');
+      let actHtml = '';
+      if (Array.isArray(actions) && actions.length) {
+        actHtml = `<div style="display:flex; flex-wrap:wrap; gap:5px; margin-top:6px;">` + actions.map(a =>
+          `<span class="badge ${a.allowed ? 'badge-green' : 'badge-amber'}">${esc(friendlyName(a.entity_id))}: ${a.allowed ? (a.verified ? 'Đã thực hiện' : 'Đã gửi') : esc(a.policy_reason)}</span>`
+        ).join('') + `</div>`;
+      }
+      div.innerHTML = `<div style="white-space:pre-line;">${esc(text)}</div>${actHtml}${metaText ? `<div class="chat-meta">${esc(metaText)}</div>` : ''}`;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function sendButlerChat(msgText) {
+      const clean = String(msgText || '').trim();
+      if (!clean) return;
+      const btn = $('btn-send-chat');
+      const inp = $('inp-chat-msg');
+      appendChatBubble('user', clean, 'Bạn');
+      inp.value = '';
+      btn.disabled = true;
+      try {
+        const r = await api('/ai/chat', {
+          method: 'POST',
+          body: JSON.stringify({ message: clean, history: CHAT_HISTORY.slice(-6) }),
+        });
+        CHAT_HISTORY.push({ role: 'user', content: clean });
+        CHAT_HISTORY.push({ role: 'assistant', content: r.reply || '' });
+        const meta = `${r.model_used || r.provider_used || 'AI'} • ${r.latency_ms || 0}ms`;
+        appendChatBubble('bot', r.reply || 'Dạ em đã tiếp nhận ạ.', meta, r.actions || []);
+        if (r.actions && r.actions.length) pollAll(true);
+      } catch (e) {
+        appendChatBubble('bot', 'Dạ có lỗi kết nối Quản gia: ' + e.message, 'Lỗi');
+      } finally { btn.disabled = false; }
+    }
+
+    $('butler-chat-form').addEventListener('submit', e => {
+      e.preventDefault();
+      sendButlerChat($('inp-chat-msg').value);
+    });
+    document.querySelectorAll('#chat-quick-chips .chat-chip').forEach(btn => {
+      btn.addEventListener('click', () => sendButlerChat(btn.dataset.q));
+    });
+    $('btn-clear-chat').addEventListener('click', () => {
+      CHAT_HISTORY.length = 0;
+      $('butler-chat-log').innerHTML = `<div class="chat-msg bot"><div>Dạ em đã làm mới cuộc trò chuyện. Bạn cần em kiểm tra hay hỗ trợ gì cho ngôi nhà ạ?</div><div class="chat-meta">Quản gia AI • Sẵn sàng</div></div>`;
     });
 
     $('btn-retry-primary').addEventListener('click', async function() {
@@ -2394,10 +2878,10 @@
         return;
       }
       const TYPE_BADGE = {
-        schedule_action: ['⏰ Hẹn giờ thiết bị', 'badge-sky'],
-        schedule_reminder: ['🔔 Nhắc lịch', 'badge-purple'],
-        state_watch: ['⚡ Theo dõi cảm biến', 'badge-amber'],
-        maintenance: ['🔧 Bảo trì định kỳ', 'badge-green'],
+        schedule_action: ['Hẹn giờ thiết bị', 'badge-sky'],
+        schedule_reminder: ['Nhắc lịch', 'badge-purple'],
+        state_watch: ['Theo dõi cảm biến', 'badge-amber'],
+        maintenance: ['Bảo trì định kỳ', 'badge-green'],
       };
       const OP_LBL = { became: 'vừa đổi sang', eq: '=', neq: '≠', gt: '>', lt: '<' };
       box.innerHTML = list.map(u => {
@@ -2413,15 +2897,15 @@
           summary = `Chu kỳ ${u.interval_days} ngày • Gần nhất: ${u.last_done_date || '--'}`;
         }
         return `
-          <div class="toggle-row" style="padding:11px 12px; border-radius:var(--radius-md); background:rgba(11,18,34,0.72); border:1px solid var(--border-subtle);">
-            <div style="flex:1; min-width:200px;">
+          <div class="cu-item-row">
+            <div class="cu-item-info">
               <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:3px;">
                 <span class="badge ${tCls}">${esc(tLbl)}</span>
                 <strong style="font-size:13.5px;">${esc(u.name)}</strong>
               </div>
               <div class="mono" style="font-size:12px; color:var(--text-secondary);">${esc(summary)}</div>
             </div>
-            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <div class="cu-item-actions">
               <button class="btn btn-sm btn-sky" onclick="testCustomUtil('${esc(u.id)}')">Chạy thử</button>
               <button class="btn btn-sm" onclick="editCustomUtil('${esc(u.id)}')">Sửa</button>
               <button class="btn btn-sm" style="color:#fca5a5;" data-id="${esc(u.id)}" data-name="${esc(u.name)}" onclick="deleteCustomUtil(this.dataset.id, this.dataset.name)">Xóa</button>
@@ -2619,9 +3103,9 @@
             <img id="cam-img-${esc(key)}" alt="Ảnh camera ${esc(label)}" src="" loading="lazy" />
           </div>
           <div class="cam-body">
-            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
               <strong>Camera ${esc(label)}</strong>
-              <div style="display:flex; gap:6px;">
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
                 <button class="btn btn-sm" data-cam="${esc(key)}" onclick="refreshSingleCam(this.dataset.cam)">Tải ảnh</button>
                 <button class="btn btn-sm btn-purple" id="btn-vis-${esc(key)}" data-cam="${esc(key)}" onclick="verifyCamera(this.dataset.cam)">Soi AI Vision</button>
               </div>
@@ -2924,18 +3408,23 @@
         if (STATE.lastProviderLoaded !== aiSt.primary_provider) {
           STATE.lastProviderLoaded = aiSt.primary_provider;
           $('sel-provider').value = aiSt.primary_provider || '9router';
+          fillProviderConfigInputs($('sel-provider').value);
           const prefModel = aiSt.primary_provider === '9router' && (aiSt.primary_model || '').startsWith('auto')
             ? 'auto'
             : aiSt.primary_model;
           loadModelsForProvider($('sel-provider').value, prefModel);
         }
         const coolMap = aiSt.cooling_down_models || {};
+        const telMap = aiSt.telemetry || {};
+        const activeTel = telMap[aiSt.active_provider] || telMap[aiSt.primary_provider] || null;
         const poolPills = [
           `<span class="badge ${aiSt.primary_healthy ? 'badge-green' : 'badge-red'}">Chính: ${esc(aiSt.primary_provider)} (${aiSt.primary_healthy ? 'Sẵn sàng' : 'Offline'})</span>`,
           `<span class="badge ${aiSt.fallback_healthy ? 'badge-sky' : 'badge-muted'}">Dự phòng: ${esc(aiSt.fallback_provider || 'Không')} (${esc(aiSt.fallback_model || '-')})</span>`,
           `<span class="badge badge-purple">Gần nhất: ${esc(aiSt.last_used_model || '-')}</span>`,
-          `<span class="badge badge-muted">Pool: ${aiSt.text_pool_size || 0} Text • ${aiSt.vision_pool_size || 0} Vision</span>`,
         ];
+        if (activeTel && (activeTel.calls_ok || 0) > 0) {
+          poolPills.push(`<span class="badge badge-green mono">Tốc độ TB: ${activeTel.avg_latency_ms}ms (${activeTel.success_rate_pct ?? 100}%)</span>`);
+        }
         Object.entries(coolMap).forEach(([m, info]) => {
           poolPills.push(`<span class="badge badge-amber">Nghỉ ${info.retry_in_sec}s: ${esc(m)}</span>`);
         });
@@ -2944,29 +3433,29 @@
         // Rooms
         renderRooms(ctx);
 
-        // Audit tables
+        // Audit tables (with data-label attributes for responsive mobile card view!)
         const decs = decRes.decisions || [];
         $('audit-dec-count').textContent = `${decs.length} mục`;
         $('tbl-decisions').innerHTML = decs.map(d => {
           const rc = d.risk_level === 'high' || d.risk_level === 'critical' ? 'badge-red' : d.risk_level === 'medium' ? 'badge-amber' : 'badge-green';
           return `<tr>
-            <td class="mono" style="white-space:nowrap; color:var(--text-secondary);">${fmtTime(d.ts)}</td>
-            <td><span class="badge badge-sky">${esc(MANAGER_LABELS[d.manager] || d.manager)}</span></td>
-            <td><span class="badge ${rc}">${esc(d.risk_level || 'low')}</span></td>
-            <td>${d.no_action_needed ? '<span class="badge badge-muted">Giữ nguyên</span>' : '<span class="badge badge-purple">Có lệnh</span>'}</td>
-            <td style="color:var(--text-primary);">${esc(d.summary)}</td>
+            <td data-label="Thời gian" class="mono" style="white-space:nowrap; color:var(--text-secondary);">${fmtTime(d.ts)}</td>
+            <td data-label="Bộ phận"><span class="badge badge-sky">${esc(MANAGER_LABELS[d.manager] || d.manager)}</span></td>
+            <td data-label="Rủi ro"><span class="badge ${rc}">${esc(d.risk_level || 'low')}</span></td>
+            <td data-label="Hành động">${d.no_action_needed ? '<span class="badge badge-muted">Giữ nguyên</span>' : '<span class="badge badge-purple">Có lệnh</span>'}</td>
+            <td data-label="Nhận định" style="color:var(--text-primary);">${esc(d.summary)}</td>
           </tr>`;
         }).join('') || '<tr><td colspan="5" style="color:var(--text-muted);">Chưa có quyết định nào.</td></tr>';
 
         const acts = actRes.actions || [];
         $('audit-act-count').textContent = `${acts.length} mục`;
         $('tbl-actions').innerHTML = acts.map(a => `<tr>
-          <td class="mono" style="white-space:nowrap; color:var(--text-secondary);">${fmtTime(a.ts)}</td>
-          <td><strong>${esc(friendlyName(a.entity_id))}</strong></td>
-          <td class="mono" style="color:var(--text-secondary);">${esc(a.service)}</td>
-          <td>${a.allowed ? '<span class="badge badge-green">OK</span>' : '<span class="badge badge-amber">CHẶN</span>'}</td>
-          <td>${a.verified ? '<span class="badge badge-green">Khớp</span>' : '<span class="badge badge-muted">-</span>'}</td>
-          <td style="color:var(--text-secondary);">${a.before_state && a.after_state && a.before_state !== a.after_state ? `<span class="mono" style="color:var(--accent-sky);">${esc(a.before_state)} → ${esc(a.after_state)}</span> • ` : ''}${esc(a.policy_reason || a.error || '')}</td>
+          <td data-label="Thời gian" class="mono" style="white-space:nowrap; color:var(--text-secondary);">${fmtTime(a.ts)}</td>
+          <td data-label="Thiết bị"><strong>${esc(friendlyName(a.entity_id))}</strong></td>
+          <td data-label="Lệnh" class="mono" style="color:var(--text-secondary);">${esc(a.service)}</td>
+          <td data-label="Policy">${a.allowed ? '<span class="badge badge-green">OK</span>' : '<span class="badge badge-amber">CHẶN</span>'}</td>
+          <td data-label="Xác minh">${a.verified ? '<span class="badge badge-green">Khớp</span>' : '<span class="badge badge-muted">-</span>'}</td>
+          <td data-label="Trạng thái" style="color:var(--text-secondary);">${a.before_state && a.after_state && a.before_state !== a.after_state ? `<span class="mono" style="color:var(--accent-sky);">${esc(a.before_state)} → ${esc(a.after_state)}</span> • ` : ''}${esc(a.policy_reason || a.error || '')}</td>
         </tr>`).join('') || '<tr><td colspan="6" style="color:var(--text-muted);">Chưa có hành động nào.</td></tr>';
       } catch (e) {
         $('sidebar-dot').className = 'pulse-dot err';

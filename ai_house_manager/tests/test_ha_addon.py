@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.3.0"
+    assert addon_cfg["version"] == "2.4.0"
     assert "ai_proxy_base_url" in addon_cfg["options"]
     assert "ai_proxy_api_key" in addon_cfg["options"]
     assert "ai_proxy_model" in addon_cfg["options"]
@@ -115,6 +115,13 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
     assert 'value="openai"' not in html
     assert 'id="btn-open-add-util"' in html
     assert "/utilities/custom" in html
+    assert 'id="butler-chat-form"' in html
+    assert "/ai/chat" in html
+    assert "/model/config" in html
+    assert "/model/test" in html
+    assert "overflow-x: clip;" in html
+    assert "grid-template-columns: repeat(7, minmax(0, 1fr));" in html
+    assert "width: 100vw;" not in html
     assert "const fallback = provider === 'ollama' ? '' : 'ollama';" not in html
 
     run_sh_bytes = (ADDON_ROOT / "run.sh").read_bytes()
@@ -1763,3 +1770,131 @@ async def test_v230_custom_utilities_crud_execution_persistence_and_builtin_filt
     finally:
         await sup.stop()
         await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_v240_butler_chat_learned_preferences_and_live_provider_config(tmp_path: Path, monkeypatch) -> None:
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+    cfg = AppConfig(base_dir=tmp_path)
+
+    class _ChatHA:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+            self.states: dict[str, dict[str, Any]] = {
+                "light.den_downlight": {"entity_id": "light.den_downlight", "state": "on", "attributes": {"friendly_name": "Đèn trần phòng khách"}},
+                "person.thuan": {"entity_id": "person.thuan", "state": "home", "attributes": {"friendly_name": "Mẹ Thuận"}},
+            }
+
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            d = dict(data or {})
+            self.calls.append((domain, service, d))
+            eid = d.get("entity_id")
+            if eid in self.states and service == "turn_off":
+                self.states[eid]["state"] = "off"
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            return dict(self.states.get(entity_id) or {"entity_id": entity_id, "state": "off", "attributes": {}})
+
+        async def close(self) -> None:
+            pass
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self) -> None:
+            pass
+
+    ha = _ChatHA()
+    ctx = ContextEngine(
+        house_profile={
+            "house": {
+                "name": "Nhà thông minh",
+                "members": {"person.thuan": "Mẹ Thuận"},
+                "member_profiles": {"person.thuan": {"name": "Mẹ Thuận", "role": "Mẹ chủ nhà"}},
+            },
+            "rooms": {},
+        }
+    )
+    ctx.load_all_states(list(ha.states.values()))
+    gw = ActionGateway(ha, PolicyEngine(cfg.policies), ctx, verify_timeout_sec=0.5, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
+    mem = MemoryEngine(tmp_path / "v240.db")
+    await mem.initialize()
+    brain = AIBrain(provider="ai_proxy_router", fallback_provider="")
+    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw, mem)  # type: ignore[arg-type]
+    sup.set_mode("full_auto")
+
+    app = FastAPI()
+    app.state.supervisor = sup
+    app.include_router(router)
+    client = TestClient(app)
+
+    try:
+        # 1. Live Web UI provider config (works with optional/blank API key and persists masked key)
+        monkeypatch.setattr(brain, "health_check", lambda: _async_val(True))
+        r_cfg = client.post(
+            "/model/config",
+            json={
+                "provider": "ai_proxy_router",
+                "base_url": "http://192.168.1.99:1236/v1",
+                "api_key": "sk-proxy-secret9999",
+                "model": "auto-smart",
+                "vision_model": "auto-vision",
+                "set_as_primary": True,
+                "fallback_provider": "ollama",
+            },
+        )
+        assert r_cfg.status_code == 200
+        st = r_cfg.json()
+        assert st["primary_provider"] == "ai_proxy_router"
+        assert st["primary_model"] == "auto-smart"
+        assert st["provider_configs"]["ai_proxy_router"]["base_url"] == "http://192.168.1.99:1236/v1"
+        assert st["provider_configs"]["ai_proxy_router"]["has_api_key"] is True
+        assert "secret" not in st["provider_configs"]["ai_proxy_router"]["api_key_masked"]
+
+        # 2. Learned family preferences from repeated manual overrides
+        await mem.log_user_override("climate.gssmartac_cdb4", "25.0°C", "26.5°C", "Chỉnh tay")
+        await mem.log_user_override("climate.gssmartac_cdb4", "26.0°C", "26.5°C", "Chỉnh tay")
+        r_ins = client.get("/ai/insights")
+        assert r_ins.status_code == 200
+        prefs = r_ins.json()["learned_preferences"]
+        assert len(prefs) == 1
+        assert prefs[0]["entity_id"] == "climate.gssmartac_cdb4"
+        assert prefs[0]["preferred_state"] == "26.5°C"
+        assert prefs[0]["count"] == 2
+
+        # 3. Interactive Butler Chat executes allowed command & blocks forbidden modbus via PolicyEngine
+        async def _fake_call_provider(provider, sys_p, usr_m):
+            return (
+                '{"reply":"Dạ em tắt đèn trần phòng khách giúp gia đình ngay ạ.",'
+                '"actions":['
+                '{"domain":"light","service":"turn_off","entity_id":"light.den_downlight","data":{},"reason":"Theo yêu cầu chủ nhà"},'
+                '{"domain":"modbus","service":"write_register","entity_id":null,"data":{"address":8474,"value":1},"reason":"test"}'
+                '],"verify_camera":null}',
+                "auto-smart",
+            )
+
+        brain._call_provider = _fake_call_provider  # type: ignore[method-assign]
+        r_chat = client.post("/ai/chat", json={"message": "Tắt đèn trần phòng khách giúp anh"})
+        assert r_chat.status_code == 200
+        chat_data = r_chat.json()
+        assert "tắt đèn" in chat_data["reply"].lower()
+        assert len(chat_data["actions"]) == 2
+        assert chat_data["actions"][0]["allowed"] is True and chat_data["actions"][0]["verified"] is True
+        assert chat_data["actions"][1]["allowed"] is False
+        assert any(d == "light" and s == "turn_off" for d, s, _ in ha.calls)
+        assert not any(d == "modbus" for d, _, _ in ha.calls)
+    finally:
+        await sup.stop()
+        await mem.close()
+
+
+async def _async_val(val: Any) -> Any:
+    return val

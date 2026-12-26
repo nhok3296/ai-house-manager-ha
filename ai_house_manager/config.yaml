@@ -1,5 +1,5 @@
 name: "AI House Manager (Quản gia AI)"
-version: "2.3.0"
+version: "2.4.0"
 slug: "ai_house_manager"
 description: "Quản gia AI 24/7 đa nhà cho Home Assistant: hỗ trợ AI Proxy Router / 9Router / Ollama, tự thêm tiện ích theo từng nhà, tạo sinh ngữ cảnh nói chuyện, phát lại tin Zalo ra loa & AI Vision camera"
 url: "https://github.com/nhok3296/ai-house-manager-ha"

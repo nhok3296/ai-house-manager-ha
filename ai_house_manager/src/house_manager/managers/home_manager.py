@@ -43,7 +43,8 @@ class HomeManager(BaseManager):
         "8) TUYỆT ĐỐI KHÔNG tự tắt đèn sinh hoạt khi đang có người ở nhà (bếp, phòng khách, phòng ngủ...) — việc tắt đèn quên đã có tiện ích Vắng phòng/Vắng nhà tự động xử lý an toàn. "
         "9) Nếu nhiệt độ phòng và tốc độ quạt hiện tại đã phù hợp với nhiệt độ & mùa, BẮT BUỘC đặt no_action_needed=true và actions=[]. "
         "10) Không mở rèm nếu máy chiếu/TV đang phát hoặc ban đêm (20h–06h). "
-        "11) BẮT BUỘC viết 100% tiếng Việt (chữ Quốc ngữ), TUYỆT ĐỐI KHÔNG trộn chữ Trung Quốc (Hán tự) hay ngoại ngữ khác. "
+        "11) Tôn trọng thói quen gia đình trong 'learned_preferences' (nhiệt độ điều hòa/mức quạt gia đình hay chỉnh tay theo khung giờ). "
+        "12) BẮT BUỘC viết 100% tiếng Việt (chữ Quốc ngữ), TUYỆT ĐỐI KHÔNG trộn chữ Trung Quốc (Hán tự) hay ngoại ngữ khác. "
         "Mỗi action chỉ chứa ĐÚNG 1 entity_id."
     )
 
@@ -98,7 +99,7 @@ class HomeManager(BaseManager):
             snapshot.get("fan_user_override_protected", [])
         )
         if rooms:
-            return {
+            out = {
                 "local_time": snapshot.get("local_time"),
                 "local_hour": snapshot.get("local_hour"),
                 "season": snapshot.get("season"),
@@ -114,6 +115,9 @@ class HomeManager(BaseManager):
                 "recent_home_events": [e for e in recent_events if e.get("category") == "home"][:8],
                 "recent_actions": snapshot.get("recent_actions", [])[-5:],
             }
+            if snapshot.get("learned_preferences"):
+                out["learned_preferences"] = snapshot["learned_preferences"]
+            return out
         compact_devices = {
             k: [{"id": d.get("entity_id"), "s": d.get("state")} for d in v[:20] if d.get("state") not in ("unavailable", "unknown")]
             for k, v in (snapshot.get("devices") or {}).items()

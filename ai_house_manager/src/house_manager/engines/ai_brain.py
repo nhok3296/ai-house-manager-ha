@@ -213,6 +213,8 @@ class AIBrain:
         self._vision_rr_index: int = 0
         self._cached_9r_catalog: set[str] | None = None
         self._cached_9r_catalog_ts: float = 0.0
+        # Per-provider latency & reliability telemetry
+        self._telemetry: dict[str, dict[str, Any]] = {}
 
     def get_model_for(self, provider: str) -> str:
         p = provider.lower()
@@ -299,6 +301,189 @@ class AIBrain:
             self.fallback_provider or "none",
         )
 
+    @staticmethod
+    def _mask_secret(secret: str) -> str:
+        s = (secret or "").strip()
+        if not s:
+            return ""
+        if len(s) <= 8:
+            return "*" * len(s)
+        return f"{s[:4]}...{s[-4:]}"
+
+    def _record_telemetry(self, provider: str, ok: bool, latency_ms: float) -> None:
+        p = provider.lower().strip()
+        stat = self._telemetry.setdefault(
+            p,
+            {"calls_ok": 0, "calls_err": 0, "total_ms": 0.0, "last_ms": 0},
+        )
+        if ok:
+            stat["calls_ok"] += 1
+            stat["total_ms"] += max(0.0, latency_ms)
+            stat["last_ms"] = int(round(latency_ms))
+        else:
+            stat["calls_err"] += 1
+
+    def get_provider_configs(self) -> dict[str, dict[str, Any]]:
+        """Return safe (masked-secret) connection configs for all 3 providers for the Web UI."""
+        return {
+            "9router": {
+                "base_url": self.ninerouter_base_url,
+                "has_api_key": bool(self.ninerouter_api_key),
+                "api_key_masked": self._mask_secret(self.ninerouter_api_key),
+                "model": self.ninerouter_model or "auto",
+                "vision_model": self.ninerouter_vision_model or "auto",
+            },
+            "ai_proxy_router": {
+                "base_url": self.ai_proxy_base_url,
+                "has_api_key": bool(self.ai_proxy_api_key),
+                "api_key_masked": self._mask_secret(self.ai_proxy_api_key),
+                "model": self.ai_proxy_model or "auto-ai",
+                "vision_model": self.ai_proxy_vision_model or "auto-vision",
+            },
+            "ollama": {
+                "base_url": self.ollama_base_url,
+                "has_api_key": False,
+                "api_key_masked": "",
+                "model": self.ollama_model or "qwen2.5:7b",
+                "vision_model": self.ollama_vision_model or "",
+            },
+        }
+
+    def configure_provider(
+        self,
+        provider: str,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        clear_api_key: bool = False,
+        model: str | None = None,
+        vision_model: str | None = None,
+        set_as_primary: bool = False,
+        fallback_provider: str | None = None,
+    ) -> dict[str, Any]:
+        p = provider.lower().strip()
+        if p not in ("9router", "ai_proxy_router", "ollama"):
+            raise ValueError(f"Provider không hợp lệ: {provider}")
+        if p == "9router":
+            if base_url is not None and base_url.strip():
+                self.ninerouter_base_url = base_url.strip().rstrip("/")
+            if clear_api_key:
+                self.ninerouter_api_key = ""
+            elif api_key is not None and api_key.strip():
+                self.ninerouter_api_key = api_key.strip()
+            if model is not None and model.strip():
+                self.ninerouter_model = model.strip()
+            if vision_model is not None and vision_model.strip():
+                self.ninerouter_vision_model = vision_model.strip()
+            self._cached_9r_catalog = None
+            self._cached_9r_catalog_ts = 0.0
+        elif p == "ai_proxy_router":
+            if base_url is not None and base_url.strip():
+                self.ai_proxy_base_url = base_url.strip().rstrip("/")
+            if clear_api_key:
+                self.ai_proxy_api_key = ""
+            elif api_key is not None and api_key.strip():
+                self.ai_proxy_api_key = api_key.strip()
+            if model is not None and model.strip():
+                self.ai_proxy_model = model.strip()
+            if vision_model is not None and vision_model.strip():
+                self.ai_proxy_vision_model = vision_model.strip()
+        elif p == "ollama":
+            if base_url is not None:
+                self.ollama_base_url = base_url.strip().rstrip("/")
+            if model is not None and model.strip():
+                self.ollama_model = model.strip()
+            if vision_model is not None:
+                self.ollama_vision_model = vision_model.strip()
+
+        if set_as_primary:
+            self.provider = p
+        if fallback_provider is not None:
+            fb = fallback_provider.lower().strip()
+            self.fallback_provider = "" if fb in ("", "none", "off") or fb == self.provider else fb
+        self.reset_fallback()
+        return self.get_status()
+
+    async def test_provider_connection(self, provider: str | None = None) -> dict[str, Any]:
+        """Run a live connectivity & auth check against a provider and measure latency in ms."""
+        target = (provider or self.provider).lower().strip()
+        t0 = time.perf_counter()
+        ok = False
+        detail = ""
+        models: list[str] = []
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                if target == "ai_proxy_router":
+                    if not self.ai_proxy_base_url:
+                        raise RuntimeError("Chưa nhập ai_proxy_base_url")
+                    headers = (
+                        {"Authorization": f"Bearer {self.ai_proxy_api_key}"}
+                        if self.ai_proxy_api_key
+                        else {}
+                    )
+                    resp = await client.get(f"{self.ai_proxy_base_url}/models", headers=headers)
+                    if resp.status_code == 200:
+                        ok = True
+                        live = [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
+                        models = list(AI_PROXY_DEFAULT_ALIASES) + [m for m in live if m not in AI_PROXY_DEFAULT_ALIASES]
+                        detail = f"Kết nối thành công ({len(live)} model + 6 alias auto-*)"
+                    elif resp.status_code == 401:
+                        # Check /health to distinguish wrong key vs unreachable host
+                        h_ok = False
+                        try:
+                            h_resp = await client.get(self._ai_proxy_health_url())
+                            h_ok = h_resp.status_code == 200
+                        except Exception:
+                            pass
+                        detail = (
+                            "Máy chủ AI Proxy Router đang chạy nhưng cần Proxy Key hợp lệ (HTTP 401 — tạo trong AI Proxy Router → Quản lý Proxy Keys)"
+                            if h_ok
+                            else "Lỗi xác thực Proxy Key (HTTP 401)"
+                        )
+                    else:
+                        detail = f"HTTP {resp.status_code}: {(resp.text or '')[:120]}"
+                elif target == "9router":
+                    headers = (
+                        {"Authorization": f"Bearer {self.ninerouter_api_key}"}
+                        if self.ninerouter_api_key
+                        else {}
+                    )
+                    resp = await client.get(f"{self.ninerouter_base_url}/models", headers=headers)
+                    if resp.status_code == 200:
+                        ok = True
+                        models = [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
+                        detail = f"Kết nối 9Router thành công ({len(models)} model)"
+                    else:
+                        detail = f"9Router trả về HTTP {resp.status_code}"
+                elif target == "ollama":
+                    if not self.ollama_base_url:
+                        raise RuntimeError("Chưa nhập ollama_base_url")
+                    resp = await client.get(f"{self.ollama_base_url}/api/tags")
+                    if resp.status_code == 200:
+                        ok = True
+                        models = [m["name"] for m in resp.json().get("models", []) if "name" in m]
+                        detail = f"Kết nối Ollama thành công ({len(models)} model)"
+                    else:
+                        detail = f"Ollama trả về HTTP {resp.status_code}"
+                else:
+                    detail = f"Provider không hỗ trợ: {target}"
+        except Exception as exc:
+            detail = self._classify_failure_reason(target, exc)
+
+        latency_ms = int(round((time.perf_counter() - t0) * 1000.0))
+        if target == self.provider:
+            self._primary_healthy = ok
+        elif target == self.fallback_provider:
+            self._fallback_healthy = ok
+        return {
+            "provider": target,
+            "ok": ok,
+            "latency_ms": latency_ms,
+            "detail": detail,
+            "models_count": len(models),
+            "models": models[:40],
+        }
+
     def get_status(self) -> dict[str, Any]:
         now = time.time()
         remaining = max(0, int(self._fallback_until - now)) if self.using_fallback else 0
@@ -307,6 +492,18 @@ class AIBrain:
             for m, (until, reason) in self._model_cooldowns.items()
             if until > now
         }
+        telemetry_out: dict[str, dict[str, Any]] = {}
+        for prov, st in self._telemetry.items():
+            ok_cnt = int(st.get("calls_ok", 0))
+            err_cnt = int(st.get("calls_err", 0))
+            total_cnt = ok_cnt + err_cnt
+            telemetry_out[prov] = {
+                "calls_ok": ok_cnt,
+                "calls_err": err_cnt,
+                "success_rate_pct": round((ok_cnt / total_cnt) * 100.0, 1) if total_cnt > 0 else None,
+                "avg_latency_ms": int(round(st["total_ms"] / ok_cnt)) if ok_cnt > 0 else 0,
+                "last_latency_ms": int(st.get("last_ms", 0)),
+            }
         return {
             "primary_provider": self.provider,
             "primary_model": self.get_model_for(self.provider),
@@ -324,6 +521,8 @@ class AIBrain:
             "text_pool_size": len(self.ninerouter_text_pool),
             "vision_pool_size": len(self.ninerouter_vision_pool),
             "cooling_down_models": cooling,
+            "telemetry": telemetry_out,
+            "provider_configs": self.get_provider_configs(),
         }
 
     async def _get_9r_catalog(self) -> set[str]:
@@ -521,9 +720,11 @@ class AIBrain:
                 used_fallback=True,
             )
 
-        # Try primary provider first (e.g. 9Router)
+        # Try primary provider first (e.g. 9Router / AI Proxy Router)
+        t0 = time.perf_counter()
         try:
             raw, model_used = await self._call_provider(self.provider, system_prompt, user_msg)
+            self._record_telemetry(self.provider, True, (time.perf_counter() - t0) * 1000.0)
             self.consecutive_failures = 0
             self._last_error = None
             self._fallback_until = 0.0
@@ -536,6 +737,7 @@ class AIBrain:
             plan.used_fallback = False
             return plan
         except Exception as primary_exc:
+            self._record_telemetry(self.provider, False, (time.perf_counter() - t0) * 1000.0)
             reason_str = self._classify_failure_reason(self.provider, primary_exc)
             logger.warning("Primary LLM (%s) failed: %s", self.provider, reason_str)
 
@@ -576,8 +778,10 @@ class AIBrain:
         user_msg: str,
         used_fallback: bool,
     ) -> AIPlan:
+        t0 = time.perf_counter()
         try:
             raw, model_used = await self._call_provider(provider, system_prompt, user_msg)
+            self._record_telemetry(provider, True, (time.perf_counter() - t0) * 1000.0)
             self.consecutive_failures = 0
             self._last_error = None
             self._last_used_provider = provider
@@ -588,6 +792,7 @@ class AIBrain:
             plan.used_fallback = used_fallback
             return plan
         except Exception as exc:
+            self._record_telemetry(provider, False, (time.perf_counter() - t0) * 1000.0)
             err_msg = self._classify_failure_reason(provider, exc)
             self.consecutive_failures += 1
             self._last_error = err_msg
@@ -1232,6 +1437,84 @@ class AIBrain:
                 resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
             resp.raise_for_status()
             return self._extract_openai_content(resp)
+
+    async def chat_butler(
+        self,
+        user_message: str,
+        house_context: dict[str, Any],
+        history: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Interactive 2-way Vietnamese butler chat with optional policy-gated device actions & camera inspection."""
+        sys_prompt = (
+            "Bạn là Quản gia AI thông minh, ấm áp, lễ phép ('Dạ...', '...ạ', xưng 'em', gọi 'gia đình' hoặc 'anh/chị') "
+            "của ngôi nhà thông minh Home Assistant. "
+            "QUY TẮC TUYỆT ĐỐI: "
+            "1) CHỈ dựa trên dữ liệu thực tế trong `context`; KHÔNG bịa thiết bị, KHÔNG bịa số liệu. "
+            "2) BẮT BUỘC viết 100% tiếng Việt (chữ Quốc ngữ), TUYỆT ĐỐI KHÔNG trộn chữ Trung Quốc (Hán tự) hay mã entity_id vào câu trả lời `reply`. "
+            "3) Tôn trọng tuyệt đối danh xưng & vai vế thành viên trong `members` (vd 'Mẹ Thuận (Mẹ chủ nhà)' → gọi 'Mẹ Thuận'/'Cô Thuận', tuyệt đối không gọi 'anh'). "
+            "4) CHỈ điền `actions` khi người dùng RA LỆNH RÕ RÀNG muốn bật/tắt/chỉnh thiết bị (đèn, quạt, điều hòa 23-30°C, rèm, robot). "
+            "Nếu người dùng chỉ hỏi thông tin/tư vấn, BẮT BUỘC để `actions: []`. "
+            "TUYỆT ĐỐI KHÔNG đề xuất lệnh trên modbus, lock, automation, camera, inverter. "
+            "5) Nếu người dùng nhờ soi/kiểm tra một camera cụ thể trong `cameras`, đặt `verify_camera` bằng đúng camera_key đó (ngược lại để null). "
+            "6) Trả về DUY NHẤT JSON hợp lệ: "
+            '{"reply": str, "actions": [{"domain": str, "service": str, "entity_id": str, "data": object, "reason": str}], "verify_camera": str|null}'
+        )
+        user_payload = json.dumps(
+            {
+                "user_message": user_message,
+                "recent_chat": (history or [])[-6:],
+                "context": house_context,
+            },
+            ensure_ascii=False,
+        )
+
+        has_backup = bool(self.fallback_provider and self.fallback_provider != self.provider)
+        providers: list[str] = []
+        if self.using_fallback and has_backup:
+            providers.append(self.fallback_provider)
+        else:
+            providers.append(self.provider)
+            if has_backup:
+                providers.append(self.fallback_provider)
+
+        last_err = ""
+        for prov in providers:
+            t0 = time.perf_counter()
+            try:
+                raw, model_used = await self._call_provider(prov, sys_prompt, user_payload)
+                lat_ms = int(round((time.perf_counter() - t0) * 1000.0))
+                self._record_telemetry(prov, True, lat_ms)
+                parsed = self._try_parse_json_object(raw) or {}
+                reply = str(parsed.get("reply") or "").strip()
+                if not reply or _FOREIGN_SCRIPT_RE.search(reply):
+                    reply = "Dạ em đã kiểm tra dữ liệu thực tế của ngôi nhà, bạn cần em hỗ trợ kiểm tra mục nào cụ thể hơn không ạ?"
+                plan = self._parse_plan("butler_chat", json.dumps({"summary": reply, "actions": parsed.get("actions") or []}, ensure_ascii=False))
+                v_cam = parsed.get("verify_camera")
+                verify_cam = str(v_cam).strip() if isinstance(v_cam, str) and v_cam.strip() else None
+                return {
+                    "reply": reply,
+                    "actions": plan.actions,
+                    "verify_camera": verify_cam,
+                    "provider_used": prov,
+                    "model_used": model_used,
+                    "latency_ms": lat_ms,
+                    "error": None,
+                }
+            except Exception as exc:
+                self._record_telemetry(prov, False, (time.perf_counter() - t0) * 1000.0)
+                last_err = self._classify_failure_reason(prov, exc)
+                logger.warning("chat_butler failed on %s: %s", prov, last_err)
+                continue
+
+        return {
+            "reply": f"Dạ hiện tại nguồn AI đang tạm bận ({last_err or 'chưa kết nối'}), bạn thử lại sau giây lát giúp em nhé ạ.",
+            "actions": [],
+            "verify_camera": None,
+            "provider_used": self.active_provider,
+            "model_used": self.active_model,
+            "latency_ms": 0,
+            "error": last_err or "AI unavailable",
+        }
 
     @staticmethod
     def _parse_plan(manager_name: str, raw: str) -> AIPlan:

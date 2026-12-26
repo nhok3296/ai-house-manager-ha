@@ -275,3 +275,47 @@ class MemoryEngine:
         ) as cur:
             rows = await cur.fetchall()
         return [dict(r) for r in rows]
+
+    async def get_learned_preferences(self, days: int = 30, limit: int = 12) -> list[dict[str, Any]]:
+        """Distill recurring manual user adjustments (climate/fan/etc.) into learned household habits."""
+        if self._conn is None:
+            return []
+        import datetime
+
+        cutoff = time.time() - (max(1, days) * 86400.0)
+        async with self._conn.execute(
+            "SELECT ts, entity_id, user_state, note FROM user_overrides WHERE ts >= ? ORDER BY id DESC LIMIT 400",
+            (cutoff,),
+        ) as cur:
+            rows = await cur.fetchall()
+
+        buckets: dict[tuple[str, str], dict[str, int]] = {}
+        for r in rows:
+            eid = str(r["entity_id"] or "").strip()
+            ust = str(r["user_state"] or "").strip()
+            if not eid or not ust or ust.lower() in ("unknown", "unavailable", "none"):
+                continue
+            try:
+                hr = datetime.datetime.fromtimestamp(float(r["ts"])).hour
+            except Exception:
+                hr = 12
+            period = "ban đêm (21h-06h)" if (hr >= 21 or hr < 6) else "ban ngày (06h-21h)"
+            key = (eid, period)
+            counts = buckets.setdefault(key, {})
+            counts[ust] = counts.get(ust, 0) + 1
+
+        learned: list[dict[str, Any]] = []
+        for (eid, period), counts in buckets.items():
+            best_val, freq = max(counts.items(), key=lambda kv: kv[1])
+            if freq >= 2:
+                learned.append(
+                    {
+                        "entity_id": eid,
+                        "period": period,
+                        "preferred_state": best_val,
+                        "count": freq,
+                        "summary": f"Thường chỉnh về {best_val} vào {period} ({freq} lần)",
+                    }
+                )
+        learned.sort(key=lambda x: x["count"], reverse=True)
+        return learned[:limit]

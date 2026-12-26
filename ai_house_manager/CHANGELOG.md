@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.4.0 — Trò chuyện AI 2 chiều, AI tự học thói quen, Cấu hình AI Proxy trực tiếp trên Web & Giao diện Mobile chuẩn UI UX Pro Max
+- **Nâng cấp AI toàn diện**:
+  - **Trò chuyện & Ra lệnh trực tiếp cho Quản gia AI (`POST /ai/chat`)** ngay trên màn hình Tổng quan (kèm 5 nút hỏi nhanh 1 chạm): hỏi tình trạng điện mặt trời/pin/cửa/thiết bị đang bật, nhờ soi camera AI Vision, hoặc ra lệnh bật/tắt/chỉnh thiết bị bằng tiếng Việt tự nhiên (100% đi qua `PolicyEngine` + `ActionGateway` an toàn, lọc CJK & bảo vệ vai vế thành viên).
+  - **AI Tự học Thói quen Gia đình (`MemoryEngine.get_learned_preferences` + `GET /ai/insights`)**: tự phân tích lịch sử 30 ngày chỉnh tay điều hòa/quạt theo khung giờ ngày/đêm để đưa vào `HomeManager` và hiển thị minh bạch trên tab *Bộ não AI*.
+  - **Cấu hình Base URL / API Key / Vision Model & Kiểm tra kết nối ngay trên Web Dashboard (`POST /model/config`, `POST /model/test`)**: hỗ trợ **AI Proxy Router (:1236)** có hoặc không có Proxy Key, áp dụng nóng không cần khởi động lại Add-on, lưu bền trong SQLite (ẩn bớt ký tự key khi hiển thị) kèm đo độ trễ thực tế (`ms`) và tỷ lệ thành công của từng nguồn AI.
+- **Tối ưu triệt để giao diện Mobile theo chuẩn UI UX Pro Max (hết sạch lỗi tràn khung hình)**:
+  - Khóa tràn ngang (`overflow-x: clip`, bỏ `100vw` gây vỡ iframe HA Ingress, thêm `min-width: 0` & `max-width: 100%` trên mọi lưới/card/select/badge/toggle).
+  - Thanh điều hướng đáy Mobile chuyển sang lưới 7 cột chuẩn vừa khít 100% từ `360px` trở lên (không bị lọt tab ngoài màn hình, vùng chạm `>= 48px`).
+  - Bảng Nhật ký Quyết định & Lệnh trên Mobile tự biến hình thành dạng **thẻ dọc (responsive cards)** thay vì bảng rộng `640px` gây tràn khung, loại bỏ emoji chrome thừa để giữ đồng nhất icon SVG sắc nét.
+
 ## 2.3.0 — Thay OpenAI bằng AI Proxy Router (:1236) & Tự thêm Tiện ích linh hoạt cho mọi ngôi nhà
 - **Bỏ OpenAI API, tích hợp đầy đủ Add-on AI Proxy Router** (`https://github.com/trankhanhduy2929-beep/my_hass_addon_public`):
   - Hỗ trợ `ai_proxy_router` làm cả **AI chính** lẫn **AI dự phòng** (cùng `9router` và `ollama`), cấu hình ngay trong Add-on Options (`ai_proxy_base_url`, `ai_proxy_api_key`, `ai_proxy_model`, `ai_proxy_vision_model`) và đổi trực tiếp trên Web Dashboard.

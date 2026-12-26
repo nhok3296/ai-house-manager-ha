@@ -41,6 +41,26 @@ class ModelSwitchRequest(BaseModel):
     persist: bool = True
 
 
+class ProviderConfigRequest(BaseModel):
+    provider: str
+    base_url: str | None = None
+    api_key: str | None = None
+    clear_api_key: bool = False
+    model: str | None = None
+    vision_model: str | None = None
+    set_as_primary: bool = True
+    fallback_provider: str | None = None
+
+
+class ProviderTestRequest(BaseModel):
+    provider: str | None = None
+
+
+class ButlerChatRequest(BaseModel):
+    message: str
+    history: list[dict[str, str]] = Field(default_factory=list)
+
+
 class ModeSwitchRequest(BaseModel):
     mode: str
     persist: bool = True
@@ -401,6 +421,91 @@ async def switch_model(body: ModelSwitchRequest, request: Request) -> dict[str, 
             except Exception:
                 pass
     return sup.ai_brain.get_status()
+
+
+@router.post("/model/config")
+async def configure_provider(body: ProviderConfigRequest, request: Request) -> dict[str, Any]:
+    """Update provider endpoint, API key (optional), text/vision model & fallback hot without restarting Add-on."""
+    sup = request.app.state.supervisor
+    try:
+        sup.ai_brain.configure_provider(
+            body.provider,
+            base_url=body.base_url,
+            api_key=body.api_key,
+            clear_api_key=body.clear_api_key,
+            model=body.model,
+            vision_model=body.vision_model,
+            set_as_primary=body.set_as_primary,
+            fallback_provider=body.fallback_provider,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Persist provider connection configs securely in SQLite runtime_overrides
+    if hasattr(sup.memory_engine, "get_house_profile"):
+        try:
+            saved = await sup.memory_engine.get_house_profile("runtime_overrides") or {}
+            if not isinstance(saved, dict):
+                saved = {}
+            pc = dict(saved.get("provider_configs") or {})
+            prov = body.provider.lower().strip()
+            entry = dict(pc.get(prov) or {})
+            if body.base_url is not None and body.base_url.strip():
+                entry["base_url"] = body.base_url.strip().rstrip("/")
+            if body.clear_api_key:
+                entry["api_key"] = ""
+            elif body.api_key is not None and body.api_key.strip():
+                entry["api_key"] = body.api_key.strip()
+            if body.model is not None and body.model.strip():
+                entry["model"] = body.model.strip()
+            if body.vision_model is not None:
+                entry["vision_model"] = body.vision_model.strip()
+            pc[prov] = entry
+            saved["provider_configs"] = pc
+            if body.set_as_primary:
+                saved["llm"] = {
+                    "provider": sup.ai_brain.provider,
+                    "model": sup.ai_brain.get_model_for(sup.ai_brain.provider) if sup.ai_brain.provider != "9router" else sup.ai_brain.ninerouter_model,
+                    "fallback_provider": sup.ai_brain.fallback_provider,
+                    "env_baseline": sup._env_llm_baseline(),
+                }
+            await sup.memory_engine.save_house_profile("runtime_overrides", saved)
+        except Exception:
+            pass
+
+    await sup.ai_brain.health_check()
+    return sup.ai_brain.get_status()
+
+
+@router.post("/model/test")
+async def test_provider_connection(body: ProviderTestRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return await sup.ai_brain.test_provider_connection(body.provider)
+
+
+@router.post("/ai/chat")
+async def butler_chat(body: ButlerChatRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        return await sup.chat_with_butler(body.message, history=body.history)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/ai/insights")
+async def get_ai_insights(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    prefs = (
+        await sup.memory_engine.get_learned_preferences()
+        if hasattr(sup.memory_engine, "get_learned_preferences")
+        else []
+    )
+    overrides = await sup.memory_engine.get_recent_overrides(limit=12)
+    return {
+        "learned_preferences": prefs,
+        "recent_overrides": overrides,
+        "ai_status": sup.ai_brain.get_status(),
+    }
 
 
 @router.post("/notify/zalo/toggle")

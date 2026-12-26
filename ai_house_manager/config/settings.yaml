@@ -1,6 +1,6 @@
 app:
   name: "AI House Manager"
-  version: "2.3.0"
+  version: "2.4.0"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"

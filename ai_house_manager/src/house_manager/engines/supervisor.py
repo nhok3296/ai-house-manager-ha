@@ -191,6 +191,22 @@ class Supervisor:
             except ValueError:
                 pass
 
+        prov_cfgs = saved.get("provider_configs")
+        if isinstance(prov_cfgs, dict) and hasattr(self.ai_brain, "configure_provider"):
+            for p_name, p_cfg in prov_cfgs.items():
+                if p_name not in ("9router", "ai_proxy_router", "ollama") or not isinstance(p_cfg, dict):
+                    continue
+                try:
+                    self.ai_brain.configure_provider(
+                        p_name,
+                        base_url=p_cfg.get("base_url"),
+                        api_key=p_cfg.get("api_key"),
+                        model=p_cfg.get("model"),
+                        vision_model=p_cfg.get("vision_model"),
+                    )
+                except Exception as exc:
+                    logger.debug("Could not restore provider_config for %s: %s", p_name, exc)
+
     async def reload_house_config(self, *, sync_feature_toggles_from_settings: bool = False) -> None:
         """Hot-reload settings.yaml, policies.yaml, and house_profile.yaml from CONFIG_DIR without restart."""
         from house_manager.config import load_yaml
@@ -773,6 +789,11 @@ class Supervisor:
         snapshot["security_vision_enabled"] = bool(
             vis_cfg.get("enabled", True) and vis_cfg.get("require_vision_before_alert", True)
         )
+        if manager_name == "home_manager" and hasattr(self.memory_engine, "get_learned_preferences"):
+            try:
+                snapshot["learned_preferences"] = await self.memory_engine.get_learned_preferences()
+            except Exception:
+                pass
         recent_events = self.event_engine.get_recent_events(limit=30)
         plan = await manager.evaluate(self.ai_brain, snapshot, recent_events)
         plan_dict = plan.to_dict()
@@ -840,6 +861,143 @@ class Supervisor:
         return {
             "plan": plan_dict,
             "execution": [r.to_dict() for r in results],
+        }
+
+    async def chat_with_butler(
+        self,
+        message: str,
+        history: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Handle interactive 2-way Vietnamese chat with live house context, Vision check & policy-gated control."""
+        msg_clean = (message or "").strip()
+        if not msg_clean:
+            raise ValueError("Tin nhắn không được để trống")
+
+        snap = self.context_engine.build_snapshot()
+        util_st = self.utilities.get_status()
+        learned = (
+            await self.memory_engine.get_learned_preferences()
+            if hasattr(self.memory_engine, "get_learned_preferences")
+            else []
+        )
+        es = snap.get("energy_summary") or {}
+        compact_energy = {
+            k: {
+                "value": (v or {}).get("state"),
+                "unit": (v or {}).get("unit"),
+                **({"flow": v["flow"]} if isinstance(v, dict) and v.get("flow") else {}),
+            }
+            for k, v in es.items()
+            if k in ("pv_total_power", "load_power", "battery_soc", "battery_power_w", "today_pv", "today_load", "grid_voltage", "offgrid_shed")
+        }
+        members_ctx = [
+            {
+                "name": p.get("name"),
+                "role": p.get("role") or "",
+                "note": p.get("note") or "",
+                "state": p.get("state"),
+            }
+            for p in (snap.get("presence") or [])
+            if str(p.get("entity_id", "")).startswith("person.")
+        ]
+        cam_map = (self.config.settings.get("security_vision") or {}).get("camera_map") or {}
+        cameras_ctx = {
+            ck: str((cv or {}).get("label") or ck)
+            for ck, cv in cam_map.items()
+            if isinstance(cv, dict)
+        }
+        rooms_ctx = {}
+        for rid, rinfo in (snap.get("rooms") or {}).items():
+            if not isinstance(rinfo, dict):
+                continue
+            r_devs: list[dict[str, Any]] = []
+            for grp in ("lights", "fans", "climates", "covers", "vacuums", "locks"):
+                for item in rinfo.get(grp) or []:
+                    eid = item.get("entity_id")
+                    r_devs.append(
+                        {
+                            "id": eid,
+                            "name": self.notifier.resolve_device_name(eid) if self.notifier else eid,
+                            "state": item.get("state"),
+                        }
+                    )
+            rooms_ctx[rinfo.get("name") or rid] = r_devs
+
+        house_ctx = {
+            "house_name": util_st.get("house_name"),
+            "mode": self._runtime_mode,
+            "local_time": snap.get("local_time"),
+            "season": (snap.get("season") or {}).get("name"),
+            "weather": (snap.get("climate_details") or {}).get("weather") or {},
+            "members": members_ctx,
+            "energy": compact_energy,
+            "active_devices": [
+                {
+                    "id": d.get("entity_id"),
+                    "name": self.notifier.resolve_device_name(d.get("entity_id")) if self.notifier else d.get("name"),
+                    "state": d.get("state"),
+                }
+                for d in (snap.get("active_devices") or [])[:25]
+            ],
+            "climate_units": (snap.get("climate_details") or {}).get("units") or [],
+            "fans": snap.get("fan_details") or [],
+            "rooms": rooms_ctx,
+            "open_exterior_doors": util_st.get("open_exterior_doors") or [],
+            "rain_level": util_st.get("rain_level_vi"),
+            "cameras": cameras_ctx,
+            "maintenance_due": [m["name"] for m in (util_st.get("maintenance") or []) if m.get("is_due")],
+            "learned_preferences": learned[:6],
+        }
+
+        res = await self.ai_brain.chat_butler(msg_clean, house_ctx, history=history)
+        reply = str(res.get("reply") or "")
+        # Extra kinship safety check so chat never misgenders configured family members
+        member_records = [
+            {"name": str(m.get("name") or ""), "role": str(m.get("role") or ""), "note": str(m.get("note") or "")}
+            for m in members_ctx
+        ]
+        if self.voice_engine._has_wrong_member_title(reply, member_records):
+            reply = "Dạ em đã kiểm tra tình trạng ngôi nhà theo đúng yêu cầu của gia đình rồi ạ."
+
+        exec_dicts: list[dict[str, Any]] = []
+        actions = res.get("actions") or []
+        if actions:
+            exec_res = await self.action_gateway.execute_plan(actions, mode=self._runtime_mode)
+            exec_dicts = [r.to_dict() for r in exec_res]
+            await self.memory_engine.log_decision(
+                {
+                    "manager": "butler_chat",
+                    "summary": f"Chat: {msg_clean[:80]} → {reply[:120]}",
+                    "risk_level": "low",
+                    "no_action_needed": False,
+                    "actions": [a.entity_id for a in actions],
+                }
+            )
+
+        vision_out: dict[str, Any] | None = None
+        v_cam = res.get("verify_camera")
+        if v_cam and v_cam in cam_map:
+            try:
+                async with self._eval_lock:
+                    vision_out = await self.verify_camera_security(v_cam, trigger_alert=False)
+                v_info = (vision_out or {}).get("vision") or {}
+                cam_lbl = cameras_ctx.get(v_cam, v_cam)
+                reply = (
+                    f"{reply}\n\n[AI Vision — {cam_lbl}]: "
+                    f"{v_info.get('activity') or ''} — {v_info.get('reason') or ''}"
+                ).strip()
+            except Exception as exc:
+                logger.debug("Chat Vision check failed for %s: %s", v_cam, exc)
+
+        return {
+            "reply": reply,
+            "actions": exec_dicts,
+            "vision": vision_out,
+            "provider_used": res.get("provider_used"),
+            "model_used": res.get("model_used"),
+            "latency_ms": res.get("latency_ms", 0),
+            "mode": self._runtime_mode,
+            "error": res.get("error"),
         }
 
     def _schedule_security_light_auto_off(self, entity_id: str, delay_sec: float = 300.0) -> None:
