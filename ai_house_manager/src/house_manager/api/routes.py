@@ -13,6 +13,7 @@ from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from house_manager.engines.butler_utilities import ALL_UTILITY_KEYS
+from house_manager.engines.butler_voice import PREVIEW_SCENARIOS, VOICE_STYLES
 from house_manager.engines.notifier import CAMERA_LABELS, FRIENDLY_OVERRIDES
 from house_manager.engines.policy_engine import ProposedAction
 from house_manager.gui.windows_startup import (
@@ -96,6 +97,16 @@ class TTSTestRequest(BaseModel):
     message: str = "Xin chào cả nhà, Quản gia AI đã kết nối loa phòng khách thành công ạ."
 
 
+class VoiceConfigRequest(BaseModel):
+    use_ai_generation: bool | None = None
+    style: str | None = None
+
+
+class VoicePreviewRequest(BaseModel):
+    scenario: str = "curtain_open"
+    style: str | None = None
+
+
 @router.get("/", response_class=HTMLResponse)
 async def dashboard_ui() -> HTMLResponse:
     web_index = _resolve_web_index()
@@ -133,6 +144,7 @@ async def gui_meta(request: Request) -> dict[str, Any]:
         "autostart": autostart_on,
         "start_minimized": minimized_on,
         "zalo_enabled": sup.notifier.enabled if sup.notifier is not None else False,
+        "butler_voice": sup.voice_engine.get_status() if hasattr(sup, "voice_engine") else {},
         "camera_labels": dyn_cameras,
         "friendly_names": dyn_friendly,
         "members": house_cfg.get("members") or {},
@@ -373,8 +385,71 @@ async def test_zalo(body: ZaloTestRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     if sup.notifier is None:
         raise HTTPException(status_code=503, detail="Notifier chưa được khởi tạo")
-    sent = await sup.notifier.send(title=body.title, message=body.message, force=True)
+    msg = body.message
+    if hasattr(sup, "voice_engine") and body.message == ZaloTestRequest().message:
+        msg = sup.voice_engine.pick_local_variant("zalo_test", body.message)
+    sent = await sup.notifier.send(title=body.title, message=msg, force=True, scenario="zalo_test")
     return {"sent": sent, "service": f"{sup.notifier.domain}.{sup.notifier.service}"}
+
+
+@router.get("/voice/status")
+async def get_voice_status(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return sup.voice_engine.get_status()
+
+
+@router.post("/voice/config")
+async def update_voice_config(body: VoiceConfigRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        st = sup.voice_engine.set_options(
+            use_ai_generation=body.use_ai_generation,
+            style=body.style,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await sup.persist_runtime_override(
+        "butler_voice",
+        {
+            "use_ai_generation": sup.voice_engine.use_ai_generation,
+            "style": sup.voice_engine.style,
+        },
+    )
+    return st
+
+
+@router.post("/voice/preview")
+async def preview_voice(body: VoicePreviewRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    spec = PREVIEW_SCENARIOS.get(body.scenario)
+    if not spec:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Tình huống không hợp lệ: {body.scenario}. Hợp lệ: {sorted(PREVIEW_SCENARIOS.keys())}",
+        )
+    prev_style = sup.voice_engine.style
+    if body.style and body.style in VOICE_STYLES:
+        sup.voice_engine.style = body.style
+    try:
+        generated, meta = await sup.voice_engine.compose(
+            scenario=f"preview_{body.scenario}",
+            base_message=str(spec["base"]),
+            channel=str(spec["channel"]),
+            required_substrings=list(spec.get("required") or []),
+            force_ai=sup.voice_engine.use_ai_generation,
+        )
+    finally:
+        sup.voice_engine.style = prev_style
+    return {
+        "scenario": body.scenario,
+        "label": spec["label"],
+        "channel": spec["channel"],
+        "style": body.style if (body.style in VOICE_STYLES) else prev_style,
+        "base_message": spec["base"],
+        "generated_message": generated,
+        "source": meta.get("source"),
+        "model": meta.get("model"),
+    }
 
 
 @router.get("/utilities/status")
@@ -431,8 +506,11 @@ async def trigger_daily_briefing(body: BriefingTriggerRequest, request: Request)
 @router.post("/utilities/tts/test")
 async def test_google_home_tts(body: TTSTestRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    ok = await sup.utilities.speak_google_home(body.message, force=True)
-    return {"spoken": ok, "message": body.message}
+    msg = body.message
+    if hasattr(sup, "voice_engine") and body.message == TTSTestRequest().message:
+        msg = sup.voice_engine.pick_local_variant("tts_test", body.message)
+    ok = await sup.utilities.speak_google_home(msg, force=True, scenario="tts_test")
+    return {"spoken": ok, "message": msg}
 
 
 # --- Multi-Home Setup, Auto-Discovery & Import/Export APIs ---

@@ -231,6 +231,10 @@ class AIBrain:
     def last_error(self) -> str | None:
         return self._last_error
 
+    @property
+    def has_healthy_provider(self) -> bool:
+        return bool(self._primary_healthy or self._fallback_healthy)
+
     def reset_fallback(self) -> None:
         """Immediately allow retrying the primary provider and clear per-model cooldowns."""
         self._fallback_until = 0.0
@@ -681,6 +685,153 @@ class AIBrain:
                 timeout=self.primary_remote_timeout_sec,
             )
             return content, self.openai_model
+
+        raise RuntimeError(f"Provider không được hỗ trợ: {provider}")
+
+    async def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        temperature: float = 0.78,
+        max_tokens: int = 260,
+        timeout_sec: float = 8.0,
+    ) -> tuple[str, str]:
+        """Generate natural plain-text Vietnamese phrasing via active LLM without tripping watchdog failure counts."""
+        has_backup = bool(self.fallback_provider and self.fallback_provider != self.provider)
+        providers: list[str] = []
+        if self.using_fallback and has_backup:
+            providers.append(self.fallback_provider)
+        else:
+            providers.append(self.provider)
+            if has_backup:
+                providers.append(self.fallback_provider)
+
+        last_exc: Exception | None = None
+        for prov in providers:
+            try:
+                return await self._call_text_provider(
+                    prov,
+                    system_prompt,
+                    user_prompt,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout_sec=timeout_sec,
+                )
+            except Exception as exc:
+                last_exc = exc
+                logger.debug("generate_text on %s failed: %s", prov, exc)
+                continue
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Không có LLM sẵn sàng cho generate_text")
+
+    async def _call_text_provider(
+        self,
+        provider: str,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        temperature: float,
+        max_tokens: int,
+        timeout_sec: float,
+    ) -> tuple[str, str]:
+        p = provider.lower().strip()
+        if p == "ollama":
+            if not self.ollama_base_url:
+                raise RuntimeError("OLLAMA_BASE_URL chưa cấu hình")
+            async with httpx.AsyncClient(timeout=timeout_sec) as client:
+                resp = await client.post(
+                    f"{self.ollama_base_url}/api/chat",
+                    json={
+                        "model": self.ollama_model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "stream": False,
+                        "options": {"temperature": temperature, "num_predict": max_tokens},
+                    },
+                )
+                resp.raise_for_status()
+                text = str((resp.json().get("message") or {}).get("content") or "").strip()
+                return text, self.ollama_model
+
+        if p == "9router":
+            candidates = await self._pick_ninerouter_candidates(kind="text")
+            if not candidates:
+                raise RuntimeError("Không có model 9router sẵn sàng")
+            headers = {"Content-Type": "application/json"}
+            if self.ninerouter_api_key:
+                headers["Authorization"] = f"Bearer {self.ninerouter_api_key}"
+            last_exc: Exception | None = None
+            # Keep voice generation snappy: try at most 2 fast candidates
+            for model in candidates[:2]:
+                payload = {
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "stream": False,
+                }
+                try:
+                    async with httpx.AsyncClient(timeout=timeout_sec) as client:
+                        resp = await client.post(
+                            f"{self.ninerouter_base_url}/chat/completions",
+                            headers=headers,
+                            json=payload,
+                        )
+                        resp.raise_for_status()
+                        text = self._extract_openai_content(resp).strip()
+                        if "</think>" in text:
+                            text = text.split("</think>", 1)[1].strip()
+                        if not text:
+                            raise ValueError("Empty response")
+                        if model in self.ninerouter_text_pool:
+                            self._text_rr_index = (self.ninerouter_text_pool.index(model) + 1) % len(self.ninerouter_text_pool)
+                        else:
+                            self._text_rr_index += 1
+                        return text, model
+                except (httpx.ConnectError, httpx.ConnectTimeout) as conn_exc:
+                    raise conn_exc
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("Không có model 9router khả dụng")
+
+        if p == "openai":
+            if not self.openai_api_key:
+                raise RuntimeError("OPENAI_API_KEY chưa cấu hình")
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.openai_api_key}",
+            }
+            payload = {
+                "model": self.openai_model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": False,
+            }
+            async with httpx.AsyncClient(timeout=timeout_sec) as client:
+                resp = await client.post(
+                    f"{self.openai_base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                )
+                resp.raise_for_status()
+                text = self._extract_openai_content(resp).strip()
+                if "</think>" in text:
+                    text = text.split("</think>", 1)[1].strip()
+                return text, self.openai_model
 
         raise RuntimeError(f"Provider không được hỗ trợ: {provider}")
 

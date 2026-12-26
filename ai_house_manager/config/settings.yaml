@@ -1,6 +1,6 @@
 app:
   name: "AI House Manager"
-  version: "2.0.4"
+  version: "2.1.0"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"
@@ -83,6 +83,13 @@ notifications:
   notify_on_anomaly: true
   notify_on_startup: false
   dedup_sec: 15
+
+butler_voice:
+  enabled: true
+  use_ai_generation: true
+  ai_timeout_sec: 8
+  style: "warm_family"
+  vary_templates: true
 
 security_vision:
   enabled: true

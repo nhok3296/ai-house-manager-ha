@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.0.4"
+    assert addon_cfg["version"] == "2.1.0"
     assert "ollama_vision_model" in addon_cfg["options"]
     assert "ollama_vision_model" in addon_cfg["schema"]
     assert addon_cfg["ingress"] is True
@@ -101,6 +101,8 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
     assert "function parsePowerW(" in html
     assert "if (STATE.polling) return;" in html
     assert "document.hidden" in html
+    assert "btn-voice-preview" in html
+    assert "/voice/preview" in html
     assert "m.can_press === false" in html
     assert "const fallback = provider === 'ollama' ? '' : 'ollama';" not in html
 
@@ -870,3 +872,149 @@ async def test_v204_cover_position_verify_and_vision_only_security_no_text_repea
     finally:
         await sup.stop()
         await sec_mem.close()
+
+
+@pytest.mark.asyncio
+async def test_v210_butler_voice_ai_generation_fact_guard_tts_clean_and_api(tmp_path: Path, monkeypatch) -> None:
+    import datetime
+    from house_manager.engines.butler_voice import ButlerVoiceEngine
+
+    ctx = ContextEngine()
+    ctx.load_all_states(
+        [
+            {"entity_id": "person.nguyen", "state": "home", "attributes": {"friendly_name": "Nguyễn"}},
+            {"entity_id": "weather.home", "state": "cloudy", "attributes": {"temperature": 25, "humidity": 75}},
+        ]
+    )
+
+    class _FakeBrain:
+        has_healthy_provider = True
+
+        def __init__(self, responses: list[str]) -> None:
+            self.responses = list(responses)
+            self.prompts: list[str] = []
+
+        async def generate_text(self, sys_p: str, usr_p: str, **kwargs: Any) -> tuple[str, str]:
+            self.prompts.append(usr_p)
+            return self.responses.pop(0), "kr/claude-haiku-4.5"
+
+    # 1. AI generates varied natural Zalo text while passing recent phrasing to avoid repetition
+    brain = _FakeBrain(
+        [
+            "Dạ sáng nay trời 25 độ dễ chịu lắm ạ, em vừa kéo Rèm phòng Nguyễn mở ra đón nắng rồi nhé!",
+            "Dạ nắng sớm vừa lên, em mở Rèm phòng Nguyễn cho phòng thoáng đãng rồi ạ!",
+        ]
+    )
+    voice = ButlerVoiceEngine(ai_brain=brain, context_engine=ctx, cfg={"enabled": True, "use_ai_generation": True})
+    out1, m1 = await voice.compose(
+        scenario="action_cover_open_cover",
+        base_message="Dạ em vừa mở Rèm phòng Nguyễn rồi ạ.",
+        channel="zalo",
+        required_substrings=["Rèm phòng Nguyễn"],
+        now_dt=datetime.datetime(2026, 12, 26, 8, 0),
+    )
+    out2, m2 = await voice.compose(
+        scenario="action_cover_open_cover",
+        base_message="Dạ em vừa mở Rèm phòng Nguyễn rồi ạ.",
+        channel="zalo",
+        required_substrings=["Rèm phòng Nguyễn"],
+        now_dt=datetime.datetime(2026, 12, 26, 8, 1),
+    )
+    assert m1["source"] == "ai" and m2["source"] == "ai"
+    assert out1 != out2
+    assert "Rèm phòng Nguyễn" in out1 and "Rèm phòng Nguyễn" in out2
+    # Second prompt includes previous output so AI avoids repeating itself
+    assert out1[:40] in brain.prompts[1]
+
+    # 2. Fact validator rejects AI output that drops key numbers or leaks entity_id -> clean fallback!
+    bad_brain = _FakeBrain(
+        [
+            "Dạ pin nhà mình đang tốt lắm ạ!",  # dropped 18.50 and 91%
+            "Dạ em vừa mở cover.rem_nguyen rồi ạ!",  # leaked technical entity_id
+        ]
+    )
+    voice_guard = ButlerVoiceEngine(ai_brain=bad_brain, context_engine=ctx, cfg={"enabled": True, "use_ai_generation": True})
+    base_solar = "Mặt trời thu 18.50 kWh, pin 91%."
+    g1, gm1 = await voice_guard.compose(scenario="solar_summary", base_message=base_solar, channel="zalo")
+    assert gm1["source"] == "template" and g1 == base_solar
+    g2, gm2 = await voice_guard.compose(
+        scenario="curtain",
+        base_message="Dạ em vừa mở Rèm phòng Nguyễn rồi ạ.",
+        channel="zalo",
+        required_substrings=["Rèm phòng Nguyễn"],
+    )
+    assert gm2["source"] == "template" and "cover.rem_nguyen" not in g2
+
+    # 3. TTS channel strips emojis and bullet symbols so Google Home reads smoothly
+    tts_brain = _FakeBrain(["🤖 • Chào buổi sáng cả nhà! Trời 25 độ xê, chúc gia đình ngày mới vui vẻ ạ ☀️"])
+    voice_tts = ButlerVoiceEngine(ai_brain=tts_brain, context_engine=ctx, cfg={"enabled": True, "use_ai_generation": True})
+    tts_out, tts_meta = await voice_tts.compose(
+        scenario="morning_weather",
+        base_message="Chào buổi sáng! 25 độ xê.",
+        channel="tts",
+        required_substrings=["Chào buổi sáng"],
+    )
+    assert tts_meta["source"] == "ai"
+    assert "🤖" not in tts_out and "☀️" not in tts_out and "•" not in tts_out
+    assert "Chào buổi sáng" in tts_out
+
+    # 4. Local template rotation never repeats same index twice in a row
+    picks = [voice.pick_local_variant("fridge_open_zalo", "fallback", mins=2) for _ in range(5)]
+    assert all(picks[i] != picks[i - 1] for i in range(1, len(picks)))
+
+    # 5. API /voice/config persists in SQLite & /voice/preview returns generated output
+    cfg_dir = tmp_path / "cfg_voice"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        src = ADDON_ROOT / "config" / fname
+        (cfg_dir / fname).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+
+    class _DummyHA:
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            return {"entity_id": entity_id, "state": "off", "attributes": {}}
+
+        async def close(self) -> None:
+            pass
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self) -> None:
+            pass
+
+    mem = MemoryEngine(tmp_path / "voice_api.db")
+    await mem.initialize()
+    try:
+        cfg = AppConfig(base_dir=tmp_path)
+        gw = ActionGateway(_DummyHA(), PolicyEngine(cfg.policies), ctx)  # type: ignore[arg-type]
+        notifier = ZaloNotifier(_DummyHA(), enabled=True)  # type: ignore[arg-type]
+        sup = Supervisor(cfg, _DummyHA(), _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem, notifier=notifier)  # type: ignore[arg-type]
+        sup.voice_engine._ai_brain = _FakeBrain(["Dạ nắng sớm dịu quá, em vừa mở Rèm phòng Nguyễn cho phòng sáng sủa rồi ạ!"])
+
+        app = FastAPI()
+        app.include_router(router)
+        app.state.supervisor = sup
+
+        with TestClient(app) as client:
+            r_cfg = client.post("/voice/config", json={"use_ai_generation": True, "style": "cheerful"})
+            assert r_cfg.status_code == 200 and r_cfg.json()["style"] == "cheerful"
+
+            r_prev = client.post("/voice/preview", json={"scenario": "curtain_open", "style": "cheerful"})
+            assert r_prev.status_code == 200
+            body = r_prev.json()
+            assert body["source"] == "ai"
+            assert "Rèm phòng Nguyễn" in body["generated_message"]
+
+        # Verify style persists across restart
+        sup2 = Supervisor(cfg, _DummyHA(), _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem, notifier=notifier)  # type: ignore[arg-type]
+        await sup2.restore_runtime_overrides()
+        assert sup2.voice_engine.style == "cheerful"
+    finally:
+        await mem.close()

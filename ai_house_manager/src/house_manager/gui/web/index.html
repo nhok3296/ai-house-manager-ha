@@ -1520,6 +1520,41 @@
               </div>
               <label class="switch"><input type="checkbox" id="chk-zalo"/><span class="slider"></span></label>
             </div>
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">AI tự sinh ngữ cảnh nói chuyện tự nhiên (Zalo &amp; Loa)</div>
+                <div class="toggle-desc">Dùng AI biến tấu câu nói mềm mại theo khung giờ, thời tiết và tránh lặp khuôn mỗi lần báo cáo</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="chk-voice-ai" checked/><span class="slider"></span></label>
+            </div>
+            <div class="toggle-row" style="flex-direction:column; align-items:stretch; gap:10px;">
+              <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
+                <div>
+                  <div class="toggle-title">Phong cách giao tiếp &amp; Thử câu nói AI</div>
+                  <div class="toggle-desc">Chọn giọng điệu Quản gia rồi bấm thử nhiều lần để xem AI tạo các cách diễn đạt tự nhiên khác nhau</div>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+                  <select class="select" id="sel-voice-style">
+                    <option value="warm_family">Ấm áp gia đình (Mặc định)</option>
+                    <option value="cheerful">Thân thiện, vui vẻ</option>
+                    <option value="concise">Ngắn gọn, tinh tế</option>
+                  </select>
+                  <select class="select" id="sel-voice-scenario">
+                    <option value="curtain_open">Mở rèm buổi sáng (08:00)</option>
+                    <option value="fridge_open">Nhắc đóng cửa tủ lạnh (Zalo)</option>
+                    <option value="morning_weather">Đọc thời tiết sáng trên loa (TTS)</option>
+                    <option value="appliance_on">Báo máy bơm nước đã bật</option>
+                    <option value="solar_summary">Tổng kết điện mặt trời 17:15</option>
+                    <option value="robot_start">Loa báo robot sắp dọn nhà (TTS)</option>
+                    <option value="daily_briefing">Bản tin Quản gia buổi tối (21:30)</option>
+                  </select>
+                  <button class="btn btn-sm btn-purple" id="btn-voice-preview">Thử tạo câu nói AI</button>
+                </div>
+              </div>
+              <div class="result-box" id="voice-preview-box" style="min-height:64px; white-space:pre-line;">
+                Bấm "Thử tạo câu nói AI" nhiều lần để xem Quản gia tự sinh các ngữ cảnh nói chuyện tự nhiên, không bị lặp khuôn.
+              </div>
+            </div>
           </div>
 
           <div class="card">
@@ -1820,6 +1855,41 @@
       } catch (e) {
         showToast('Lỗi đổi Zalo: ' + e.message, 'err');
       }
+    });
+
+    async function saveVoiceConfig() {
+      try {
+        const useAi = $('chk-voice-ai').checked;
+        const style = $('sel-voice-style').value;
+        await api('/voice/config', {
+          method: 'POST',
+          body: JSON.stringify({ use_ai_generation: useAi, style }),
+        });
+        showToast(useAi ? 'Đã cập nhật giọng Quản gia AI tự nhiên' : 'Đã chuyển sang mẫu câu đa biến thể (không gọi AI)', 'ok');
+      } catch (e) {
+        showToast('Lỗi lưu cài đặt giọng nói AI: ' + e.message, 'err');
+      }
+    }
+    $('chk-voice-ai').addEventListener('change', saveVoiceConfig);
+    $('sel-voice-style').addEventListener('change', saveVoiceConfig);
+
+    $('btn-voice-preview').addEventListener('click', async function() {
+      this.disabled = true;
+      $('voice-preview-box').textContent = 'Đang nhờ AI soạn ngữ cảnh nói chuyện tự nhiên...';
+      try {
+        const r = await api('/voice/preview', {
+          method: 'POST',
+          body: JSON.stringify({
+            scenario: $('sel-voice-scenario').value,
+            style: $('sel-voice-style').value,
+          }),
+        });
+        const srcTag = r.source === 'ai' ? `AI (${r.model || 'LLM'})` : 'Mẫu đa biến thể (fallback)';
+        const chTag = r.channel === 'tts' ? '🔊 Loa Google Home' : '💬 Zalo';
+        $('voice-preview-box').textContent = `[${chTag} • ${srcTag}]\n${r.generated_message || r.base_message || ''}`;
+      } catch (e) {
+        $('voice-preview-box').textContent = 'Lỗi tạo câu nói AI: ' + e.message;
+      } finally { this.disabled = false; }
     });
 
     // Logs & Desktop Bridge
@@ -2592,6 +2662,9 @@
         $('chk-autostart').checked = Boolean(STATE.meta.autostart);
         $('chk-minimized').checked = Boolean(STATE.meta.start_minimized);
         $('chk-zalo').checked = Boolean(STATE.meta.zalo_enabled);
+        const bv = STATE.meta.butler_voice || {};
+        if (bv.use_ai_generation !== undefined) $('chk-voice-ai').checked = Boolean(bv.use_ai_generation);
+        if (bv.style) $('sel-voice-style').value = bv.style;
       } catch {}
       buildCameraCards();
       await pollAll(true);

@@ -11,6 +11,7 @@ from house_manager.config import AppConfig
 from house_manager.engines.action_gateway import ActionGateway
 from house_manager.engines.ai_brain import AIBrain
 from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
+from house_manager.engines.butler_voice import ButlerVoiceEngine
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.event_engine import EventEngine, NormalizedEvent
 from house_manager.engines.memory_engine import MemoryEngine
@@ -81,6 +82,14 @@ class Supervisor:
         self._ai_fail_anomaly_logged: bool = False
         # Track background event-batch tasks so critical events never block HA WebSocket reading
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        # Dynamic AI-powered natural conversational voice for Zalo & Google Home TTS
+        self.voice_engine = ButlerVoiceEngine(
+            ai_brain=self.ai_brain,
+            context_engine=self.context_engine,
+            cfg=config.settings.get("butler_voice"),
+        )
+        if self.notifier is not None:
+            self.notifier.attach_voice(self.voice_engine)
         # 14 practical household butler utilities
         self.utilities = ButlerUtilitiesEngine(self, cfg=config.settings.get("butler_utilities"))
 
@@ -168,6 +177,18 @@ class Supervisor:
                 )
                 logger.info("Restored persisted LLM override: %s / %s", prov, model or "auto")
 
+        voice_ov = saved.get("butler_voice")
+        if isinstance(voice_ov, dict):
+            use_ai = voice_ov.get("use_ai_generation")
+            style = voice_ov.get("style")
+            try:
+                self.voice_engine.set_options(
+                    use_ai_generation=use_ai if isinstance(use_ai, bool) else None,
+                    style=str(style) if isinstance(style, str) and style else None,
+                )
+            except ValueError:
+                pass
+
     async def reload_house_config(self, *, sync_feature_toggles_from_settings: bool = False) -> None:
         """Hot-reload settings.yaml, policies.yaml, and house_profile.yaml from CONFIG_DIR without restart."""
         from house_manager.config import load_yaml
@@ -210,6 +231,7 @@ class Supervisor:
             if "dedup_sec" in notif_cfg:
                 self.notifier._dedup_sec = float(notif_cfg["dedup_sec"])
 
+        self.voice_engine.reload_config(self.config.settings.get("butler_voice"))
         self.utilities.reload_config(self.config.settings.get("butler_utilities"))
         await self.utilities.load_persisted_state(
             restore_feature_toggles=not sync_feature_toggles_from_settings
@@ -236,6 +258,7 @@ class Supervisor:
         self.action_gateway.attach_memory(self.memory_engine)
         if self.notifier is not None:
             self.notifier.attach_context(self.context_engine)
+            self.notifier.attach_voice(self.voice_engine)
             self.action_gateway.attach_notifier(self.notifier)
         self.event_engine.on_state_update(self._on_state_changed)
         self.event_engine.on_batch(self._dispatch_event_batch)

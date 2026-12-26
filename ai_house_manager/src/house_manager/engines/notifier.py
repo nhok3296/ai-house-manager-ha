@@ -34,6 +34,7 @@ class ZaloNotifier:
     ) -> None:
         self._ha = ha_client
         self._context: Any = None
+        self._voice: Any = None
         self.enabled = enabled
         self.domain = domain
         self.service = service
@@ -45,6 +46,9 @@ class ZaloNotifier:
 
     def attach_context(self, context_engine: Any) -> None:
         self._context = context_engine
+
+    def attach_voice(self, voice_engine: Any) -> None:
+        self._voice = voice_engine
 
     def resolve_device_name(self, entity_id: str | None) -> str:
         """Convert a technical HA entity_id into a natural Vietnamese device name."""
@@ -77,8 +81,17 @@ class ZaloNotifier:
             return ""
         return text
 
-    async def send(self, title: str, message: str, force: bool = False) -> bool:
-        """Send a natural butler message to Zalo through Home Assistant."""
+    async def send(
+        self,
+        title: str,
+        message: str,
+        force: bool = False,
+        *,
+        scenario: str = "generic",
+        required_substrings: list[str] | None = None,
+        skip_ai_voice: bool = False,
+    ) -> bool:
+        """Send a natural butler message to Zalo through Home Assistant (with optional AI phrasing)."""
         if not self.enabled and not force:
             return False
 
@@ -89,8 +102,20 @@ class ZaloNotifier:
             logger.debug("Skipping duplicate Zalo notification within dedup window.")
             return False
 
+        final_message = message
+        if self._voice is not None and not skip_ai_voice:
+            try:
+                final_message, _ = await self._voice.compose(
+                    scenario=scenario,
+                    base_message=message,
+                    channel="zalo",
+                    required_substrings=required_substrings,
+                )
+            except Exception as exc:
+                logger.debug("ButlerVoiceEngine compose skipped (%s): %s", scenario, exc)
+
         ts_str = datetime.datetime.now().strftime("%H:%M %d/%m")
-        full_msg = f"{message.rstrip()}\n🕒 {ts_str}"
+        full_msg = f"{final_message.rstrip()}\n🕒 {ts_str}"
         try:
             await self._ha.call_service(
                 self.domain,
@@ -157,7 +182,15 @@ class ZaloNotifier:
         lines = [sentence]
         if reason:
             lines.append(f"Lý do: {reason}")
-        return await self.send(title=title, message="\n".join(lines))
+        req = [device_name]
+        if not action_rec.get("verified"):
+            req.append("chưa xác nhận")
+        return await self.send(
+            title=title,
+            message="\n".join(lines),
+            scenario=f"action_{service.replace('.', '_')}",
+            required_substrings=req,
+        )
 
     @staticmethod
     def _format_butler_action(
@@ -236,7 +269,11 @@ class ZaloNotifier:
 
         icon = "🚨" if severity in ("high", "critical") else "ℹ️"
         title = f"{icon} Quản gia lưu ý gia đình" if severity in ("high", "critical") else "ℹ️ Quản gia thông báo"
-        return await self.send(title=title, message=f"Dạ em xin báo tình hình trong nhà:\n{description}")
+        return await self.send(
+            title=title,
+            message=f"Dạ em xin báo tình hình trong nhà:\n{description}",
+            scenario="anomaly",
+        )
 
     async def send_camera_alert_photo(
         self,

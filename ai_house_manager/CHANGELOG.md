@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0 — Ngữ cảnh nói chuyện tự nhiên do AI tạo sinh (Zalo & Loa Google Home)
+- **Bộ tạo sinh giọng nói Quản gia (`ButlerVoiceEngine`) dùng AI theo ngữ cảnh thực tế**:
+  - Tự động biến tấu cách mở đầu, xưng hô và lời dặn dò theo **khung giờ trong ngày** (`sáng sớm`, `buổi sáng`, `buổi trưa`, `buổi chiều`, `buổi tối`, `đêm khuya`), **thời tiết & mùa**, **thành viên đang ở nhà** và **kênh phát** (`Zalo` vs `Loa Google Home TTS` không emoji/ký hiệu).
+  - Ghi nhớ lịch sử 5 câu nói gần nhất của từng tình huống để AI chủ động diễn đạt mới, tránh lặp khuôn cứng nhắc.
+  - Bộ kiểm chứng giữ nguyên 100% số liệu thực tế (`%`, `kWh`, `kW`, `°C`, phút, tên cửa/thiết bị/ngày lễ), cấm lọt mã kỹ thuật (`light.*`, `sensor.*`), và fallback siêu nhanh sang kho mẫu câu đa biến thể nếu AI tạm bận hoặc mất mạng (timeout ngắn `8s` không làm trễ cảnh báo khẩn và không ảnh hưởng watchdog).
+- **3 phong cách giao tiếp & Công cụ thử câu nói ngay trên Web Dashboard**:
+  - Hỗ trợ 3 phong cách: **Ấm áp gia đình** (`warm_family`), **Thân thiện, vui vẻ** (`cheerful`), **Ngắn gọn, tinh tế** (`concise`) — bật/tắt và chọn ngay trong mục **Nhật ký & Cài đặt**, lưu bền qua restart trong SQLite.
+  - Thêm API `GET /voice/status`, `POST /voice/config`, `POST /voice/preview` và nút **Thử tạo câu nói AI** để xem trước ngay nhiều ngữ cảnh nói chuyện cho Zalo và Loa.
+
 ## 2.0.4 — Sửa triệt để xác minh rèm motor, chặn báo động an ninh chữ lặp không ảnh & tối ưu tải HA Ingress
 - **Sửa triệt để lỗi rèm (`cover.*`) hay báo "chưa xác nhận xong trạng thái mới"**:
   - `ActionGateway` tăng thời gian xác minh riêng cho rèm motor lên `25s` (vì nhiều rèm Zigbee/Tuya nhảy thẳng `closed ↔ open` sau 10–22s chạy hành trình mà không qua `opening`/`closing`), đồng thời nhận diện ngay khi `attributes.current_position` dịch chuyển đúng chiều (`±5%`).
