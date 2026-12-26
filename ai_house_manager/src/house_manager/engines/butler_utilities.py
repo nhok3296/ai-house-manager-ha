@@ -45,6 +45,7 @@ ALL_UTILITY_KEYS: tuple[str, ...] = (
     "maintenance_reminders",
     "solar_surplus",
     "google_home_tts",
+    "zalo_mirror_tts",
 )
 
 
@@ -101,6 +102,7 @@ class ButlerUtilitiesEngine:
         self._last_appliance_states: dict[str, str] = {}
         self._last_offgrid_state: str | None = None
         self._last_tts_ts: float = 0.0
+        self._last_mirror_tts_ts: float = 0.0
         self._last_briefing_preview: str = ""
         self._last_solar_summary_preview: str = ""
 
@@ -651,6 +653,78 @@ class ButlerUtilitiesEngine:
             logger.warning("Failed to speak on TTS speaker (%s): %s", speaker_entity, exc)
             return False
 
+    async def speak_zalo_mirror(
+        self,
+        *,
+        title: str,
+        message: str,
+        scenario: str = "generic",
+        now_dt: datetime.datetime | None = None,
+        urgent: bool = False,
+    ) -> bool:
+        """Mirror a Zalo notification onto Google Home speaker when at least one member is home."""
+        if not self.is_enabled("google_home_tts", True) or not self.is_enabled("zalo_mirror_tts", True):
+            return False
+        tts_cfg = self._cfg.get("google_home_tts") or {}
+        tts_entity = str(tts_cfg.get("tts_entity") or "").strip()
+        speaker_entity = str(tts_cfg.get("speaker_entity") or "").strip()
+        if not tts_entity or not speaker_entity:
+            return False
+
+        now_dt = now_dt or datetime.datetime.now()
+        home, _, _ = self._family_members_status(self._sup.context_engine.build_snapshot())
+        if not home:
+            return False
+
+        if not urgent:
+            if not self._in_tts_quiet_allowed_hours(now_dt):
+                return False
+            spk_st = str((self._sup.context_engine.get_state(speaker_entity) or {}).get("state", "")).lower()
+            if spk_st == "playing":
+                return False
+            mirror_cfg = self._cfg.get("zalo_mirror_tts") or {}
+            mirror_cd = float(mirror_cfg.get("mirror_cooldown_sec", 20.0))
+            if (time.time() - self._last_mirror_tts_ts) < mirror_cd:
+                return False
+
+        voice = getattr(self._sup, "voice_engine", None)
+        spoken_message = message
+        if voice is not None:
+            try:
+                spoken_message, _ = await voice.compose(
+                    scenario=f"mirror_{scenario}",
+                    base_message=message,
+                    channel="tts",
+                    now_dt=now_dt,
+                )
+            except Exception as exc:
+                logger.debug("Zalo mirror TTS compose skipped (%s): %s", scenario, exc)
+                spoken_message = voice._sanitize_output(message, "tts")
+
+        if not spoken_message or len(spoken_message.strip()) < 4:
+            return False
+        # Keep speaker announcements pleasant and concise if fallback text was very long
+        if len(spoken_message) > 340:
+            cut = spoken_message[:340].rsplit(".", 1)[0].strip()
+            spoken_message = (cut + ".") if len(cut) >= 40 else spoken_message[:340].strip()
+
+        try:
+            await self._sup.ha_rest.call_service(
+                "tts",
+                "speak",
+                {
+                    "entity_id": tts_entity,
+                    "media_player_entity_id": speaker_entity,
+                    "message": spoken_message,
+                },
+            )
+            self._last_mirror_tts_ts = time.time()
+            logger.info("Mirrored Zalo (%s) to TTS speaker (%s): %s", scenario, speaker_entity, spoken_message)
+            return True
+        except Exception as exc:
+            logger.warning("Failed to mirror Zalo (%s) to TTS speaker (%s): %s", scenario, speaker_entity, exc)
+            return False
+
     # --- Main periodic tick ---
     async def tick(self, now_dt: datetime.datetime | None = None, now_ts: float | None = None) -> dict[str, Any]:
         now_dt = now_dt or datetime.datetime.now()
@@ -683,7 +757,7 @@ class ButlerUtilitiesEngine:
                 triggered["maintenance_alert"] = True
 
         if self.is_enabled("room_away", True):
-            room_res = await self._check_room_away(now_ts)
+            room_res = await self._check_room_away(now_ts, now_dt=now_dt)
             if room_res:
                 triggered["room_away"] = room_res
 
@@ -722,7 +796,7 @@ class ButlerUtilitiesEngine:
                 triggered["robot_vacuum"] = robot_res
 
         if self.is_enabled("pump_heater_notify", True):
-            ph_res = await self._check_monitored_appliances_notify(snapshot)
+            ph_res = await self._check_monitored_appliances_notify(snapshot, now_dt=now_dt)
             if ph_res:
                 triggered["pump_heater_notify"] = ph_res
 
@@ -759,6 +833,8 @@ class ButlerUtilitiesEngine:
                     message=msg,
                     scenario="fridge_open",
                     required_substrings=["tủ lạnh", str(mins)],
+                    mirror_tts=False,
+                    now_dt=now_dt,
                 )
             default_tts = "Chú ý, cửa tủ lạnh đang mở hơn hai phút chưa đóng, mọi người ra đóng cửa tủ lạnh giúp em nhé ạ."
             tts_msg = voice.pick_local_variant("fridge_open_tts", default_tts) if voice else default_tts
@@ -859,6 +935,8 @@ class ButlerUtilitiesEngine:
                 message=msg,
                 scenario=f"rain_doors_{level}",
                 required_substrings=door_names,
+                mirror_tts=False,
+                now_dt=now_dt,
             )
         tts_prefix = "Chú ý, trời đang mưa to gió mạnh!" if level == "heavy" else "Chú ý, trời đang mưa!"
         await self.speak_google_home(
@@ -911,6 +989,7 @@ class ButlerUtilitiesEngine:
                 message="Dạ trước giờ nghỉ đêm em rà soát thấy:\n• " + "\n• ".join(issues) + "\nGia đình kiểm tra đóng khóa cẩn thận rồi ngủ ngon ạ!",
                 scenario="bedtime_doors",
                 required_substrings=req_bed,
+                now_dt=now_dt,
             )
         return True
 
@@ -987,7 +1066,12 @@ class ButlerUtilitiesEngine:
         self._last_solar_summary_preview = text
         return text
 
-    async def send_solar_summary(self, snapshot: dict[str, Any] | None = None, force: bool = False) -> dict[str, Any]:
+    async def send_solar_summary(
+        self,
+        snapshot: dict[str, Any] | None = None,
+        force: bool = False,
+        now_dt: datetime.datetime | None = None,
+    ) -> dict[str, Any]:
         text = self.build_solar_summary_text(snapshot)
         sent = False
         if self._sup.notifier is not None:
@@ -996,6 +1080,7 @@ class ButlerUtilitiesEngine:
                 message=text,
                 force=force,
                 scenario="solar_summary",
+                now_dt=now_dt,
             )
         return {"sent": sent, "message": text}
 
@@ -1017,7 +1102,7 @@ class ButlerUtilitiesEngine:
             return False
 
         self._last_solar_summary_date = today
-        res = await self.send_solar_summary(snapshot, force=False)
+        res = await self.send_solar_summary(snapshot, force=False, now_dt=now_dt)
         return bool(res.get("sent"))
 
     # --- 2b. Daily 21:30 Evening Briefing ---
@@ -1077,7 +1162,12 @@ class ButlerUtilitiesEngine:
         self._last_briefing_preview = text
         return text
 
-    async def send_daily_briefing(self, snapshot: dict[str, Any] | None = None, force: bool = False) -> dict[str, Any]:
+    async def send_daily_briefing(
+        self,
+        snapshot: dict[str, Any] | None = None,
+        force: bool = False,
+        now_dt: datetime.datetime | None = None,
+    ) -> dict[str, Any]:
         text = self.build_daily_briefing_text(snapshot)
         sent = False
         if self._sup.notifier is not None:
@@ -1086,6 +1176,7 @@ class ButlerUtilitiesEngine:
                 message=text,
                 force=force,
                 scenario="daily_briefing",
+                now_dt=now_dt,
             )
         return {"sent": sent, "message": text}
 
@@ -1104,7 +1195,7 @@ class ButlerUtilitiesEngine:
             return False
 
         self._last_daily_briefing_date = today
-        res = await self.send_daily_briefing(snapshot, force=False)
+        res = await self.send_daily_briefing(snapshot, force=False, now_dt=now_dt)
         return bool(res.get("sent"))
 
     # --- 3. Maintenance Reminders (dynamic list from house_profile) ---
@@ -1191,11 +1282,16 @@ class ButlerUtilitiesEngine:
                 message="Dạ em điểm qua sổ bảo trì thấy có hạng mục đã đến hạn ạ:\n" + "\n".join(lines),
                 scenario="maintenance",
                 required_substrings=[m["name"] for m in due],
+                now_dt=now_dt,
             )
         return True
 
     # --- 4a. Per-Room Away Auto-Off ---
-    async def _check_room_away(self, now_ts: float) -> dict[str, list[str]]:
+    async def _check_room_away(
+        self,
+        now_ts: float,
+        now_dt: datetime.datetime | None = None,
+    ) -> dict[str, list[str]]:
         cfg = self._cfg.get("room_away") or {}
         delay_sec = float(cfg.get("confirm_away_minutes", 15)) * 60.0
         auto_off = bool(cfg.get("auto_turn_off", True))
@@ -1283,6 +1379,7 @@ class ButlerUtilitiesEngine:
                         ),
                         scenario="room_away",
                         required_substrings=[room["name"], *names],
+                        now_dt=now_dt,
                     )
                 results_by_room[rid] = turned_off
             else:
@@ -1293,6 +1390,7 @@ class ButlerUtilitiesEngine:
                         message=f"Dạ chủ {room['name']} đã vắng nhà hơn {mins} phút mà em thấy vẫn đang bật: {', '.join(names)}. Gia đình kiểm tra giúp em nhé ạ!",
                         scenario="room_away_warn",
                         required_substrings=[room["name"], *names],
+                        now_dt=now_dt,
                     )
                 results_by_room[rid] = active_eids
 
@@ -1398,6 +1496,7 @@ class ButlerUtilitiesEngine:
                 message="Dạ em thấy cả nhà đều đã ra ngoài hơn 15 phút.\n• " + "\n• ".join(notes),
                 scenario="away_mode",
                 required_substrings=list(open_doors) + list(guest_rooms),
+                mirror_tts=False,
             )
         return {"turned_off": turned_off, "open_doors": open_doors, "unlocked": unlocked, "guest_rooms": guest_rooms}
 
@@ -1450,6 +1549,7 @@ class ButlerUtilitiesEngine:
                         ),
                         scenario="solar_surplus",
                         required_substrings=[ev_name] if ev_name else None,
+                        now_dt=now_dt,
                     )
                 return True
         else:
@@ -1517,6 +1617,7 @@ class ButlerUtilitiesEngine:
                         message=msg,
                         scenario="battery_full",
                         required_substrings=[soc_txt],
+                        now_dt=now_dt,
                     )
         elif soc <= full_reset_soc and self._bat_full_latched:
             self._bat_full_latched = False
@@ -1543,6 +1644,8 @@ class ButlerUtilitiesEngine:
                         message=msg,
                         scenario="battery_low",
                         required_substrings=[soc_txt],
+                        mirror_tts=not offgrid_on,
+                        now_dt=now_dt,
                     )
                 if offgrid_on:
                     await self.speak_google_home(
@@ -1570,6 +1673,8 @@ class ButlerUtilitiesEngine:
                         ),
                         scenario="battery_critical",
                         required_substrings=[soc_txt],
+                        mirror_tts=False,
+                        now_dt=now_dt,
                     )
                 await self.speak_google_home(
                     f"Chú ý, pin lưu trữ chỉ còn {int(round(soc))} phần trăm, mọi người vui lòng hạn chế thiết bị công suất lớn để bảo vệ pin ạ.",
@@ -1609,6 +1714,8 @@ class ButlerUtilitiesEngine:
                         ),
                         scenario="battery_evening",
                         required_substrings=[soc_txt],
+                        mirror_tts=False,
+                        now_dt=now_dt,
                     )
                 await self.speak_google_home(
                     "Thông báo. Pin lưu trữ không đủ dùng cho buổi tối. Đề nghị mọi người hạn chế sử dụng các thiết bị điện công suất lớn để tránh phát sinh tiền điện ạ.",
@@ -1631,6 +1738,7 @@ class ButlerUtilitiesEngine:
                         ),
                         scenario="battery_evening_fast_drop",
                         required_substrings=[soc_txt],
+                        now_dt=now_dt,
                     )
 
         if dirty:
@@ -1840,6 +1948,8 @@ class ButlerUtilitiesEngine:
                                         message=f"Dạ ngày mai là {event_msg} ạ!",
                                         scenario="holiday",
                                         required_substrings=[event_msg],
+                                        mirror_tts=False,
+                                        now_dt=now_dt,
                                     )
                                 await self.speak_google_home(
                                     f"Thông báo, mai là {event_msg.replace('/', ' tháng ')}!",
@@ -1894,6 +2004,8 @@ class ButlerUtilitiesEngine:
                         message=zalo_msg,
                         scenario="medicine",
                         required_substrings=["uống thuốc"] if "uống thuốc" in zalo_msg.lower() else None,
+                        mirror_tts=False,
+                        now_dt=now_dt,
                     )
                 fired.append("medicine_zalo")
 
@@ -2005,6 +2117,8 @@ class ButlerUtilitiesEngine:
                             message=st_zalo,
                             scenario="robot_start",
                             required_substrings=["robot"],
+                            mirror_tts=False,
+                            now_dt=now_dt,
                         )
                     fired.append("robot_started")
 
@@ -2030,6 +2144,8 @@ class ButlerUtilitiesEngine:
                     message=dn_zalo,
                     scenario="robot_done",
                     required_substrings=["robot"],
+                    mirror_tts=False,
+                    now_dt=now_dt,
                 )
             fired.append("robot_finished")
 
@@ -2053,7 +2169,11 @@ class ButlerUtilitiesEngine:
         return fired
 
     # --- 11. Monitored Appliances ON Notifications (dynamic list: pump, water heater, etc.) ---
-    async def _check_monitored_appliances_notify(self, snapshot: dict[str, Any]) -> list[str]:
+    async def _check_monitored_appliances_notify(
+        self,
+        snapshot: dict[str, Any],
+        now_dt: datetime.datetime | None = None,
+    ) -> list[str]:
         appliances = self._routines_cfg().get("monitored_appliances") or []
         if not appliances:
             return []
@@ -2091,6 +2211,7 @@ class ButlerUtilitiesEngine:
                         message=f"Dạ {name} vừa được bật{energy_note}.{safety_note}",
                         scenario=f"appliance_on_{app.get('key') or eid}",
                         required_substrings=req_app,
+                        now_dt=now_dt,
                     )
                 fired.append(str(app.get("key") or eid))
 

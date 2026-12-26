@@ -35,6 +35,7 @@ class ZaloNotifier:
         self._ha = ha_client
         self._context: Any = None
         self._voice: Any = None
+        self._tts_mirror_cb: Any = None
         self.enabled = enabled
         self.domain = domain
         self.service = service
@@ -49,6 +50,9 @@ class ZaloNotifier:
 
     def attach_voice(self, voice_engine: Any) -> None:
         self._voice = voice_engine
+
+    def attach_tts_mirror(self, callback: Any) -> None:
+        self._tts_mirror_cb = callback
 
     def resolve_device_name(self, entity_id: str | None) -> str:
         """Convert a technical HA entity_id into a natural Vietnamese device name."""
@@ -90,8 +94,11 @@ class ZaloNotifier:
         scenario: str = "generic",
         required_substrings: list[str] | None = None,
         skip_ai_voice: bool = False,
+        mirror_tts: bool = True,
+        urgent_tts: bool = False,
+        now_dt: datetime.datetime | None = None,
     ) -> bool:
-        """Send a natural butler message to Zalo through Home Assistant (with optional AI phrasing)."""
+        """Send a natural butler message to Zalo through Home Assistant (with AI phrasing & optional speaker mirror)."""
         if not self.enabled and not force:
             return False
 
@@ -110,11 +117,12 @@ class ZaloNotifier:
                     base_message=message,
                     channel="zalo",
                     required_substrings=required_substrings,
+                    now_dt=now_dt,
                 )
             except Exception as exc:
                 logger.debug("ButlerVoiceEngine compose skipped (%s): %s", scenario, exc)
 
-        ts_str = datetime.datetime.now().strftime("%H:%M %d/%m")
+        ts_str = (now_dt or datetime.datetime.now()).strftime("%H:%M %d/%m")
         full_msg = f"{final_message.rstrip()}\n🕒 {ts_str}"
         try:
             await self._ha.call_service(
@@ -124,10 +132,23 @@ class ZaloNotifier:
             )
             self._last_sent[fingerprint] = now
             logger.info("Sent Zalo notification: %s", title)
-            return True
         except Exception as exc:
             logger.warning("Failed to send Zalo notification (%s): %s", title, exc)
             return False
+
+        # Mirror to smart speaker when someone is at home (non-blocking error isolation)
+        if mirror_tts and self._tts_mirror_cb is not None:
+            try:
+                await self._tts_mirror_cb(
+                    title=title,
+                    message=final_message,
+                    scenario=scenario,
+                    now_dt=now_dt,
+                    urgent=urgent_tts,
+                )
+            except Exception as exc:
+                logger.debug("Zalo->TTS speaker mirror skipped (%s): %s", scenario, exc)
+        return True
 
     async def report_action(self, action_rec: dict[str, Any]) -> bool:
         """Report an executed household action in warm, natural Vietnamese butler tone."""
@@ -304,7 +325,22 @@ class ZaloNotifier:
                 {"photo": photo_path, "caption": full_caption},
             )
             logger.info("Sent Zalo security photo for %s", camera_entity_id)
+            if self._tts_mirror_cb is not None:
+                try:
+                    await self._tts_mirror_cb(
+                        title=f"Cảnh báo an ninh {area_name}",
+                        message=caption,
+                        scenario="security_intruder",
+                        urgent=True,
+                    )
+                except Exception as exc:
+                    logger.debug("Security photo TTS mirror skipped: %s", exc)
             return True
         except Exception as exc:
             logger.warning("send_camera_alert_photo failed (%s), falling back to text: %s", camera_entity_id, exc)
-            return await self.send(title=f"🚨 Quản gia báo động — {area_name}", message=caption)
+            return await self.send(
+                title=f"🚨 Quản gia báo động — {area_name}",
+                message=caption,
+                scenario="security_intruder",
+                urgent_tts=True,
+            )

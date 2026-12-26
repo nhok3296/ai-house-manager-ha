@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.0 — Tự động phát lại tin nhắn Zalo ra loa Google Home khi có người ở nhà
+- **Tiện ích mới `zalo_mirror_tts` (công tắc bật/tắt ngay trên tab Tiện ích Quản gia)**:
+  - Khi có ít nhất 1 thành viên đang ở nhà, các tin nhắn Quản gia gửi lên Zalo (mở/đóng rèm, điều chỉnh thiết bị, bật máy bơm/bình nóng lạnh, tổng kết điện mặt trời 17:15, bản tin tối 21:30, pin đầy, nhắc bảo trì, báo động an ninh AI Vision...) sẽ được **tự động diễn đạt lại thành câu nói tự nhiên và đọc ra loa Google Home**.
+  - Tự động quy đổi mượt các đơn vị sang tiếng Việt nói (`kWh → ki lô oát giờ`, `kW → ki lô oát`, `°C → độ xê`, `% → phần trăm`, bỏ emoji/gạch đầu dòng).
+  - Thông minh & không làm phiền: im lặng hoàn toàn khi **không có ai ở nhà**, tôn trọng khung giờ yên tĩnh (`06:15–22:30`, chỉ ngoại lệ khi AI Vision xác nhận người xâm nhập ban đêm), né lúc loa đang phát nhạc (`playing`), và **chống đọc trùng** trên các tiện ích vốn đã có lời đọc loa riêng (tủ lạnh, cửa mưa, pin yếu/cạn, ngày lễ, robot hút bụi).
+
 ## 2.1.0 — Ngữ cảnh nói chuyện tự nhiên do AI tạo sinh (Zalo & Loa Google Home)
 - **Bộ tạo sinh giọng nói Quản gia (`ButlerVoiceEngine`) dùng AI theo ngữ cảnh thực tế**:
   - Tự động biến tấu cách mở đầu, xưng hô và lời dặn dò theo **khung giờ trong ngày** (`sáng sớm`, `buổi sáng`, `buổi trưa`, `buổi chiều`, `buổi tối`, `đêm khuya`), **thời tiết & mùa**, **thành viên đang ở nhà** và **kênh phát** (`Zalo` vs `Loa Google Home TTS` không emoji/ký hiệu).

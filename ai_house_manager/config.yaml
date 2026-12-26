@@ -1,7 +1,7 @@
 name: "AI House Manager (Quản gia AI)"
-version: "2.1.0"
+version: "2.2.0"
 slug: "ai_house_manager"
-description: "Quản gia AI 24/7 đa nhà cho Home Assistant: tự sinh ngữ cảnh nói chuyện tự nhiên (Zalo & Loa), Auto-Discovery, 14 tiện ích tự động, AI Vision camera & chế độ Có khách từng phòng"
+description: "Quản gia AI 24/7 đa nhà cho Home Assistant: tự sinh ngữ cảnh nói chuyện tự nhiên, phát lại tin Zalo ra loa khi có người ở nhà, Auto-Discovery, 15 tiện ích tự động & AI Vision camera"
 url: "https://github.com/nhok3296/ai-house-manager-ha"
 arch:
   - aarch64

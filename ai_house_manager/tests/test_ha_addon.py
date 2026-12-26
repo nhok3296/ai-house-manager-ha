@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.1.0"
+    assert addon_cfg["version"] == "2.2.0"
     assert "ollama_vision_model" in addon_cfg["options"]
     assert "ollama_vision_model" in addon_cfg["schema"]
     assert addon_cfg["ingress"] is True
@@ -1017,4 +1017,129 @@ async def test_v210_butler_voice_ai_generation_fact_guard_tts_clean_and_api(tmp_
         await sup2.restore_runtime_overrides()
         assert sup2.voice_engine.style == "cheerful"
     finally:
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_v220_zalo_mirrors_to_google_home_when_member_home_and_no_double_speak(tmp_path: Path, monkeypatch) -> None:
+    import datetime
+
+    cfg_dir = tmp_path / "cfg_mirror"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        src = ADDON_ROOT / "config" / fname
+        (cfg_dir / fname).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+
+    cfg = AppConfig(base_dir=tmp_path)
+    cfg.house_profile["house"]["members"] = {"person.nguyen": "Nguyễn"}
+    cfg.settings["butler_utilities"]["google_home_tts"] = {
+        "enabled": True,
+        "tts_entity": "tts.google_vi_com_vn",
+        "speaker_entity": "media_player.google_home",
+        "start_time": "06:15",
+        "end_time": "22:30",
+    }
+    cfg.settings["butler_utilities"]["zalo_mirror_tts"] = {
+        "enabled": True,
+        "mirror_cooldown_sec": 0,
+    }
+
+    class _MirrorHA:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.calls.append((domain, service, dict(data or {})))
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            return {"entity_id": entity_id, "state": "off", "attributes": {}}
+
+        async def close(self) -> None:
+            pass
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self) -> None:
+            pass
+
+    ha = _MirrorHA()
+    ctx = ContextEngine(house_profile=cfg.house_profile)
+    ctx.load_all_states(
+        [
+            {"entity_id": "person.nguyen", "state": "home", "attributes": {"friendly_name": "Nguyễn"}},
+            {"entity_id": "media_player.google_home", "state": "idle", "attributes": {}},
+        ]
+    )
+    gw = ActionGateway(ha, PolicyEngine(cfg.policies), ctx)  # type: ignore[arg-type]
+    mem = MemoryEngine(tmp_path / "mirror.db")
+    await mem.initialize()
+    notifier = ZaloNotifier(ha, enabled=True, dedup_sec=0)  # type: ignore[arg-type]
+    notifier.attach_context(ctx)
+    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem, notifier=notifier)  # type: ignore[arg-type]
+
+    try:
+        dt_day = datetime.datetime(2026, 12, 26, 9, 0)
+        dt_night = datetime.datetime(2026, 12, 26, 23, 30)
+
+        # 1. Someone home during daytime -> Zalo message mirrors to Google Home with natural spoken units
+        ha.calls.clear()
+        await notifier.send(
+            title="💧 Máy bơm nước đã bật",
+            message="Dạ máy bơm nước vừa bật (PV 1.85 kW, pin 82%).",
+            scenario="appliance_on",
+            now_dt=dt_day,
+        )
+        tts_calls = [p for d, s, p in ha.calls if d == "tts" and s == "speak"]
+        assert len(tts_calls) == 1
+        spoken = tts_calls[0]["message"]
+        assert "ki lô oát" in spoken and "phần trăm" in spoken and "💧" not in spoken
+
+        # 2. Quiet night hours (23:30) -> non-urgent Zalo does NOT speak on speaker
+        ha.calls.clear()
+        await notifier.send(
+            title="💡 Quản gia báo cáo",
+            message="Dạ em vừa tắt đèn hành lang rồi ạ.",
+            scenario="action_light_turn_off",
+            now_dt=dt_night,
+        )
+        assert len([p for d, s, p in ha.calls if d == "tts"]) == 0
+
+        # 3. Urgent security intruder alert DOES speak on speaker even at night while family is home
+        ha.calls.clear()
+        await notifier.send_camera_alert_photo(
+            "camera.truoc_cong",
+            "truoc_cong",
+            "Phát hiện người khả nghi trước cổng",
+            existing_photo_path="/config/www/ai_security_truoc_cong.jpg",
+            camera_label="Trước cổng",
+        )
+        assert len([p for d, s, p in ha.calls if d == "tts" and s == "speak"]) == 1
+
+        # 4. Speaker currently playing music -> skip non-urgent mirror
+        await ctx.update_state("media_player.google_home", {"entity_id": "media_player.google_home", "state": "playing", "attributes": {}})
+        ha.calls.clear()
+        await notifier.send(title="☀️ Tổng kết", message="Mặt trời thu 18.5 kWh.", scenario="solar_summary", now_dt=dt_day)
+        assert len([p for d, s, p in ha.calls if d == "tts"]) == 0
+        await ctx.update_state("media_player.google_home", {"entity_id": "media_player.google_home", "state": "idle", "attributes": {}})
+
+        # 5. Nobody home -> NEVER mirrors to speaker
+        await ctx.update_state("person.nguyen", {"entity_id": "person.nguyen", "state": "not_home", "attributes": {"friendly_name": "Nguyễn"}})
+        ha.calls.clear()
+        await notifier.send(title="💧 Máy bơm", message="Dạ máy bơm vừa bật ạ.", scenario="appliance_on", now_dt=dt_day)
+        assert len([p for d, s, p in ha.calls if d == "tts"]) == 0
+
+        # 6. Toggle zalo_mirror_tts OFF -> stops mirroring even when home
+        await ctx.update_state("person.nguyen", {"entity_id": "person.nguyen", "state": "home", "attributes": {"friendly_name": "Nguyễn"}})
+        sup.utilities.set_feature_enabled("zalo_mirror_tts", False)
+        ha.calls.clear()
+        await notifier.send(title="💧 Máy bơm", message="Dạ máy bơm vừa bật ạ.", scenario="appliance_on", now_dt=dt_day)
+        assert len([p for d, s, p in ha.calls if d == "tts"]) == 0
+    finally:
+        await sup.stop()
         await mem.close()

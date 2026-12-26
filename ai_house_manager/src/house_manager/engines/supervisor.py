@@ -90,8 +90,10 @@ class Supervisor:
         )
         if self.notifier is not None:
             self.notifier.attach_voice(self.voice_engine)
-        # 14 practical household butler utilities
+        # 15 practical household butler utilities
         self.utilities = ButlerUtilitiesEngine(self, cfg=config.settings.get("butler_utilities"))
+        if self.notifier is not None:
+            self.notifier.attach_tts_mirror(self.utilities.speak_zalo_mirror)
 
     @property
     def current_mode(self) -> str:
@@ -259,6 +261,7 @@ class Supervisor:
         if self.notifier is not None:
             self.notifier.attach_context(self.context_engine)
             self.notifier.attach_voice(self.voice_engine)
+            self.notifier.attach_tts_mirror(self.utilities.speak_zalo_mirror)
             self.action_gateway.attach_notifier(self.notifier)
         self.event_engine.on_state_update(self._on_state_changed)
         self.event_engine.on_batch(self._dispatch_event_batch)

@@ -276,14 +276,25 @@ class ButlerVoiceEngine:
         text = re.sub(r"^(?:tin nhắn|nội dung|quản gia|trả lời)\s*:\s*", "", text, flags=re.IGNORECASE).strip()
 
         if channel == "tts":
+            # Remove trailing Zalo clock footer if present (e.g. "🕒 08:00 26/12")
+            text = re.sub(r"\n?🕒\s*\d{1,2}:\d{2}(?:\s+\d{1,2}/\d{1,2})?\s*$", "", text).strip()
+            # Convert technical units & decimals into natural spoken Vietnamese for Google Home TTS
+            text = re.sub(r"(\d+)\.(\d+)", r"\1 phẩy \2", text)
+            text = re.sub(r"\s*kWh\b", " ki lô oát giờ", text, flags=re.IGNORECASE)
+            text = re.sub(r"\s*kW\b", " ki lô oát", text, flags=re.IGNORECASE)
+            text = re.sub(r"(\d)\s*W\b", r"\1 oát", text)
+            text = re.sub(r"\s*°C\b", " độ xê", text, flags=re.IGNORECASE)
+            text = re.sub(r"\s*%", " phần trăm", text)
+            text = re.sub(r"\bPV\b", "điện mặt trời", text)
             # Strip emojis, markdown & bullet glyphs so Google Home TTS speaks smoothly
-            text = re.sub(r"[*_`#~•▪●◆▶►➤→←—–|]", " ", text)
+            text = re.sub(r"[*_`#~•▪●◆▶►➤→←—–|()]", " ", text)
             text = re.sub(
-                r"[\U0001F300-\U0001FAFF\u2600-\u27BF]+",
+                r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]+",
                 "",
                 text,
             )
             text = re.sub(r"\s*\n+\s*", ". ", text)
+            text = re.sub(r"\.\s*\.", ".", text)
             text = re.sub(r"\s{2,}", " ", text).strip()
         return text
 
@@ -346,8 +357,9 @@ class ButlerVoiceEngine:
         )
         if not can_call_ai:
             self._stats["template_fallback"] += 1
-            self._remember(scenario, base)
-            return base, {"source": "template", "model": None}
+            fallback_out = self._sanitize_output(base, channel) if channel == "tts" else base
+            self._remember(scenario, fallback_out)
+            return fallback_out, {"source": "template", "model": None}
 
         style_prompt = VOICE_STYLES.get(self.style, VOICE_STYLES["warm_family"])["prompt"]
         ctx = self._gather_live_context(now_dt)
@@ -421,5 +433,6 @@ class ButlerVoiceEngine:
             logger.debug("AI voice generation failed for %s (%s); falling back to template.", scenario, exc)
 
         self._stats["template_fallback"] += 1
-        self._remember(scenario, base)
-        return base, {"source": "template", "model": None}
+        fallback_out = self._sanitize_output(base, channel) if channel == "tts" else base
+        self._remember(scenario, fallback_out)
+        return fallback_out, {"source": "template", "model": None}
