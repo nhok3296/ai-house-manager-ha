@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.1 — Chặn tuyệt đối entity ảo do AI tự bịa (hallucination)
+- **Khóa cứng kiểm tra entity tồn tại trong `PolicyEngine` & `ActionGateway`**:
+  - Mọi lệnh điều khiển thiết bị đều phải khớp với `known_entity_ids` có thật trên Home Assistant (`climate_details.units`, `fan_details`, `ContextEngine`).
+  - Chặn ngay lập tức các entity không tồn tại do AI tự bịa (như `climate.daikin_ac_bep`) trước khi gọi HA và không gửi thông báo giả lên Zalo.
+  - Làm rõ hướng dẫn tăng/giảm setpoint tiết kiệm điện trong `HomeManager`.
+
 ## 2.2.0 — Tự động phát lại tin nhắn Zalo ra loa Google Home khi có người ở nhà
 - **Tiện ích mới `zalo_mirror_tts` (công tắc bật/tắt ngay trên tab Tiện ích Quản gia)**:
   - Khi có ít nhất 1 thành viên đang ở nhà, các tin nhắn Quản gia gửi lên Zalo (mở/đóng rèm, điều chỉnh thiết bị, bật máy bơm/bình nóng lạnh, tổng kết điện mặt trời 17:15, bản tin tối 21:30, pin đầy, nhắc bảo trì, báo động an ninh AI Vision...) sẽ được **tự động diễn đạt lại thành câu nói tự nhiên và đọc ra loa Google Home**.

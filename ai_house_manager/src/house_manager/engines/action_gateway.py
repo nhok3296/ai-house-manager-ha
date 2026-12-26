@@ -166,6 +166,9 @@ class ActionGateway:
         context_overrides: dict[str, Any] | None = None,
     ) -> list[ActionExecutionResult]:
         snapshot = self._context.build_snapshot()
+        all_states = self._context.get_all_states()
+        if all_states:
+            snapshot["known_entity_ids"] = set(all_states.keys())
         if context_overrides:
             snapshot.update(context_overrides)
         decisions = self._policy.validate_plan(actions, mode=mode, context_snapshot=snapshot)

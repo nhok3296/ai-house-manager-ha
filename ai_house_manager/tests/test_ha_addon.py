@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.2.0"
+    assert addon_cfg["version"] == "2.2.1"
     assert "ollama_vision_model" in addon_cfg["options"]
     assert "ollama_vision_model" in addon_cfg["schema"]
     assert addon_cfg["ingress"] is True
@@ -1143,3 +1143,53 @@ async def test_v220_zalo_mirrors_to_google_home_when_member_home_and_no_double_s
     finally:
         await sup.stop()
         await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_v221_policy_and_gateway_block_hallucinated_nonexistent_entities() -> None:
+    from house_manager.engines.policy_engine import ProposedAction
+
+    policies = load_yaml(ADDON_ROOT / "config" / "policies.yaml")
+
+    class _StrictHA:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.calls.append((domain, service, dict(data or {})))
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            return {"entity_id": entity_id, "state": "cool", "attributes": {"temperature": 26.0}}
+
+    ha = _StrictHA()
+    ctx = ContextEngine()
+    ctx.load_all_states(
+        [
+            {"entity_id": "climate.gssmartac_cdb4", "state": "cool", "attributes": {"temperature": 26.0, "friendly_name": "Điều hòa phòng Nguyễn"}},
+            {"entity_id": "fan.kitchen_fan", "state": "on", "attributes": {"percentage": 33}},
+        ]
+    )
+    gw = ActionGateway(ha, PolicyEngine(policies), ctx)  # type: ignore[arg-type]
+    notifier = ZaloNotifier(ha, enabled=True)  # type: ignore[arg-type]
+    notifier.attach_context(ctx)
+    gw.attach_notifier(notifier)
+
+    # Hallucinated AC entity (e.g. climate.daikin_ac_bep) MUST be blocked with ZERO HA calls & ZERO Zalo spam!
+    res = await gw.execute_plan(
+        [
+            ProposedAction(
+                domain="climate",
+                service="set_temperature",
+                entity_id="climate.daikin_ac_bep",
+                data={"temperature": 25.0},
+                reason="Tình trạng mát/lạnh...",
+                manager="home_manager",
+            )
+        ],
+        mode="full_auto",
+    )
+    assert res[0].allowed is False
+    assert res[0].executed is False
+    assert "không tồn tại" in res[0].policy_reason.lower()
+    assert len(ha.calls) == 0

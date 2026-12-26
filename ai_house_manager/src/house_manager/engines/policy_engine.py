@@ -124,6 +124,17 @@ class PolicyEngine:
                 action,
             )
 
+        # 2b. Hard entity-existence guard: block hallucinated entities that do NOT exist in Home Assistant
+        if context_snapshot and entity_id and domain not in ("notify", "zalo_bot", "tts"):
+            known_ids = context_snapshot.get("known_entity_ids")
+            if isinstance(known_ids, (set, list, tuple)) and len(known_ids) > 0:
+                if entity_id not in known_ids:
+                    return PolicyDecision(
+                        False,
+                        f"Từ chối lệnh vì thiết bị không tồn tại trên Home Assistant: {entity_id}",
+                        action,
+                    )
+
         # 3. Whitelist check for switch / script / notify
         approved = self._policies.get("approved_entities", {})
         if domain == "switch":
@@ -141,12 +152,18 @@ class PolicyEngine:
                 action,
             )
 
-        # 3a. Hard power-state guard BEFORE idempotency: never adjust setpoint/speed on OFF AC or OFF fan
+        # 3a. Hard power-state guard BEFORE idempotency: never adjust setpoint/speed on OFF or unknown AC/fan
         if context_snapshot and entity_id:
-            if domain == "climate" and service == "set_temperature":
+            if domain == "climate" and service in ("set_temperature", "set_hvac_mode"):
                 units = (context_snapshot.get("climate_details") or {}).get("units") or []
                 cur_unit = next((u for u in units if u.get("entity_id") == entity_id), None)
-                if cur_unit and str(cur_unit.get("hvac_mode", "")).lower() in ("off", "unavailable", "unknown"):
+                if cur_unit is None and len(units) > 0:
+                    return PolicyDecision(
+                        False,
+                        f"Từ chối lệnh vì điều hòa không tồn tại trong hệ thống: {entity_id}",
+                        action,
+                    )
+                if cur_unit and service == "set_temperature" and str(cur_unit.get("hvac_mode", "")).lower() in ("off", "unavailable", "unknown"):
                     return PolicyDecision(
                         False,
                         f"Từ chối chỉnh nhiệt độ vì điều hòa {entity_id} đang tắt ({cur_unit.get('hvac_mode')})",
@@ -155,6 +172,12 @@ class PolicyEngine:
             if domain == "fan" and service == "set_percentage":
                 fans = context_snapshot.get("fan_details") or []
                 cur_fan = next((f for f in fans if f.get("entity_id") == entity_id), None)
+                if cur_fan is None and len(fans) > 0:
+                    return PolicyDecision(
+                        False,
+                        f"Từ chối lệnh vì quạt không tồn tại trong hệ thống: {entity_id}",
+                        action,
+                    )
                 if cur_fan and str(cur_fan.get("state", "")).lower() != "on":
                     return PolicyDecision(
                         False,
