@@ -38,13 +38,14 @@ class EnvSettings(BaseSettings):
     ninerouter_model: str = Field(default="", alias="NINEROUTER_MODEL")
     ninerouter_vision_model: str = Field(default="", alias="NINEROUTER_VISION_MODEL")
 
+    ai_proxy_base_url: str = Field(default="http://homeassistant.local:1236/v1", alias="AI_PROXY_BASE_URL")
+    ai_proxy_api_key: str = Field(default="", alias="AI_PROXY_API_KEY")
+    ai_proxy_model: str = Field(default="auto-ai", alias="AI_PROXY_MODEL")
+    ai_proxy_vision_model: str = Field(default="auto-vision", alias="AI_PROXY_VISION_MODEL")
+
     ollama_base_url: str = Field(default="http://127.0.0.1:11434", alias="OLLAMA_BASE_URL")
     ollama_model: str = Field(default="qwen2.5:7b", alias="OLLAMA_MODEL")
     ollama_vision_model: str = Field(default="", alias="OLLAMA_VISION_MODEL")
-
-    openai_base_url: str = Field(default="https://api.openai.com/v1", alias="OPENAI_BASE_URL")
-    openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
-    openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")
 
     app_host: str = Field(default="127.0.0.1", alias="APP_HOST")
     app_port: int = Field(default=8765, alias="APP_PORT")

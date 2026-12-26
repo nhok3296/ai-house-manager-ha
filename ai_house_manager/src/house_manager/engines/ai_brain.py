@@ -1,4 +1,4 @@
-"""AI Brain: 9Router (primary) + Ollama (auto-backup) + OpenAI-compatible reasoning engine."""
+"""AI Brain: 9Router + AI Proxy Router + Ollama reasoning & Vision engine."""
 
 from __future__ import annotations
 
@@ -116,8 +116,18 @@ class AIPlan:
         }
 
 
+AI_PROXY_DEFAULT_ALIASES: tuple[str, ...] = (
+    "auto-ai",
+    "auto-fast",
+    "auto-smart",
+    "auto-cheap",
+    "auto-free",
+    "auto-vision",
+)
+
+
 class AIBrain:
-    """Handles LLM inference with 9Router primary and automatic Ollama backup on quota/error."""
+    """Handles LLM inference with 9Router, AI Proxy Router, and automatic backup on quota/error."""
 
     def __init__(
         self,
@@ -128,12 +138,13 @@ class AIBrain:
         ninerouter_model: str = "auto",
         ninerouter_vision_model: str = "auto",
         ninerouter_pool_cfg: dict[str, Any] | None = None,
+        ai_proxy_base_url: str = "http://homeassistant.local:1236/v1",
+        ai_proxy_api_key: str = "",
+        ai_proxy_model: str = "auto-ai",
+        ai_proxy_vision_model: str = "auto-vision",
         ollama_base_url: str = "http://127.0.0.1:11434",
         ollama_model: str = "qwen2.5:7b",
         ollama_vision_model: str = "",
-        openai_base_url: str = "https://api.openai.com/v1",
-        openai_api_key: str = "",
-        openai_model: str = "gpt-4o-mini",
         timeout_sec: float = 120.0,
         primary_remote_timeout_sec: float = 35.0,
         temperature: float = 0.1,
@@ -173,13 +184,14 @@ class AIBrain:
         self.error_cooldown_sec: float = float(pool_cfg.get("error_cooldown_sec", 300))
         self.invalid_model_cooldown_sec: float = float(pool_cfg.get("invalid_model_cooldown_sec", 3600))
 
+        self.ai_proxy_base_url = ai_proxy_base_url.rstrip("/")
+        self.ai_proxy_api_key = ai_proxy_api_key
+        self.ai_proxy_model = ai_proxy_model or "auto-ai"
+        self.ai_proxy_vision_model = ai_proxy_vision_model or "auto-vision"
+
         self.ollama_base_url = ollama_base_url.rstrip("/")
         self.ollama_model = ollama_model
         self.ollama_vision_model = ollama_vision_model
-
-        self.openai_base_url = openai_base_url.rstrip("/")
-        self.openai_api_key = openai_api_key
-        self.openai_model = openai_model
 
         self.timeout_sec = timeout_sec
         self.primary_remote_timeout_sec = primary_remote_timeout_sec
@@ -207,9 +219,9 @@ class AIBrain:
         if p == "9router":
             m = self.ninerouter_model.strip()
             return "auto (xoay vòng)" if (not m or m.lower() == "auto") else m
-        if p == "ollama":
-            return self.ollama_model
-        return self.openai_model
+        if p == "ai_proxy_router":
+            return self.ai_proxy_model.strip() or "auto-ai"
+        return self.ollama_model
 
     @property
     def using_fallback(self) -> bool:
@@ -275,10 +287,10 @@ class AIBrain:
             self.fallback_provider = fallback_provider.lower().strip()
         if self.provider == "9router":
             self.ninerouter_model = model
-        elif self.provider == "ollama":
-            self.ollama_model = model
+        elif self.provider == "ai_proxy_router":
+            self.ai_proxy_model = model.strip() or "auto-ai"
         else:
-            self.openai_model = model
+            self.ollama_model = model
         self.reset_fallback()
         logger.info(
             "AI Brain switched to primary=%s model=%s (backup=%s)",
@@ -376,8 +388,22 @@ class AIBrain:
         logger.warning("Model '%s' put on %.0fs cooldown: %s", model, cd, reason)
         return reason
 
+    def _ai_proxy_headers(self, *, bypass_cache: bool = False) -> dict[str, str]:
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.ai_proxy_api_key:
+            headers["Authorization"] = f"Bearer {self.ai_proxy_api_key}"
+        if bypass_cache:
+            headers["X-AI-Proxy-Cache"] = "bypass"
+        return headers
+
+    def _ai_proxy_health_url(self) -> str:
+        base = self.ai_proxy_base_url.rstrip("/")
+        if base.endswith("/v1"):
+            return f"{base[:-3]}/health"
+        return f"{base}/health"
+
     async def list_models(self, provider: str | None = None) -> list[str]:
-        """Discover live available models from 9Router, Ollama, or OpenAI."""
+        """Discover live available models from 9Router, AI Proxy Router, or Ollama."""
         target = (provider or self.provider).lower()
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
@@ -395,15 +421,23 @@ class AIBrain:
                     resp.raise_for_status()
                     data = resp.json().get("data", [])
                     return [str(m["id"]) for m in data if isinstance(m, dict) and m.get("id")]
-                if target == "openai" and self.openai_api_key:
-                    resp = await client.get(
-                        f"{self.openai_base_url}/models",
-                        headers={"Authorization": f"Bearer {self.openai_api_key}"},
+                if target == "ai_proxy_router":
+                    if not self.ai_proxy_base_url:
+                        return list(AI_PROXY_DEFAULT_ALIASES)
+                    headers = (
+                        {"Authorization": f"Bearer {self.ai_proxy_api_key}"}
+                        if self.ai_proxy_api_key
+                        else {}
                     )
+                    resp = await client.get(f"{self.ai_proxy_base_url}/models", headers=headers)
                     resp.raise_for_status()
-                    return [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
+                    live = [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
+                    merged = list(AI_PROXY_DEFAULT_ALIASES) + [m for m in live if m not in AI_PROXY_DEFAULT_ALIASES]
+                    return merged
         except Exception as exc:
             logger.debug("list_models(%s) failed: %s", target, exc)
+            if target == "ai_proxy_router":
+                return list(AI_PROXY_DEFAULT_ALIASES)
         return []
 
     async def _check_provider_health(self, provider: str) -> bool:
@@ -421,13 +455,16 @@ class AIBrain:
                     )
                     resp = await client.get(f"{self.ninerouter_base_url}/models", headers=headers)
                     return resp.status_code == 200
-                if p == "openai":
-                    if not self.openai_api_key:
+                if p == "ai_proxy_router":
+                    if not self.ai_proxy_base_url:
                         return False
-                    resp = await client.get(
-                        f"{self.openai_base_url}/models",
-                        headers={"Authorization": f"Bearer {self.openai_api_key}"},
-                    )
+                    if self.ai_proxy_api_key:
+                        resp = await client.get(
+                            f"{self.ai_proxy_base_url}/models",
+                            headers={"Authorization": f"Bearer {self.ai_proxy_api_key}"},
+                        )
+                        return resp.status_code == 200
+                    resp = await client.get(self._ai_proxy_health_url())
                     return resp.status_code == 200
         except Exception:
             return False
@@ -674,22 +711,20 @@ class AIBrain:
                 raise last_exc
             raise RuntimeError("Không có model 9router khả dụng")
 
-        if p == "openai":
-            if not self.openai_api_key:
-                raise RuntimeError("OPENAI_API_KEY chưa được cấu hình")
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.openai_api_key}",
-            }
+        if p == "ai_proxy_router":
+            if not self.ai_proxy_base_url:
+                raise RuntimeError("AI_PROXY_BASE_URL chưa được cấu hình")
+            model = self.ai_proxy_model.strip() or "auto-ai"
+            headers = self._ai_proxy_headers(bypass_cache=True)
             content = await self._call_openai_compat(
-                base_url=self.openai_base_url,
+                base_url=self.ai_proxy_base_url,
                 headers=headers,
-                model=self.openai_model,
+                model=model,
                 system_prompt=system_prompt,
                 user_msg=user_msg,
                 timeout=self.primary_remote_timeout_sec,
             )
-            return content, self.openai_model
+            return content, model
 
         raise RuntimeError(f"Provider không được hỗ trợ: {provider}")
 
@@ -809,15 +844,13 @@ class AIBrain:
                 raise last_exc
             raise RuntimeError("Không có model 9router khả dụng")
 
-        if p == "openai":
-            if not self.openai_api_key:
-                raise RuntimeError("OPENAI_API_KEY chưa cấu hình")
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.openai_api_key}",
-            }
+        if p == "ai_proxy_router":
+            if not self.ai_proxy_base_url:
+                raise RuntimeError("AI_PROXY_BASE_URL chưa cấu hình")
+            model = self.ai_proxy_model.strip() or "auto-ai"
+            headers = self._ai_proxy_headers(bypass_cache=True)
             payload = {
-                "model": self.openai_model,
+                "model": model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -828,7 +861,7 @@ class AIBrain:
             }
             async with httpx.AsyncClient(timeout=timeout_sec) as client:
                 resp = await client.post(
-                    f"{self.openai_base_url}/chat/completions",
+                    f"{self.ai_proxy_base_url}/chat/completions",
                     headers=headers,
                     json=payload,
                 )
@@ -836,7 +869,7 @@ class AIBrain:
                 text = self._extract_openai_content(resp).strip()
                 if "</think>" in text:
                     text = text.split("</think>", 1)[1].strip()
-                return text, self.openai_model
+                return text, model
 
         raise RuntimeError(f"Provider không được hỗ trợ: {provider}")
 
@@ -909,8 +942,8 @@ class AIBrain:
             p = prov.lower().strip()
             if p == "9router":
                 return bool(self.ninerouter_base_url)
-            if p == "openai":
-                return bool(self.openai_api_key)
+            if p == "ai_proxy_router":
+                return bool(self.ai_proxy_base_url)
             if p == "ollama":
                 return bool(self.ollama_base_url and self.ollama_vision_model.strip())
             return False
@@ -1051,20 +1084,18 @@ class AIBrain:
                 raise last_exc
             raise RuntimeError("Không có model Vision 9router khả dụng")
 
-        if p == "openai":
-            if not self.openai_api_key:
-                raise RuntimeError("OPENAI_API_KEY chưa được cấu hình")
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.openai_api_key}",
-            }
+        if p == "ai_proxy_router":
+            if not self.ai_proxy_base_url:
+                raise RuntimeError("AI_PROXY_BASE_URL chưa được cấu hình")
+            headers = self._ai_proxy_headers(bypass_cache=True)
+            vis_model = self.ai_proxy_vision_model.strip() or "auto-vision"
             content_parts = [{"type": "text", "text": user_text}]
             for b64 in b64_images:
                 content_parts.append(
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
                 )
             payload = {
-                "model": self.openai_model.strip(),
+                "model": vis_model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": content_parts},
@@ -1075,12 +1106,12 @@ class AIBrain:
                 "response_format": {"type": "json_object"},
             }
             async with httpx.AsyncClient(timeout=self.primary_remote_timeout_sec) as client:
-                resp = await client.post(f"{self.openai_base_url}/chat/completions", headers=headers, json=payload)
+                resp = await client.post(f"{self.ai_proxy_base_url}/chat/completions", headers=headers, json=payload)
                 if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
                     payload.pop("response_format", None)
-                    resp = await client.post(f"{self.openai_base_url}/chat/completions", headers=headers, json=payload)
+                    resp = await client.post(f"{self.ai_proxy_base_url}/chat/completions", headers=headers, json=payload)
                 resp.raise_for_status()
-                return self._extract_openai_content(resp), self.openai_model.strip()
+                return self._extract_openai_content(resp), vis_model
 
         raise RuntimeError(f"Vision không hỗ trợ provider: {provider}")
 

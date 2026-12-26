@@ -66,12 +66,13 @@ def build_supervisor(config: AppConfig) -> Supervisor:
         ninerouter_model=config.env.ninerouter_model,
         ninerouter_vision_model=config.env.ninerouter_vision_model,
         ninerouter_pool_cfg=llm_cfg.get("ninerouter_pool"),
+        ai_proxy_base_url=config.env.ai_proxy_base_url,
+        ai_proxy_api_key=config.env.ai_proxy_api_key,
+        ai_proxy_model=config.env.ai_proxy_model,
+        ai_proxy_vision_model=config.env.ai_proxy_vision_model,
         ollama_base_url=config.env.ollama_base_url,
         ollama_model=config.env.ollama_model,
         ollama_vision_model=config.env.ollama_vision_model,
-        openai_base_url=config.env.openai_base_url,
-        openai_api_key=config.env.openai_api_key,
-        openai_model=config.env.openai_model,
         timeout_sec=float(llm_cfg.get("timeout_sec", 120)),
         primary_remote_timeout_sec=float(llm_cfg.get("primary_remote_timeout_sec", 35)),
         temperature=float(llm_cfg.get("temperature", 0.1)),
@@ -131,7 +132,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="AI House Manager",
-        version=str(config.settings.get("app", {}).get("version", "2.2.4")),
+        version=str(config.settings.get("app", {}).get("version", "2.3.0")),
         lifespan=lifespan,
     )
     app.include_router(router)

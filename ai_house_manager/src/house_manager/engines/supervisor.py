@@ -111,9 +111,9 @@ class Supervisor:
         model = (
             self.config.env.ninerouter_model
             if prov == "9router"
+            else self.config.env.ai_proxy_model
+            if prov == "ai_proxy_router"
             else self.config.env.ollama_model
-            if prov == "ollama"
-            else self.config.env.openai_model
         )
         fb = self.config.env.llm_fallback_provider.lower().strip()
         return f"{prov}|{model.strip()}|{fb}"
@@ -171,7 +171,7 @@ class Supervisor:
             prov = str(llm_ov.get("provider") or "").strip().lower()
             model = str(llm_ov.get("model") or "").strip()
             fb = llm_ov.get("fallback_provider")
-            if prov in ("9router", "ollama", "openai"):
+            if prov in ("9router", "ai_proxy_router", "ollama"):
                 self.ai_brain.switch_model(
                     prov,
                     model,

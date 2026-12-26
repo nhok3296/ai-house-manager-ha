@@ -9,16 +9,30 @@ Sau khi bật Add-on và mở mục **Quản gia AI** trên thanh sidebar → ch
 - **Với ngôi nhà mới**: bấm **Quét & Tự cấu hình từ HA** — Quản gia sẽ tự động nhận diện thành viên (`person.*`), điều hòa (`climate.*`), cửa (`binary_sensor.*`), camera (`camera.*`), thời tiết (`weather.*`), loa (`media_player.*`), TTS (`tts.*`), robot hút bụi (`vacuum.*`) và cảm biến năng lượng (nếu có).
 - **Với ngôi nhà đã có file cấu hình `.json`** (hoặc muốn sao lưu/di chuyển sang máy HA khác): bấm **Nhập cấu hình (.json)** để nạp toàn bộ `house_profile`, `settings`, `policies` và **áp dụng nóng ngay lập tức** không cần khởi động lại Add-on.
 
-## 3. Cấu hình 9Router (AI chính)
-- Nếu **9Router** chạy dưới dạng Add-on ngay trên Home Assistant, điền:
-  - `ninerouter_base_url`: `http://<IP-HA>:20128/v1` (hoặc hostname nội bộ của 9Router Add-on).
+## 3. Cấu hình Nguồn AI (`9Router`, `AI Proxy Router`, `Ollama`)
+- **AI Proxy Router** (từ repo `https://github.com/trankhanhduy2929-beep/my_hass_addon_public`):
+  - Chọn `llm_provider: ai_proxy_router` (hoặc đặt làm nguồn dự phòng `llm_fallback_provider: ai_proxy_router`).
+  - `ai_proxy_base_url`: `http://homeassistant.local:1236/v1` (hoặc hostname nội bộ / IP LAN của Add-on AI Proxy Router trên cổng `1236`).
+  - `ai_proxy_api_key`: Proxy Key tạo trong AI Proxy Router (`sk-proxy-...`).
+  - `ai_proxy_model`: `auto-ai` (hỗ trợ các alias `auto-ai`, `auto-fast`, `auto-smart`, `auto-cheap`, `auto-free` hoặc model cụ thể).
+  - `ai_proxy_vision_model`: `auto-vision` (tự định tuyến model đọc ảnh camera).
+- **9Router**:
+  - `ninerouter_base_url`: `http://homeassistant.local:20128/v1` (hoặc hostname nội bộ của 9Router Add-on).
   - `ninerouter_api_key`: API key bạn tạo trên 9Router.
   - `ninerouter_model`: `auto` (tự động xoay vòng đa model `kr / oc / gemini`).
   - `ninerouter_vision_model`: `auto`.
 
 ## 4. Cấu hình AI dự phòng (tùy chọn)
-- Nếu không dùng Ollama dự phòng, đặt `llm_fallback_provider: none`.
-- Nếu có máy PC chạy Ollama trong mạng LAN, đặt `llm_fallback_provider: ollama` và `ollama_base_url: http://<IP-PC>:11434`.
+- Có thể chọn `llm_fallback_provider` là `none`, `ollama`, `9router`, hoặc `ai_proxy_router` (ví dụ chính dùng `ai_proxy_router` và dự phòng `ollama`, hoặc ngược lại).
+- Nếu có máy PC chạy Ollama trong mạng LAN, đặt `ollama_base_url: http://<IP-PC>:11434`.
+
+## 5. Tự thêm Tiện ích cho từng ngôi nhà
+- Mở tab **Tiện ích Quản gia** → bấm **`+ Thêm tiện ích mới`** để tự tạo không giới hạn:
+  - **Hẹn giờ điều khiển thiết bị** (chọn trực tiếp entity từ HA, lệnh, giờ, ngày trong tuần, điều kiện ở nhà/vắng nhà).
+  - **Nhắc lịch / Uống thuốc / Việc gia đình** (gửi Zalo và/hoặc đọc loa Google Home bằng giọng AI tự nhiên).
+  - **Theo dõi cảm biến / Trạng thái thiết bị** (báo khi vừa bật, cửa mở lâu, vượt ngưỡng số, kèm hành động tự động tùy chọn).
+  - **Sổ bảo trì định kỳ** (lưu bền trong SQLite, không cần tạo `input_button` trên HA trước).
+- Các tiện ích nâng cao dựng sẵn tự động lọc theo thiết bị thực có của nhà bạn và cho phép bấm **Sửa giờ** trực tiếp trên giao diện.
 
 ## 5. Chế độ vận hành (`mode`)
 - `readonly`: Chỉ đọc trạng thái, phân tích & cảnh báo (không điều khiển thiết bị) — khuyến nghị khi mới thiết lập.

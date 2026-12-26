@@ -1292,16 +1292,16 @@
             <div class="card-head">
               <span class="card-label">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>
-                Cấu hình Bộ não AI (9Router Chính + Ollama Dự phòng)
+                Cấu hình Bộ não AI (9Router / AI Proxy Router / Ollama)
               </span>
-              <button class="btn btn-sm btn-sky" id="btn-retry-primary">Thử lại 9Router ngay</button>
+              <button class="btn btn-sm btn-sky" id="btn-retry-primary">Thử lại nguồn AI chính</button>
             </div>
             <div style="display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-bottom:12px;">
               <label style="font-size:12.5px; color:var(--text-secondary);">Nguồn AI chính:</label>
               <select class="select" id="sel-provider">
-                <option value="9router">9Router (Tự xoay vòng đa nguồn)</option>
+                <option value="9router">9Router (Tự xoay vòng đa nguồn :20128)</option>
+                <option value="ai_proxy_router">AI Proxy Router (Addon đa nguồn :1236)</option>
                 <option value="ollama">Ollama (Chạy nội bộ máy nhà)</option>
-                <option value="openai">OpenAI API</option>
               </select>
               <label style="font-size:12.5px; color:var(--text-secondary);">Model:</label>
               <select class="select" id="sel-model" style="min-width:220px;">
@@ -1317,22 +1317,170 @@
 
         <!-- VIEW 3B: BUTLER UTILITIES -->
         <section class="view-panel" id="view-utilities">
+          <!-- CARD 1: USER-ADDABLE CUSTOM UTILITIES -->
+          <div class="card">
+            <div class="card-head">
+              <span class="card-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+                Tiện ích Tự thêm của Nhà bạn
+              </span>
+              <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                <span class="badge badge-purple" id="badge-custom-count">0 tiện ích tự thêm</span>
+                <button class="btn btn-sm btn-primary" id="btn-open-add-util">+ Thêm tiện ích mới</button>
+              </div>
+            </div>
+            <div style="font-size:12.5px; color:var(--text-secondary); margin-bottom:12px; line-height:1.5;">
+              Mỗi ngôi nhà có thói quen và thiết bị khác nhau — bạn có thể <strong>tự thêm, sửa, chạy thử hoặc xóa</strong> bất kỳ lịch hẹn thiết bị, nhắc việc, cảnh báo cảm biến hay bảo trì định kỳ nào cho riêng nhà mình ngay tại đây.
+            </div>
+
+            <!-- Inline Add/Edit Custom Utility Builder -->
+            <div id="custom-util-form-wrap" style="display:none; margin-bottom:14px; padding:14px; border-radius:var(--radius-md); background:rgba(15,23,42,0.85); border:1px solid rgba(99,102,241,0.45);">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+                <strong id="cu-form-title" style="font-size:13.5px; color:var(--text-primary);">Thêm tiện ích mới cho nhà bạn</strong>
+                <div style="display:flex; gap:6px; flex-wrap:wrap;" id="cu-quick-presets">
+                  <button type="button" class="btn btn-sm" onclick="applyCustomPreset('light_schedule')">Mẫu: Hẹn giờ thiết bị</button>
+                  <button type="button" class="btn btn-sm" onclick="applyCustomPreset('reminder')">Mẫu: Nhắc việc / Uống thuốc</button>
+                  <button type="button" class="btn btn-sm" onclick="applyCustomPreset('appliance_on')">Mẫu: Báo khi thiết bị bật</button>
+                  <button type="button" class="btn btn-sm" onclick="applyCustomPreset('door_open')">Mẫu: Cửa / cảm biến mở lâu</button>
+                  <button type="button" class="btn btn-sm" onclick="applyCustomPreset('maintenance')">Mẫu: Bảo trì định kỳ</button>
+                </div>
+              </div>
+              <input type="hidden" id="cu-id" value=""/>
+              <datalist id="ha-entities-datalist"></datalist>
+              <div class="setup-form-grid" style="margin-bottom:10px;">
+                <div>
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Loại tiện ích</label>
+                  <select id="cu-type" class="select" style="width:100%;">
+                    <option value="schedule_action">⏰ Hẹn giờ điều khiển thiết bị</option>
+                    <option value="schedule_reminder">🔔 Nhắc lịch / Lời nhắc định kỳ</option>
+                    <option value="state_watch">⚡ Theo dõi cảm biến / Trạng thái thiết bị</option>
+                    <option value="maintenance">🔧 Sổ bảo trì định kỳ</option>
+                  </select>
+                </div>
+                <div>
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Tên tiện ích *</label>
+                  <input id="cu-name" class="select" style="width:100%;" placeholder="VD: Tắt đèn sân lúc 22:30 / Nhắc uống thuốc tối"/>
+                </div>
+                <div class="cu-field cu-f-time">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Giờ thực hiện (HH:MM)</label>
+                  <input id="cu-time" type="time" class="select mono" style="width:100%;" value="07:00"/>
+                </div>
+                <div class="cu-field cu-f-days">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Ngày lặp lại (để trống = hằng ngày)</label>
+                  <select id="cu-days-preset" class="select" style="width:100%;">
+                    <option value="">Hằng ngày (T2 – CN)</option>
+                    <option value="mon,tue,wed,thu,fri">Ngày đi làm (T2 – T6)</option>
+                    <option value="sat,sun">Cuối tuần (T7 – CN)</option>
+                  </select>
+                </div>
+                <div class="cu-field cu-f-entity">
+                  <label id="cu-entity-label" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Thiết bị / Entity Home Assistant *</label>
+                  <input id="cu-entity" list="ha-entities-datalist" class="select mono" style="width:100%;" placeholder="Gõ tên hoặc mã entity (vd: light.*, switch.*, binary_sensor.*)"/>
+                </div>
+                <div class="cu-field cu-f-service">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Lệnh điều khiển</label>
+                  <select id="cu-service" class="select mono" style="width:100%;">
+                    <option value="turn_on">turn_on (Bật)</option>
+                    <option value="turn_off">turn_off (Tắt)</option>
+                    <option value="open_cover">open_cover (Mở rèm/cửa)</option>
+                    <option value="close_cover">close_cover (Đóng rèm/cửa)</option>
+                    <option value="start">start (Khởi động robot)</option>
+                    <option value="return_to_base">return_to_base (Robot về dock)</option>
+                  </select>
+                </div>
+                <div class="cu-field cu-f-watch">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Điều kiện kích hoạt</label>
+                  <select id="cu-operator" class="select" style="width:100%;">
+                    <option value="became">Vừa chuyển sang giá trị</option>
+                    <option value="eq">Đang bằng giá trị</option>
+                    <option value="neq">Khác giá trị</option>
+                    <option value="gt">Lớn hơn (&gt; số)</option>
+                    <option value="lt">Nhỏ hơn (&lt; số)</option>
+                  </select>
+                </div>
+                <div class="cu-field cu-f-watch">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Giá trị mục tiêu</label>
+                  <input id="cu-target-value" class="select mono" style="width:100%;" placeholder="on / off / open / 32" value="on"/>
+                </div>
+                <div class="cu-field cu-f-watch">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Duy trì tối thiểu (giây, 0 = báo ngay)</label>
+                  <input id="cu-for-seconds" type="number" min="0" class="select mono" style="width:100%;" value="0"/>
+                </div>
+                <div class="cu-field cu-f-watch">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Giãn cách chống lặp (phút)</label>
+                  <input id="cu-cooldown-min" type="number" min="1" class="select mono" style="width:100%;" value="15"/>
+                </div>
+                <div class="cu-field cu-f-watch">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Hành động tự động kèm theo (tùy chọn)</label>
+                  <input id="cu-action-entity" list="ha-entities-datalist" class="select mono" style="width:100%;" placeholder="Để trống nếu chỉ nhắn báo (vd: fan.phong_khach)"/>
+                </div>
+                <div class="cu-field cu-f-watch">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Lệnh tự động kèm theo</label>
+                  <select id="cu-action-service" class="select mono" style="width:100%;">
+                    <option value="">-- Không điều khiển thiết bị --</option>
+                    <option value="turn_on">turn_on (Bật)</option>
+                    <option value="turn_off">turn_off (Tắt)</option>
+                    <option value="open_cover">open_cover (Mở)</option>
+                    <option value="close_cover">close_cover (Đóng)</option>
+                  </select>
+                </div>
+                <div class="cu-field cu-f-maint">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Chu kỳ nhắc (số ngày)</label>
+                  <input id="cu-interval-days" type="number" min="1" class="select mono" style="width:100%;" value="90"/>
+                </div>
+                <div class="cu-field cu-f-maint">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Ngày thực hiện gần nhất</label>
+                  <input id="cu-last-done" type="date" class="select mono" style="width:100%;"/>
+                </div>
+                <div class="cu-field cu-f-presence">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Điều kiện hiện diện</label>
+                  <select id="cu-presence" class="select" style="width:100%;">
+                    <option value="any">Luôn áp dụng</option>
+                    <option value="home">Chỉ khi có người ở nhà</option>
+                    <option value="away">Chỉ khi cả nhà đi vắng</option>
+                  </select>
+                </div>
+                <div class="cu-field cu-f-notify">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Kênh thông báo</label>
+                  <select id="cu-notify" class="select" style="width:100%;">
+                    <option value="zalo">Zalo (tự đọc loa nếu bật phát lại)</option>
+                    <option value="both">Cả Zalo &amp; Loa thông minh</option>
+                    <option value="tts">Chỉ đọc Loa thông minh</option>
+                    <option value="none">Im lặng (không gửi tin)</option>
+                  </select>
+                </div>
+                <div class="cu-field cu-f-msg" style="grid-column:1 / -1;">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Nội dung thông báo / lời nhắc (AI sẽ tự biến tấu tự nhiên; hỗ trợ {name}, {state}, {duration_min})</label>
+                  <input id="cu-message" class="select" style="width:100%;" placeholder="VD: Dạ đến giờ uống thuốc rồi, gia đình nhớ uống đủ nước nhé ạ!"/>
+                </div>
+              </div>
+              <div style="display:flex; justify-content:flex-end; gap:8px;">
+                <button type="button" class="btn btn-sm" id="btn-cancel-custom-util">Đóng</button>
+                <button type="button" class="btn btn-sm btn-primary" id="btn-save-custom-util">Lưu tiện ích</button>
+              </div>
+            </div>
+
+            <div id="custom-utilities-list" style="display:flex; flex-direction:column; gap:8px;"></div>
+          </div>
+
+          <!-- CARD 2: BUILT-IN SMART MODULES (MULTI-HOME FILTERABLE & EDITABLE) -->
           <div class="card">
             <div class="card-head">
               <span class="card-label">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-                15 Tiện ích Quản gia Tự động 24/7
+                Thư viện Tiện ích Nâng cao Dựng sẵn
               </span>
-              <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                <button class="btn btn-sm btn-sky" id="btn-preview-solar">Xem tổng kết PV (17:15)</button>
-                <button class="btn btn-sm btn-sky" id="btn-preview-briefing">Xem bản tin tối (21:30)</button>
-                <button class="btn btn-sm btn-primary" id="btn-send-briefing">Gửi bản tin 21:30 Zalo</button>
-                <button class="btn btn-sm btn-purple" id="btn-test-tts">Thử loa Google Home</button>
+              <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                <button class="btn btn-sm btn-sky" id="btn-filter-builtin" title="Ẩn các tiện ích chưa có thiết bị trong nhà bạn">Đang hiện: Phù hợp nhà bạn</button>
+                <button class="btn btn-sm" id="btn-preview-solar">Xem tổng kết PV</button>
+                <button class="btn btn-sm" id="btn-preview-briefing">Xem bản tin tối</button>
+                <button class="btn btn-sm btn-primary" id="btn-send-briefing">Gửi bản tin Zalo</button>
+                <button class="btn btn-sm btn-purple" id="btn-test-tts">Thử loa TTS</button>
               </div>
             </div>
             <div id="utilities-toggles"></div>
             <div class="result-box" id="briefing-preview-box" style="margin-top:12px; white-space:pre-line;">
-              Bấm "Xem tổng kết PV (17:15)" hoặc "Xem bản tin tối (21:30)" để xem trước nội dung Quản gia sẽ gửi lên Zalo.
+              Bấm "Xem tổng kết PV" hoặc "Xem bản tin tối" để xem trước nội dung Quản gia sẽ gửi lên Zalo.
             </div>
           </div>
 
@@ -1356,7 +1504,10 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
                 Sổ Bảo trì &amp; Nhắc lịch định kỳ
               </span>
-              <span class="badge badge-sky" id="util-away-pill">Đang có người ở nhà</span>
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <span class="badge badge-sky" id="util-away-pill">Đang có người ở nhà</span>
+                <button class="btn btn-sm btn-primary" id="btn-quick-add-maint">+ Thêm mục bảo trì</button>
+              </div>
             </div>
             <div class="three-col-grid" id="maintenance-grid"></div>
           </div>
@@ -1605,21 +1756,21 @@
     };
 
     const UTILITY_META = [
-      { key: 'fridge_and_doors', title: 'Nhắc tủ lạnh (>2 phút) & cửa ngoài khi mưa / 22:30', desc: 'Cảnh báo tin nhắn + loa khi tủ lạnh mở >2 phút; phân 3 mức mưa (các cửa có mái che chỉ nhắc khi mưa to/gió mạnh, nhắc 1 lần/đợt mưa); rà soát toàn bộ cửa ngoài lúc 22:30' },
-      { key: 'solar_summary', title: 'Tổng kết sản lượng điện mặt trời & pin đầu tối (17:15)', desc: 'Khi hết giờ nắng (~17:15), gửi báo cáo gọn tổng sản lượng PV thu được, điện nhà đã dùng và % pin lưu trữ cho buổi tối (tự bỏ qua nếu nhà không lắp điện mặt trời)' },
-      { key: 'daily_briefing', title: 'Bản tin Quản gia buổi tối (21:30)', desc: 'Báo gọn % pin lưu trữ (nếu có), khóa cửa chính, các cửa ngoài, thiết bị đang bật và thành viên đang ở nhà' },
-      { key: 'battery_alerts', title: 'Cảnh báo pin lưu trữ (Pin đầy 100% / Pin yếu ≤20% / Không đủ tối <60%)', desc: 'Tự báo khi pin sạc đầy 100% (chống lặp), pin tụt yếu ≤20%, pin sắp cạn ≤15% (+ loa), và nhắc 19:00 nếu 17:00 pin <60% hoặc tối tụt nhanh <45%' },
-      { key: 'room_away', title: 'Kiểm tra từng phòng vắng chủ (>15 phút tự tắt điện)', desc: 'Khi toàn bộ chủ phòng ngủ vắng nhà >15 phút và cảm biến hiện diện/WC trống → tự tắt đèn/quạt/điều hòa quên tắt; tự bỏ qua các phòng đang tích Có khách' },
-      { key: 'away_mode', title: 'Chế độ Cả nhà đi vắng (sau 15 phút)', desc: 'Khi tất cả thành viên đều ra ngoài >15p: tự tắt thiết bị trong nhà quên tắt (trừ phòng đang tích Có khách), báo cửa chưa đóng, bật cảnh giác camera cả ban ngày' },
-      { key: 'smart_curtain', title: 'Rèm che nắng trong nhà theo khung giờ (08h / 12h / 16h / 18h)', desc: 'Tự mở rèm sáng, đóng che nắng trưa, mở chiều và đóng tối theo cấu hình từng rèm; né mở khi máy chiếu đang phát hoặc phòng đang tích Có khách' },
-      { key: 'morning_ac_off', title: 'Tắt điều hòa buổi sáng (06:00)', desc: 'Tự tắt các điều hòa đang chạy chế độ cool/dry lúc 06:00 sáng; tự động giữ nguyên cho phòng nào đang tích Có khách' },
-      { key: 'morning_routines', title: 'Lịch sáng: Thời tiết (06:20), Ngày lễ (06:50), Nhắc lịch cá nhân & Dự báo mưa', desc: 'Chỉ đọc loa khi có người ở nhà; nhắc lịch cá nhân theo cấu hình (loa nếu ở nhà / tin nhắn nếu vắng nhà); dự báo chuyển mưa giãn cách 3 giờ' },
-      { key: 'robot_vacuum', title: 'Lịch Robot hút bụi thông minh (16:15 nhắc / 16:20 chạy / 19:00 về dock)', desc: 'Nhắc trước 5p trên loa, tự khởi động dọn dẹp + nhắn báo, thông báo khi dọn xong và tự cho về dock nếu đứng chờ (idle)' },
-      { key: 'pump_heater_notify', title: 'Thông báo khi thiết bị công suất lớn bật (bơm nước / bình nóng lạnh...)', desc: 'Nhắn báo tự nhiên kèm hạn tự tắt an toàn và tình trạng pin/PV theo danh sách thiết bị theo dõi trong cấu hình nhà' },
-      { key: 'maintenance_reminders', title: 'Nhắc bảo trì định kỳ (lõi lọc nước, cân bằng pin xe điện...)', desc: 'Tự đọc mốc thực hiện từ các nút bấm / ngày lưu trên Home Assistant và nhắc khi gần hoặc quá hạn định kỳ' },
-      { key: 'solar_surplus', title: 'Gợi ý tận dụng dư điện mặt trời (tối đa 1 lần/ngày)', desc: 'Khi 09h–15h có PV cao, pin đầy và tải nhà thấp liên tục 5 phút → nhắn gợi ý cắm sạc xe điện / chạy máy giặt' },
-      { key: 'google_home_tts', title: 'Phát nhắc giọng nói qua loa thông minh (06:15–22:30)', desc: 'Công tắc tổng cho loa TTS; tự kiểm tra có người ở nhà và tôn trọng khung giờ nghỉ đêm' },
-      { key: 'zalo_mirror_tts', title: 'Phát lại tin nhắn Zalo ra loa khi có người ở nhà', desc: 'Tự đọc tự nhiên các thông báo Zalo (mở rèm, bật bơm, tổng kết PV, bản tin tối, báo động an ninh...) lên loa thông minh khi có thành viên ở nhà, né lúc loa đang phát nhạc và chống đọc trùng' },
+      { key: 'fridge_and_doors', title: 'Nhắc cửa tủ lạnh & cửa ngoài khi mưa / ban đêm', desc: 'Cảnh báo tin nhắn + loa khi tủ lạnh mở quá ngưỡng; phân mức mưa cho các cửa ngoài (có/không mái che) và rà soát cửa vào giờ đi ngủ' },
+      { key: 'solar_summary', title: 'Tổng kết sản lượng điện mặt trời & pin đầu tối', desc: 'Gửi báo cáo tổng sản lượng PV thu được, điện nhà đã dùng và % pin lưu trữ cuối ngày nắng (tự ẩn nếu nhà không lắp điện mặt trời)' },
+      { key: 'daily_briefing', title: 'Bản tin Quản gia cuối ngày', desc: 'Báo gọn trạng thái khóa cửa chính, cửa ngoài, thiết bị đang bật, pin lưu trữ (nếu có) và thành viên đang ở nhà' },
+      { key: 'battery_alerts', title: 'Cảnh báo pin lưu trữ điện mặt trời', desc: 'Tự báo khi pin sạc đầy, tụt yếu, sắp cạn (+ loa khẩn cấp), và cảnh báo sớm nếu cuối chiều pin không đủ dùng qua đêm' },
+      { key: 'room_away', title: 'Kiểm tra từng phòng vắng chủ (tự tắt điện quên)', desc: 'Khi chủ phòng ngủ vắng nhà quá thời gian xác nhận và phòng trống → tự tắt đèn/quạt/điều hòa quên tắt; giữ nguyên phòng đang tích Có khách' },
+      { key: 'away_mode', title: 'Chế độ Cả nhà đi vắng', desc: 'Khi tất cả thành viên đều ra ngoài: tự tắt thiết bị trong nhà quên tắt (trừ phòng Có khách), nhắc cửa chưa đóng và tăng cảnh giác camera' },
+      { key: 'smart_curtain', title: 'Rèm che nắng tự động theo khung giờ', desc: 'Tự đóng/mở các rèm motor đã khai báo theo 4 khung giờ cấu hình; né mở khi máy chiếu đang phát hoặc phòng Có khách' },
+      { key: 'morning_ac_off', title: 'Tắt điều hòa buổi sáng', desc: 'Tự tắt các điều hòa đang chạy theo danh sách khai báo vào buổi sáng; tự động giữ nguyên phòng đang tích Có khách' },
+      { key: 'morning_routines', title: 'Lịch buổi sáng: Thời tiết, Ngày lễ & Dự báo mưa', desc: 'Đọc thời tiết và ngày lễ trên loa khi có người ở nhà; nhắc lịch cá nhân và cảnh báo chuyển mưa giãn cách chống lặp' },
+      { key: 'robot_vacuum', title: 'Lịch Robot hút bụi thông minh', desc: 'Nhắc trước trên loa, tự khởi động dọn dẹp theo giờ hẹn, báo khi dọn xong và tự cho về dock nếu đứng chờ' },
+      { key: 'pump_heater_notify', title: 'Thông báo thiết bị công suất lớn vừa bật', desc: 'Nhắn báo khi thiết bị trong danh sách theo dõi (bơm nước, bình nóng lạnh...) được bật kèm tình trạng năng lượng' },
+      { key: 'maintenance_reminders', title: 'Nhắc bảo trì định kỳ tự động', desc: 'Tổng hợp và nhắc các hạng mục bảo trì do bạn tự thêm hoặc liên kết từ nút/lịch Home Assistant khi đến hạn' },
+      { key: 'solar_surplus', title: 'Gợi ý tận dụng dư điện mặt trời', desc: 'Khi trời nắng to, pin đã đầy và tải nhà thấp liên tục → nhắn gợi ý chạy thiết bị tận dụng điện sạch' },
+      { key: 'google_home_tts', title: 'Phát nhắc giọng nói qua loa thông minh (TTS)', desc: 'Công tắc tổng cho loa thông minh; tự kiểm tra có người ở nhà và tôn trọng khung giờ yên tĩnh ban đêm' },
+      { key: 'zalo_mirror_tts', title: 'Phát lại tin nhắn Zalo ra loa khi có người ở nhà', desc: 'Tự đọc tự nhiên các thông báo Zalo lên loa thông minh khi có thành viên ở nhà, né lúc loa đang phát nhạc và chống đọc trùng' },
     ];
 
     const MANAGER_LABELS = {
@@ -1787,14 +1938,32 @@
     });
 
     // AI Model Switcher
+    const AI_PROXY_ALIAS_LABELS = {
+      'auto-ai': 'auto-ai (AI Proxy tự định tuyến thông minh)',
+      'auto-fast': 'auto-fast (Ưu tiên phản hồi nhanh)',
+      'auto-smart': 'auto-smart (Ưu tiên model mạnh nhất)',
+      'auto-cheap': 'auto-cheap (Ưu tiên tiết kiệm chi phí)',
+      'auto-free': 'auto-free (Ưu tiên nguồn miễn phí)',
+      'auto-vision': 'auto-vision (Chuyên phân tích ảnh Vision)',
+    };
+
     async function loadModelsForProvider(prov, selectVal = null) {
       try {
         const r = await api(`/model/list?provider=${encodeURIComponent(prov)}`);
         let models = r.models || [];
         if (prov === '9router') models = ['auto', ...models.filter(m => m !== 'auto')];
-        if (!models.length) models = prov === '9router' ? ['auto'] : ['qwen2.5:7b'];
+        if (prov === 'ai_proxy_router') {
+          const aliases = Object.keys(AI_PROXY_ALIAS_LABELS);
+          models = [...aliases, ...models.filter(m => !aliases.includes(m))];
+        }
+        if (!models.length) {
+          models = prov === '9router' ? ['auto'] : prov === 'ai_proxy_router' ? ['auto-ai'] : ['qwen2.5:7b'];
+        }
         const sel = $('sel-model');
-        sel.innerHTML = models.map(m => `<option value="${esc(m)}">${m === 'auto' ? 'auto (Tự xoay vòng đa nguồn)' : esc(m)}</option>`).join('');
+        sel.innerHTML = models.map(m => {
+          const lbl = m === 'auto' ? 'auto (Tự xoay vòng đa nguồn)' : (AI_PROXY_ALIAS_LABELS[m] || m);
+          return `<option value="${esc(m)}">${esc(lbl)}</option>`;
+        }).join('');
         if (selectVal && models.includes(selectVal)) sel.value = selectVal;
       } catch {}
     }
@@ -1826,10 +1995,11 @@
       this.disabled = true;
       try {
         const r = await api('/model/retry-primary', { method: 'POST' });
-        showToast(r.ai_healthy ? '9Router đã kết nối lại thành công!' : '9Router chưa sẵn sàng', r.ai_healthy ? 'ok' : 'err');
+        const provName = (r.ai_status && r.ai_status.primary_provider) || 'AI chính';
+        showToast(r.ai_healthy ? `${provName} đã kết nối lại thành công!` : `${provName} chưa sẵn sàng`, r.ai_healthy ? 'ok' : 'err');
         await pollAll();
       } catch (e) {
-        showToast('Lỗi thử lại 9Router: ' + e.message, 'err');
+        showToast('Lỗi thử lại nguồn AI chính: ' + e.message, 'err');
       } finally { this.disabled = false; }
     });
 
@@ -1956,6 +2126,247 @@
       finally { this.disabled = false; }
     });
 
+    let _showAllBuiltinUtils = false;
+    let _lastUtilitiesState = null;
+    let _haEntityOptionsLoaded = false;
+
+    async function loadHAEntityDatalist() {
+      if (_haEntityOptionsLoaded) return;
+      try {
+        const disc = await api('/setup/discover');
+        const d = disc.discovered || {};
+        const seen = new Set();
+        const opts = [];
+        Object.values(d).forEach(arr => {
+          (arr || []).forEach(it => {
+            if (it && it.entity_id && !seen.has(it.entity_id)) {
+              seen.add(it.entity_id);
+              opts.push(`<option value="${esc(it.entity_id)}">${esc(it.name)} (${esc(it.entity_id)})</option>`);
+            }
+          });
+        });
+        const dl = $('ha-entities-datalist');
+        if (dl && opts.length) {
+          dl.innerHTML = opts.join('');
+          _haEntityOptionsLoaded = true;
+        }
+      } catch {}
+    }
+
+    function updateCustomFormVisibility() {
+      const t = $('cu-type').value;
+      const show = (cls, on) => document.querySelectorAll('.' + cls).forEach(el => { el.style.display = on ? '' : 'none'; });
+      show('cu-f-time', t === 'schedule_action' || t === 'schedule_reminder');
+      show('cu-f-days', t === 'schedule_action' || t === 'schedule_reminder');
+      show('cu-f-entity', t === 'schedule_action' || t === 'state_watch' || t === 'maintenance');
+      show('cu-f-service', t === 'schedule_action');
+      show('cu-f-watch', t === 'state_watch');
+      show('cu-f-maint', t === 'maintenance');
+      show('cu-f-presence', t !== 'maintenance');
+      show('cu-f-notify', t !== 'maintenance');
+      show('cu-f-msg', t !== 'maintenance');
+      const lbl = $('cu-entity-label');
+      if (lbl) {
+        lbl.textContent = t === 'maintenance'
+          ? 'Liên kết nút/lịch HA (tùy chọn, để trống vẫn tự lưu)'
+          : t === 'state_watch'
+          ? 'Cảm biến / Thiết bị cần theo dõi *'
+          : 'Thiết bị Home Assistant cần điều khiển *';
+      }
+    }
+
+    function openCustomUtilForm(editItem = null) {
+      loadHAEntityDatalist();
+      const wrap = $('custom-util-form-wrap');
+      wrap.style.display = 'block';
+      const todayIso = new Date().toISOString().slice(0, 10);
+      if (editItem) {
+        $('cu-form-title').textContent = `Chỉnh sửa tiện ích: ${editItem.name}`;
+        $('cu-id').value = editItem.id || '';
+        $('cu-type').value = editItem.type || 'schedule_action';
+        $('cu-name').value = editItem.name || '';
+        $('cu-time').value = editItem.time || '07:00';
+        $('cu-days-preset').value = (editItem.days || []).join(',');
+        $('cu-entity').value = editItem.entity_id || '';
+        $('cu-service').value = editItem.service || 'turn_on';
+        $('cu-operator').value = editItem.operator || 'became';
+        $('cu-target-value').value = editItem.target_value ?? 'on';
+        $('cu-for-seconds').value = editItem.for_seconds ?? 0;
+        $('cu-cooldown-min').value = editItem.cooldown_minutes ?? 15;
+        $('cu-action-entity').value = editItem.action_entity_id || '';
+        $('cu-action-service').value = editItem.action_service || '';
+        $('cu-interval-days').value = editItem.interval_days ?? 90;
+        $('cu-last-done').value = editItem.last_done_date || todayIso;
+        $('cu-presence').value = editItem.presence_condition || 'any';
+        $('cu-notify').value = editItem.notify_channel || 'zalo';
+        $('cu-message').value = editItem.message || '';
+      } else {
+        $('cu-form-title').textContent = 'Thêm tiện ích mới cho nhà bạn';
+        $('cu-id').value = '';
+        $('cu-type').value = 'schedule_action';
+        $('cu-name').value = '';
+        $('cu-time').value = '07:00';
+        $('cu-days-preset').value = '';
+        $('cu-entity').value = '';
+        $('cu-service').value = 'turn_on';
+        $('cu-operator').value = 'became';
+        $('cu-target-value').value = 'on';
+        $('cu-for-seconds').value = '0';
+        $('cu-cooldown-min').value = '15';
+        $('cu-action-entity').value = '';
+        $('cu-action-service').value = '';
+        $('cu-interval-days').value = '90';
+        $('cu-last-done').value = todayIso;
+        $('cu-presence').value = 'any';
+        $('cu-notify').value = 'zalo';
+        $('cu-message').value = '';
+      }
+      updateCustomFormVisibility();
+      wrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+
+    window.applyCustomPreset = function(preset) {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      if (preset === 'light_schedule') {
+        $('cu-type').value = 'schedule_action';
+        $('cu-name').value = 'Tắt đèn sân ban đêm';
+        $('cu-time').value = '22:30';
+        $('cu-service').value = 'turn_off';
+        $('cu-presence').value = 'any';
+        $('cu-notify').value = 'zalo';
+        $('cu-message').value = 'Dạ đến giờ nghỉ ngơi, em vừa tắt đèn sân rồi ạ.';
+      } else if (preset === 'reminder') {
+        $('cu-type').value = 'schedule_reminder';
+        $('cu-name').value = 'Nhắc uống thuốc buổi tối';
+        $('cu-time').value = '20:00';
+        $('cu-presence').value = 'any';
+        $('cu-notify').value = 'both';
+        $('cu-message').value = 'Dạ đến giờ uống thuốc buổi tối rồi, cả nhà nhớ uống đủ nước nhé ạ!';
+      } else if (preset === 'appliance_on') {
+        $('cu-type').value = 'state_watch';
+        $('cu-name').value = 'Báo khi thiết bị vừa bật';
+        $('cu-operator').value = 'became';
+        $('cu-target-value').value = 'on';
+        $('cu-for-seconds').value = '0';
+        $('cu-cooldown-min').value = '5';
+        $('cu-notify').value = 'zalo';
+        $('cu-message').value = 'Dạ {name} vừa được bật lên ạ.';
+      } else if (preset === 'door_open') {
+        $('cu-type').value = 'state_watch';
+        $('cu-name').value = 'Nhắc đóng cửa mở quá 3 phút';
+        $('cu-operator').value = 'eq';
+        $('cu-target-value').value = 'on';
+        $('cu-for-seconds').value = '180';
+        $('cu-cooldown-min').value = '10';
+        $('cu-notify').value = 'both';
+        $('cu-message').value = 'Dạ {name} đang mở khoảng {duration_min} phút chưa đóng, gia đình ra khép giúp em nhé ạ!';
+      } else if (preset === 'maintenance') {
+        $('cu-type').value = 'maintenance';
+        $('cu-name').value = 'Vệ sinh lưới lọc điều hòa';
+        $('cu-interval-days').value = '60';
+        $('cu-last-done').value = todayIso;
+      }
+      updateCustomFormVisibility();
+    };
+
+    $('cu-type').addEventListener('change', updateCustomFormVisibility);
+    $('btn-open-add-util').addEventListener('click', () => openCustomUtilForm(null));
+    $('btn-quick-add-maint').addEventListener('click', () => {
+      openCustomUtilForm(null);
+      window.applyCustomPreset('maintenance');
+    });
+    $('btn-cancel-custom-util').addEventListener('click', () => { $('custom-util-form-wrap').style.display = 'none'; });
+
+    $('btn-save-custom-util').addEventListener('click', async function() {
+      this.disabled = true;
+      const uid = $('cu-id').value.trim();
+      const daysVal = $('cu-days-preset').value.trim();
+      const payload = {
+        type: $('cu-type').value,
+        name: $('cu-name').value.trim(),
+        enabled: true,
+        presence_condition: $('cu-presence').value,
+        notify_channel: $('cu-notify').value,
+        time: $('cu-time').value,
+        days: daysVal ? daysVal.split(',') : [],
+        entity_id: $('cu-entity').value.trim(),
+        service: $('cu-service').value,
+        operator: $('cu-operator').value,
+        target_value: $('cu-target-value').value.trim(),
+        for_seconds: Number($('cu-for-seconds').value || 0),
+        cooldown_minutes: Number($('cu-cooldown-min').value || 15),
+        action_entity_id: $('cu-action-entity').value.trim(),
+        action_service: $('cu-action-service').value,
+        interval_days: Number($('cu-interval-days').value || 30),
+        last_done_date: $('cu-last-done').value || new Date().toISOString().slice(0, 10),
+        message: $('cu-message').value.trim(),
+      };
+      try {
+        const res = uid
+          ? await api(`/utilities/custom/${encodeURIComponent(uid)}`, { method: 'PUT', body: JSON.stringify(payload) })
+          : await api('/utilities/custom', { method: 'POST', body: JSON.stringify(payload) });
+        $('custom-util-form-wrap').style.display = 'none';
+        if (res.status) renderUtilities(res.status);
+        showToast(uid ? 'Đã cập nhật tiện ích!' : 'Đã thêm tiện ích mới cho nhà bạn!', 'ok');
+      } catch (e) {
+        showToast('Lỗi lưu tiện ích: ' + e.message, 'err');
+      } finally { this.disabled = false; }
+    });
+
+    window.toggleCustomUtil = async function(uid, checked) {
+      try {
+        const r = await api(`/utilities/custom/${encodeURIComponent(uid)}/toggle`, { method: 'POST', body: JSON.stringify({ enabled: checked }) });
+        if (r.status) renderUtilities(r.status);
+        showToast(checked ? 'Đã bật tiện ích' : 'Đã tắt tiện ích', 'ok');
+      } catch (e) { showToast('Lỗi đổi trạng thái: ' + e.message, 'err'); }
+    };
+
+    window.editCustomUtil = function(uid) {
+      const list = (_lastUtilitiesState && _lastUtilitiesState.custom_utilities) || [];
+      const found = list.find(x => x.id === uid);
+      if (found) openCustomUtilForm(found);
+    };
+
+    window.testCustomUtil = async function(uid) {
+      try {
+        const r = await api(`/utilities/custom/${encodeURIComponent(uid)}/test`, { method: 'POST' });
+        showToast(`Đã chạy thử "${(r.result && r.result.name) || uid}" thành công!`, 'ok');
+        if (r.status) renderUtilities(r.status);
+      } catch (e) { showToast('Lỗi chạy thử tiện ích: ' + e.message, 'err'); }
+    };
+
+    window.deleteCustomUtil = async function(uid, name) {
+      if (!confirm(`Xóa tiện ích "${name}" khỏi danh sách nhà bạn?`)) return;
+      try {
+        const r = await api(`/utilities/custom/${encodeURIComponent(uid)}`, { method: 'DELETE' });
+        if (r.status) renderUtilities(r.status);
+        showToast(`Đã xóa tiện ích "${name}"`, 'ok');
+      } catch (e) { showToast('Lỗi xóa tiện ích: ' + e.message, 'err'); }
+    };
+
+    window.editBuiltinSchedule = async function(featureKey, title) {
+      const bmeta = (_lastUtilitiesState && _lastUtilitiesState.builtin_meta && _lastUtilitiesState.builtin_meta[featureKey]) || {};
+      const editable = bmeta.editable || {};
+      const entries = Object.entries(editable);
+      if (!entries.length) return;
+      const updates = {};
+      for (const [k, curVal] of entries) {
+        const val = prompt(`Chỉnh "${k}" cho ${title} (hiện tại: ${curVal}):`, String(curVal));
+        if (val === null) return;
+        updates[k] = typeof curVal === 'number' ? Number(val) : val.trim();
+      }
+      try {
+        const st = await api('/utilities/builtin/config', { method: 'POST', body: JSON.stringify({ feature: featureKey, updates }) });
+        renderUtilities(st);
+        showToast(`Đã cập nhật lịch cho "${title}"!`, 'ok');
+      } catch (e) { showToast('Lỗi lưu lịch tiện ích: ' + e.message, 'err'); }
+    };
+
+    $('btn-filter-builtin').addEventListener('click', () => {
+      _showAllBuiltinUtils = !_showAllBuiltinUtils;
+      if (_lastUtilitiesState) renderUtilities(_lastUtilitiesState);
+    });
+
     window.toggleUtility = async function(feature, checked) {
       try {
         const st = await api('/utilities/toggle', { method: 'POST', body: JSON.stringify({ feature, enabled: checked }) });
@@ -1972,11 +2383,69 @@
       } catch (e) { showToast('Lỗi cập nhật phòng có khách: ' + e.message, 'err'); }
     };
 
+    function renderCustomUtilities(customList) {
+      const list = customList || [];
+      const badge = $('badge-custom-count');
+      if (badge) badge.textContent = `${list.length} tiện ích tự thêm`;
+      const box = $('custom-utilities-list');
+      if (!box) return;
+      if (!list.length) {
+        box.innerHTML = `<div style="padding:14px; border-radius:var(--radius-md); background:rgba(15,23,42,0.55); border:1px dashed var(--border-subtle); color:var(--text-secondary); font-size:12.5px;">Chưa có tiện ích tự thêm nào. Bấm <strong>"+ Thêm tiện ích mới"</strong> ở góc trên để tạo lịch hẹn thiết bị, nhắc việc, cảnh báo cảm biến hoặc sổ bảo trì riêng cho ngôi nhà của bạn!</div>`;
+        return;
+      }
+      const TYPE_BADGE = {
+        schedule_action: ['⏰ Hẹn giờ thiết bị', 'badge-sky'],
+        schedule_reminder: ['🔔 Nhắc lịch', 'badge-purple'],
+        state_watch: ['⚡ Theo dõi cảm biến', 'badge-amber'],
+        maintenance: ['🔧 Bảo trì định kỳ', 'badge-green'],
+      };
+      const OP_LBL = { became: 'vừa đổi sang', eq: '=', neq: '≠', gt: '>', lt: '<' };
+      box.innerHTML = list.map(u => {
+        const [tLbl, tCls] = TYPE_BADGE[u.type] || [u.type, 'badge-muted'];
+        let summary = '';
+        if (u.type === 'schedule_action') {
+          summary = `Lúc ${u.time} • ${u.entity_id} → ${u.service}`;
+        } else if (u.type === 'schedule_reminder') {
+          summary = `Lúc ${u.time} • "${(u.message || '').slice(0, 80)}"`;
+        } else if (u.type === 'state_watch') {
+          summary = `${u.entity_id} ${OP_LBL[u.operator] || u.operator} "${u.target_value}"` + (u.for_seconds > 0 ? ` (giữ ${u.for_seconds}s)` : '') + (u.action_entity_id ? ` → ${u.action_entity_id}.${u.action_service}` : '');
+        } else if (u.type === 'maintenance') {
+          summary = `Chu kỳ ${u.interval_days} ngày • Gần nhất: ${u.last_done_date || '--'}`;
+        }
+        return `
+          <div class="toggle-row" style="padding:11px 12px; border-radius:var(--radius-md); background:rgba(11,18,34,0.72); border:1px solid var(--border-subtle);">
+            <div style="flex:1; min-width:200px;">
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:3px;">
+                <span class="badge ${tCls}">${esc(tLbl)}</span>
+                <strong style="font-size:13.5px;">${esc(u.name)}</strong>
+              </div>
+              <div class="mono" style="font-size:12px; color:var(--text-secondary);">${esc(summary)}</div>
+            </div>
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <button class="btn btn-sm btn-sky" onclick="testCustomUtil('${esc(u.id)}')">Chạy thử</button>
+              <button class="btn btn-sm" onclick="editCustomUtil('${esc(u.id)}')">Sửa</button>
+              <button class="btn btn-sm" style="color:#fca5a5;" data-id="${esc(u.id)}" data-name="${esc(u.name)}" onclick="deleteCustomUtil(this.dataset.id, this.dataset.name)">Xóa</button>
+              <label class="switch" style="margin-left:4px;">
+                <input type="checkbox" ${u.enabled ? 'checked' : ''} onchange="toggleCustomUtil('${esc(u.id)}', this.checked)"/>
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
     function renderUtilities(u) {
       if (!u) return;
+      _lastUtilitiesState = u;
       const feats = u.features || {};
-      const activeCount = Object.values(feats).filter(Boolean).length;
-      $('badge-util-due').textContent = `${activeCount}/${UTILITY_META.length}`;
+      const bmeta = u.builtin_meta || {};
+      const customList = u.custom_utilities || [];
+      const activeBuiltin = Object.values(feats).filter(Boolean).length;
+      const activeCustom = customList.filter(x => x.enabled).length;
+      $('badge-util-due').textContent = `${activeCustom + activeBuiltin}`;
+
+      renderCustomUtilities(customList);
 
       const awayPill = $('util-away-pill');
       if (u.away_mode_active) {
@@ -1988,18 +2457,43 @@
         awayPill.className = 'badge badge-green';
       }
 
-      $('utilities-toggles').innerHTML = UTILITY_META.map(item => `
+      const applicableCount = UTILITY_META.filter(it => (bmeta[it.key] || {}).applicable !== false).length;
+      const filterBtn = $('btn-filter-builtin');
+      if (filterBtn) {
+        filterBtn.textContent = _showAllBuiltinUtils
+          ? `Đang hiện: Tất cả (${UTILITY_META.length})`
+          : `Đang hiện: Phù hợp nhà bạn (${applicableCount}/${UTILITY_META.length})`;
+      }
+      const visibleBuiltins = _showAllBuiltinUtils
+        ? UTILITY_META
+        : UTILITY_META.filter(it => (bmeta[it.key] || {}).applicable !== false);
+
+      $('utilities-toggles').innerHTML = visibleBuiltins.map(item => {
+        const meta = bmeta[item.key] || {};
+        const schedBadge = meta.schedule ? `<span class="badge badge-muted mono" style="font-size:11px;">${esc(meta.schedule)}</span>` : '';
+        const notAppBadge = meta.applicable === false ? `<span class="badge badge-amber" style="font-size:11px;">Chưa có thiết bị</span>` : '';
+        const hasEdit = meta.editable && Object.keys(meta.editable).length > 0;
+        const editBtn = hasEdit
+          ? `<button class="btn btn-sm" style="margin-right:8px;" data-key="${esc(item.key)}" data-title="${esc(item.title)}" onclick="editBuiltinSchedule(this.dataset.key, this.dataset.title)">Sửa giờ</button>`
+          : '';
+        return `
         <div class="toggle-row">
-          <div>
-            <div class="toggle-title">${esc(item.title)}</div>
-            <div class="toggle-desc">${esc(item.desc)}</div>
+          <div style="flex:1; padding-right:10px;">
+            <div class="toggle-title" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span>${esc(item.title)}</span>${schedBadge}${notAppBadge}
+            </div>
+            <div class="toggle-desc">${esc(meta.applicable === false && meta.hint ? meta.hint : item.desc)}</div>
           </div>
-          <label class="switch">
-            <input type="checkbox" ${feats[item.key] ? 'checked' : ''} onchange="toggleUtility('${item.key}', this.checked)"/>
-            <span class="slider"></span>
-          </label>
+          <div style="display:flex; align-items:center;">
+            ${editBtn}
+            <label class="switch">
+              <input type="checkbox" ${feats[item.key] ? 'checked' : ''} onchange="toggleUtility('${item.key}', this.checked)"/>
+              <span class="slider"></span>
+            </label>
+          </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
 
       // Per-room guest checkboxes & away status
       const rooms = u.rooms_status || [];
@@ -2086,7 +2580,7 @@
     }
 
     window.markMaintenanceDone = async function(key, name) {
-      if (!confirm(`Xác nhận ghi nhận mốc hôm nay cho "${name}" (bấm nút tương ứng trên Home Assistant)?`)) return;
+      if (!confirm(`Xác nhận ghi nhận đã hoàn thành "${name}" hôm nay?`)) return;
       try {
         const st = await api('/utilities/maintenance/mark', { method: 'POST', body: JSON.stringify({ key }) });
         renderUtilities(st);
@@ -2430,7 +2924,9 @@
         if (STATE.lastProviderLoaded !== aiSt.primary_provider) {
           STATE.lastProviderLoaded = aiSt.primary_provider;
           $('sel-provider').value = aiSt.primary_provider || '9router';
-          const prefModel = (aiSt.primary_model || '').startsWith('auto') ? 'auto' : aiSt.primary_model;
+          const prefModel = aiSt.primary_provider === '9router' && (aiSt.primary_model || '').startsWith('auto')
+            ? 'auto'
+            : aiSt.primary_model;
           loadModelsForProvider($('sel-provider').value, prefModel);
         }
         const coolMap = aiSt.cooling_down_models || {};
@@ -2577,6 +3073,7 @@
             house_profile: data.house_profile ?? null,
             settings: data.settings ?? null,
             policies: data.policies ?? null,
+            custom_utilities: Array.isArray(data.custom_utilities) ? data.custom_utilities : null,
           }),
         });
         showToast('Đã nhập cấu hình nhà và áp dụng nóng thành công!', 'ok');
@@ -2637,6 +3134,7 @@
             house_profile: data.house_profile ?? null,
             settings: data.settings ?? null,
             policies: data.policies ?? null,
+            custom_utilities: Array.isArray(data.custom_utilities) ? data.custom_utilities : null,
           }),
         });
         showToast('Đã lưu JSON cấu hình và áp dụng nóng ngay lập tức!', 'ok');

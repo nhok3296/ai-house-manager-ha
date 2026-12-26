@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.0 — Thay OpenAI bằng AI Proxy Router (:1236) & Tự thêm Tiện ích linh hoạt cho mọi ngôi nhà
+- **Bỏ OpenAI API, tích hợp đầy đủ Add-on AI Proxy Router** (`https://github.com/trankhanhduy2929-beep/my_hass_addon_public`):
+  - Hỗ trợ `ai_proxy_router` làm cả **AI chính** lẫn **AI dự phòng** (cùng `9router` và `ollama`), cấu hình ngay trong Add-on Options (`ai_proxy_base_url`, `ai_proxy_api_key`, `ai_proxy_model`, `ai_proxy_vision_model`) và đổi trực tiếp trên Web Dashboard.
+  - Tương thích trọn vẹn các alias định tuyến thông minh của AI Proxy Router (`auto-ai`, `auto-fast`, `auto-smart`, `auto-cheap`, `auto-free`, `auto-vision`) + tự lấy danh sách model từ `/v1/models`, kiểm tra sức khỏe qua `/v1/models` hoặc `/health`, và gửi header `X-AI-Proxy-Cache: bypass` cho suy luận cảm biến/Vision camera và giọng nói AI để luôn nhận dữ liệu tươi mới.
+- **Tự thêm / Sửa / Chạy thử / Xóa Tiện ích riêng cho từng ngôi nhà ngay trên giao diện Web**:
+  - Bổ sung bộ tạo **Tiện ích Tự thêm** lưu bền trong SQLite (và sao lưu theo file Xuất/Nhập JSON) với 4 loại phổ quát cho mọi nhà Home Assistant + 5 mẫu nhanh 1 chạm + ô chọn entity HA tự động:
+    1. **Hẹn giờ điều khiển thiết bị** (`schedule_action`): bật/tắt đèn, công tắc, quạt, điều hòa, đóng/mở rèm, chạy robot theo giờ, ngày trong tuần, điều kiện ở nhà/vắng nhà (đi qua `PolicyEngine`).
+    2. **Nhắc lịch / Uống thuốc / Việc gia đình** (`schedule_reminder`): gửi Zalo và/hoặc đọc loa thông minh bằng giọng AI tự nhiên.
+    3. **Theo dõi cảm biến / Trạng thái thiết bị** (`state_watch`): báo khi thiết bị vừa bật, cửa mở quá N giây, hoặc nhiệt độ/độ ẩm vượt ngưỡng, kèm hành động tự động tùy chọn.
+    4. **Sổ bảo trì định kỳ** (`maintenance`): tự quản lý hoàn toàn trong SQLite không cần tạo `input_button` trên HA trước, bấm *"Ghi nhận hôm nay"* trực tiếp.
+  - **Không còn ép cứng tiện ích của 1 nhà cố định**: các tiện ích dựng sẵn tự lọc theo thiết bị thực tế của từng nhà (*Phù hợp nhà bạn* / *Tất cả 15 mẫu*), hiển thị đúng khung giờ đang cấu hình và cho phép bấm **Sửa giờ** trực tiếp ngay trên giao diện.
+
 ## 2.2.4 — Giữ đúng danh xưng & vai vế thành viên gia đình khi AI tạo sinh câu nói
 - **Sửa lỗi AI gọi sai danh xưng thành viên (ví dụ gọi nhầm "Mẹ Thuận" thành "anh Thuận")**:
   - `ContextEngine` nay giữ nguyên tên hiển thị đầy đủ từ `house.members` (ví dụ `"Mẹ Thuận"`, `"Chị Uyên"`) thay vì bị ghi đè bởi tên rút gọn trong `member_profiles`, đồng thời mang theo đầy đủ `role` (`"Mẹ chủ nhà"`) và `note`/`notes`.

@@ -80,7 +80,14 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.2.4"
+    assert addon_cfg["version"] == "2.3.0"
+    assert "ai_proxy_base_url" in addon_cfg["options"]
+    assert "ai_proxy_api_key" in addon_cfg["options"]
+    assert "ai_proxy_model" in addon_cfg["options"]
+    assert "ai_proxy_vision_model" in addon_cfg["options"]
+    assert "openai_api_key" not in addon_cfg["options"]
+    assert "ai_proxy_router" in addon_cfg["schema"]["llm_provider"]
+    assert "openai" not in addon_cfg["schema"]["llm_provider"]
     assert "ollama_vision_model" in addon_cfg["options"]
     assert "ollama_vision_model" in addon_cfg["schema"]
     assert addon_cfg["ingress"] is True
@@ -104,6 +111,10 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
     assert "btn-voice-preview" in html
     assert "/voice/preview" in html
     assert "m.can_press === false" in html
+    assert 'value="ai_proxy_router"' in html
+    assert 'value="openai"' not in html
+    assert 'id="btn-open-add-util"' in html
+    assert "/utilities/custom" in html
     assert "const fallback = provider === 'ollama' ? '' : 'ollama';" not in html
 
     run_sh_bytes = (ADDON_ROOT / "run.sh").read_bytes()
@@ -505,15 +516,20 @@ async def test_v202_camera_labels_daytime_skip_cover_verify_and_away_batching(tm
         }
         assert pe._is_energy_stressed(snap_low) is True
 
-        # 8. Vision fallback supports openai (not just ollama)
-        v_brain = AIBrain(provider="9router", fallback_provider="openai", openai_api_key="sk-test")
+        # 8. Vision fallback supports ai_proxy_router (not just ollama)
+        v_brain = AIBrain(
+            provider="9router",
+            fallback_provider="ai_proxy_router",
+            ai_proxy_base_url="http://homeassistant.local:1236/v1",
+            ai_proxy_api_key="sk-proxy-test",
+        )
         called_provs: list[str] = []
 
         async def _fake_call_vis(prov: str, sys_p: str, usr_t: str, imgs: list[str]) -> tuple[str, str]:
             called_provs.append(prov)
             if prov == "9router":
                 raise RuntimeError("9router down")
-            return '{"has_real_person": false, "suspicious": false, "confidence": 0.9, "activity": "Trống", "reason": "Không có người"}', "gpt-4o-mini"
+            return '{"has_real_person": false, "suspicious": false, "confidence": 0.9, "activity": "Trống", "reason": "Không có người"}', "auto-vision"
 
         monkeypatch.setattr(v_brain, "_call_vision_provider", _fake_call_vis)
         v_res = await v_brain.verify_camera_images(
@@ -525,8 +541,8 @@ async def test_v202_camera_labels_daytime_skip_cover_verify_and_away_batching(tm
             family_home=[],
             location="Hà Nội",
         )
-        assert called_provs == ["9router", "openai"]
-        assert v_res.verified is True and v_res.provider_used == "openai" and v_res.used_fallback is True
+        assert called_provs == ["9router", "ai_proxy_router"]
+        assert v_res.verified is True and v_res.provider_used == "ai_proxy_router" and v_res.used_fallback is True
     finally:
         await mem.close()
 
@@ -1484,3 +1500,266 @@ async def test_v224_member_kinship_titles_preserved_and_misgendering_blocked() -
     ok_text, ok_meta = await voice_ok.compose(scenario="robot_start_zalo", base_message=base_msg, channel="zalo")
     assert ok_meta["source"] == "ai"
     assert "Cô Thuận" in ok_text
+
+
+@pytest.mark.asyncio
+async def test_v230_ai_proxy_router_provider_and_reject_openai(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+
+    brain = AIBrain(
+        provider="ai_proxy_router",
+        fallback_provider="",
+        ai_proxy_base_url="http://homeassistant.local:1236/v1",
+        ai_proxy_api_key="sk-proxy-demo123",
+        ai_proxy_model="auto-ai",
+        ai_proxy_vision_model="auto-vision",
+    )
+    assert brain.active_provider == "ai_proxy_router"
+    assert brain.active_model == "auto-ai"
+    assert brain._ai_proxy_health_url() == "http://homeassistant.local:1236/health"
+
+    captured_calls: list[dict[str, Any]] = []
+
+    async def _fake_compat(base_url, headers, model, system_prompt, user_msg, timeout):
+        captured_calls.append({"base_url": base_url, "headers": dict(headers), "model": model})
+        return '{"summary":"Mọi thứ ổn định","risk_level":"low","no_action_needed":true,"actions":[]}'
+
+    brain._call_openai_compat = _fake_compat  # type: ignore[method-assign]
+    plan = await brain.reason("home_manager", "sys", {}, [])
+    assert plan.error is None
+    assert plan.provider_used == "ai_proxy_router"
+    assert plan.model_used == "auto-ai"
+    assert captured_calls[0]["base_url"] == "http://homeassistant.local:1236/v1"
+    assert captured_calls[0]["headers"]["Authorization"] == "Bearer sk-proxy-demo123"
+    assert captured_calls[0]["headers"]["X-AI-Proxy-Cache"] == "bypass"
+
+    # Verify /model/switch API accepts ai_proxy_router and rejects removed openai
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+    cfg = AppConfig(base_dir=tmp_path)
+
+    class _DummyHA:
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            return {"entity_id": entity_id, "state": "off", "attributes": {}}
+
+        async def close(self) -> None:
+            pass
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self) -> None:
+            pass
+
+    ha = _DummyHA()
+    ctx = ContextEngine(house_profile=cfg.house_profile)
+    gw = ActionGateway(ha, PolicyEngine(cfg.policies), ctx)  # type: ignore[arg-type]
+    mem = MemoryEngine(tmp_path / "proxy_api.db")
+    await mem.initialize()
+    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw, mem)  # type: ignore[arg-type]
+    app = FastAPI()
+    app.state.supervisor = sup
+    app.include_router(router)
+    client = TestClient(app)
+
+    try:
+        r_bad = client.post("/model/switch", json={"provider": "openai", "model": "gpt-4o-mini", "persist": False})
+        assert r_bad.status_code == 400
+        r_ok = client.post("/model/switch", json={"provider": "ai_proxy_router", "model": "auto-fast", "persist": False})
+        assert r_ok.status_code == 200
+        assert r_ok.json()["primary_provider"] == "ai_proxy_router"
+        assert r_ok.json()["primary_model"] == "auto-fast"
+
+        # list_models gracefully falls back to AI Proxy aliases when server is offline
+        monkeypatch.setattr(httpx.AsyncClient, "get", lambda *a, **kw: (_ for _ in ()).throw(httpx.ConnectError("offline")))
+        aliases = await brain.list_models("ai_proxy_router")
+        assert "auto-ai" in aliases and "auto-vision" in aliases and "auto-fast" in aliases
+    finally:
+        await sup.stop()
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_v230_custom_utilities_crud_execution_persistence_and_builtin_filter(tmp_path: Path, monkeypatch) -> None:
+    import datetime
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+    cfg = AppConfig(base_dir=tmp_path)
+
+    class _CustomHA:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+            self.states: dict[str, dict[str, Any]] = {
+                "light.den_san": {"entity_id": "light.den_san", "state": "on", "attributes": {"friendly_name": "Đèn sân"}},
+                "binary_sensor.cua_ban_cong": {"entity_id": "binary_sensor.cua_ban_cong", "state": "off", "attributes": {"friendly_name": "Cửa ban công"}},
+                "switch.may_bom": {"entity_id": "switch.may_bom", "state": "off", "attributes": {"friendly_name": "Máy bơm"}},
+                "person.chu_nha": {"entity_id": "person.chu_nha", "state": "home", "attributes": {"friendly_name": "Chủ nhà"}},
+            }
+
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            d = dict(data or {})
+            self.calls.append((domain, service, d))
+            eid = d.get("entity_id")
+            if eid in self.states:
+                if service == "turn_off":
+                    self.states[eid]["state"] = "off"
+                elif service == "turn_on":
+                    self.states[eid]["state"] = "on"
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            return dict(self.states.get(entity_id) or {"entity_id": entity_id, "state": "off", "attributes": {}})
+
+        async def close(self) -> None:
+            pass
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self) -> None:
+            pass
+
+    ha = _CustomHA()
+    ctx = ContextEngine(house_profile=cfg.house_profile)
+    ctx.load_all_states(list(ha.states.values()))
+    gw = ActionGateway(ha, PolicyEngine(cfg.policies), ctx, verify_timeout_sec=0.5, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
+    mem = MemoryEngine(tmp_path / "custom_utils.db")
+    await mem.initialize()
+    notifier = ZaloNotifier(ha, enabled=True, dedup_sec=0)  # type: ignore[arg-type]
+    notifier.attach_context(ctx)
+    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem, notifier=notifier)  # type: ignore[arg-type]
+    sup.set_mode("full_auto")
+
+    app = FastAPI()
+    app.state.supervisor = sup
+    app.include_router(router)
+    client = TestClient(app)
+
+    try:
+        # 1. Generic empty house: solar/curtain/robot built-ins marked applicable=False, daily_briefing=True
+        st0 = client.get("/utilities/status").json()
+        assert st0["builtin_meta"]["solar_summary"]["applicable"] is False
+        assert st0["builtin_meta"]["smart_curtain"]["applicable"] is False
+        assert st0["builtin_meta"]["robot_vacuum"]["applicable"] is False
+        assert st0["builtin_meta"]["daily_briefing"]["applicable"] is True
+
+        # 2. User edits built-in schedule hot via API
+        r_cfg = client.post("/utilities/builtin/config", json={"feature": "daily_briefing", "updates": {"time": "22:00"}})
+        assert r_cfg.status_code == 200
+        assert r_cfg.json()["daily_briefing_time"] == "22:00"
+
+        # 3. User adds all 4 custom utility types via API
+        r_act = client.post(
+            "/utilities/custom",
+            json={
+                "type": "schedule_action",
+                "name": "Tắt đèn sân 22:30",
+                "time": "22:30",
+                "entity_id": "light.den_san",
+                "service": "turn_off",
+                "notify_channel": "zalo",
+            },
+        )
+        assert r_act.status_code == 200
+        uid_act = r_act.json()["item"]["id"]
+
+        r_rem = client.post(
+            "/utilities/custom",
+            json={
+                "type": "schedule_reminder",
+                "name": "Uống thuốc tối",
+                "time": "20:00",
+                "message": "Dạ đến giờ uống thuốc rồi ạ!",
+                "presence_condition": "home",
+                "notify_channel": "zalo",
+            },
+        )
+        assert r_rem.status_code == 200
+        uid_rem = r_rem.json()["item"]["id"]
+
+        r_watch = client.post(
+            "/utilities/custom",
+            json={
+                "type": "state_watch",
+                "name": "Báo mở cửa ban công quá 2 phút",
+                "entity_id": "binary_sensor.cua_ban_cong",
+                "operator": "eq",
+                "target_value": "on",
+                "for_seconds": 120,
+                "cooldown_minutes": 10,
+                "notify_channel": "zalo",
+                "message": "Dạ {name} mở khoảng {duration_min} phút chưa đóng ạ!",
+            },
+        )
+        assert r_watch.status_code == 200
+        uid_watch = r_watch.json()["item"]["id"]
+
+        r_maint = client.post(
+            "/utilities/custom",
+            json={
+                "type": "maintenance",
+                "name": "Vệ sinh điều hòa phòng khách",
+                "interval_days": 60,
+                "last_done_date": "2026-09-01",
+            },
+        )
+        assert r_maint.status_code == 200
+        uid_maint = r_maint.json()["item"]["id"]
+
+        # 4. Tick at 20:00 fires schedule_reminder; tick at 22:30 turns off light.den_san via ActionGateway!
+        ha.calls.clear()
+        t_20 = datetime.datetime(2026, 12, 26, 20, 0)
+        res_20 = await sup.utilities.tick(now_dt=t_20, now_ts=1000.0)
+        assert uid_rem in res_20.get("custom_utilities", [])
+        assert any(d == "zalo_bot" and "uống thuốc" in p.get("message", "").lower() for d, s, p in ha.calls)
+
+        ha.calls.clear()
+        t_2230 = datetime.datetime(2026, 12, 26, 22, 30)
+        res_2230 = await sup.utilities.tick(now_dt=t_2230, now_ts=2000.0)
+        assert uid_act in res_2230.get("custom_utilities", [])
+        assert any(d == "light" and s == "turn_off" and p.get("entity_id") == "light.den_san" for d, s, p in ha.calls)
+
+        # 5. State watch triggers after sustained 120s
+        await ctx.update_state("binary_sensor.cua_ban_cong", {"entity_id": "binary_sensor.cua_ban_cong", "state": "on", "attributes": {"friendly_name": "Cửa ban công"}})
+        ha.calls.clear()
+        res_w1 = await sup.utilities.tick(now_dt=datetime.datetime(2026, 12, 26, 10, 0), now_ts=5000.0)
+        assert uid_watch not in res_w1.get("custom_utilities", [])
+        res_w2 = await sup.utilities.tick(now_dt=datetime.datetime(2026, 12, 26, 10, 3), now_ts=5130.0)
+        assert uid_watch in res_w2.get("custom_utilities", [])
+        assert any(d == "zalo_bot" and "Cửa ban công" in p.get("message", "") for d, s, p in ha.calls)
+
+        # 6. Custom maintenance appears in maintenance status (due!) and mark_maintenance_done updates date cleanly
+        maint_list = sup.utilities.get_maintenance_status(now_dt=datetime.datetime(2026, 12, 26, 9, 0))
+        cm = next(m for m in maint_list if m.get("custom_id") == uid_maint)
+        assert cm["is_due"] is True and cm["can_press"] is True
+        st_done = await sup.utilities.mark_maintenance_done(f"custom:{uid_maint}", now_dt=datetime.datetime(2026, 12, 26, 9, 5))
+        cm2 = next(m for m in st_done["maintenance"] if m.get("custom_id") == uid_maint)
+        assert cm2["last_date"] == "2026-12-26" and cm2["is_due"] is False
+
+        # 7. Persistence across fresh Supervisor reload + update + delete
+        sup.utilities._custom_utilities.clear()
+        await sup.utilities.load_persisted_state()
+        assert len(sup.utilities.list_custom_utilities()) == 4
+
+        r_del = client.delete(f"/utilities/custom/{uid_act}")
+        assert r_del.status_code == 200
+        assert len(r_del.json()["status"]["custom_utilities"]) == 3
+    finally:
+        await sup.stop()
+        await mem.close()

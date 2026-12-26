@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import logging
 import time
+import uuid
 from typing import Any
 
 from house_manager.engines.policy_engine import ProposedAction
@@ -29,6 +30,16 @@ RAIN_STATE_STORAGE_KEY = "butler_rain_alert_state"
 ROOM_GUESTS_STORAGE_KEY = "butler_room_guests"
 BATTERY_STATE_STORAGE_KEY = "butler_battery_alert_state"
 FEATURE_TOGGLES_STORAGE_KEY = "butler_feature_toggles"
+CUSTOM_UTILITIES_STORAGE_KEY = "butler_custom_utilities"
+
+CUSTOM_UTILITY_TYPES: tuple[str, ...] = (
+    "schedule_action",
+    "schedule_reminder",
+    "state_watch",
+    "maintenance",
+)
+
+WEEKDAY_CODES: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 ALL_UTILITY_KEYS: tuple[str, ...] = (
     "fridge_and_doors",
@@ -105,6 +116,13 @@ class ButlerUtilitiesEngine:
         self._last_mirror_tts_ts: float = 0.0
         self._last_briefing_preview: str = ""
         self._last_solar_summary_preview: str = ""
+
+        # User-defined custom utilities (persisted in SQLite; works for any HA house)
+        self._custom_utilities: list[dict[str, Any]] = []
+        self._custom_last_run_date: dict[str, str] = {}
+        self._custom_state_prev: dict[str, str] = {}
+        self._custom_state_since: dict[str, float | None] = {}
+        self._custom_last_trigger_ts: dict[str, float] = {}
 
         self._sync_room_dicts()
 
@@ -486,6 +504,18 @@ class ButlerUtilitiesEngine:
                     if key in ALL_UTILITY_KEYS and isinstance(val, bool):
                         self.set_feature_enabled(key, val)
 
+        # 5. Persisted user-added custom utilities
+        try:
+            saved_custom = await mem.get_house_profile(CUSTOM_UTILITIES_STORAGE_KEY)
+        except Exception:
+            saved_custom = None
+        if isinstance(saved_custom, dict) and isinstance(saved_custom.get("items"), list):
+            self._custom_utilities = [
+                self._normalize_custom_utility(it, existing_id=str(it.get("id") or ""))
+                for it in saved_custom["items"]
+                if isinstance(it, dict) and it.get("type") in CUSTOM_UTILITY_TYPES
+            ]
+
     async def _persist_rain_state(self, now_ts: float) -> None:
         mem = getattr(self._sup, "memory_engine", None)
         if mem is None or not hasattr(mem, "save_house_profile"):
@@ -799,6 +829,10 @@ class ButlerUtilitiesEngine:
             ph_res = await self._check_monitored_appliances_notify(snapshot, now_dt=now_dt)
             if ph_res:
                 triggered["pump_heater_notify"] = ph_res
+
+        custom_res = await self._check_custom_utilities(now_dt, now_ts, snapshot)
+        if custom_res:
+            triggered["custom_utilities"] = custom_res
 
         return triggered
 
@@ -1220,6 +1254,7 @@ class ButlerUtilitiesEngine:
             results.append(
                 {
                     "key": str(it["key"]),
+                    "source": "ha",
                     "entity_id": eid,
                     "name": str(it.get("name") or it["key"]),
                     "button_label": str(it.get("button_label") or "Ghi nhận hôm nay"),
@@ -1231,9 +1266,57 @@ class ButlerUtilitiesEngine:
                     "is_due": bool(days_ago is not None and days_ago >= interval_days),
                 }
             )
+        # Merge user-added custom maintenance items (stored in SQLite, works on any house without HA helpers)
+        for u in self._custom_utilities:
+            if u.get("type") != "maintenance" or not u.get("enabled", True):
+                continue
+            uid = str(u["id"])
+            eid = str(u.get("entity_id") or "").strip()
+            raw = str(u.get("last_done_date") or "").strip()
+            if eid:
+                ha_raw = (self._sup.context_engine.get_state(eid) or {}).get("state")
+                if ha_raw and ha_raw not in ("unknown", "unavailable", "none"):
+                    raw = str(ha_raw)
+            interval_days = max(1, int(u.get("interval_days") or 30))
+            days_ago = self._parse_iso_days_ago(raw, now_dt)
+            remaining = (interval_days - days_ago) if days_ago is not None else None
+            results.append(
+                {
+                    "key": f"custom:{uid}",
+                    "custom_id": uid,
+                    "source": "custom",
+                    "entity_id": eid,
+                    "name": str(u.get("name") or uid),
+                    "button_label": "Ghi nhận hôm nay",
+                    "can_press": True,
+                    "last_date": str(raw)[:10] if raw else None,
+                    "days_ago": days_ago,
+                    "interval_days": interval_days,
+                    "days_remaining": remaining,
+                    "is_due": bool(days_ago is not None and days_ago >= interval_days),
+                }
+            )
         return results
 
-    async def mark_maintenance_done(self, key: str) -> dict[str, Any]:
+    async def mark_maintenance_done(self, key: str, now_dt: datetime.datetime | None = None) -> dict[str, Any]:
+        # Support custom maintenance items ("custom:<id>" or raw custom id)
+        clean_uid = key.split(":", 1)[1] if key.startswith("custom:") else key
+        custom_item = next(
+            (u for u in self._custom_utilities if u.get("type") == "maintenance" and u.get("id") == clean_uid),
+            None,
+        )
+        if custom_item is not None:
+            today = (now_dt or datetime.datetime.now()).strftime("%Y-%m-%d")
+            custom_item["last_done_date"] = today
+            await self._persist_custom_utilities()
+            eid = str(custom_item.get("entity_id") or "").strip()
+            if eid.startswith("input_button."):
+                try:
+                    await self._sup.ha_rest.call_service("input_button", "press", {"entity_id": eid})
+                except Exception as exc:
+                    logger.debug("Optional input_button press failed for custom maintenance %s: %s", eid, exc)
+            return self.get_status()
+
         target = next((it for it in self._maintenance_items_cfg() if str(it.get("key")) == key), None)
         if not target:
             raise ValueError(f"Hạng mục bảo trì không hợp lệ: {key}")
@@ -1250,7 +1333,8 @@ class ButlerUtilitiesEngine:
         return self.get_status()
 
     async def _check_maintenance_reminders(self, now_dt: datetime.datetime) -> bool:
-        if not self._maintenance_items_cfg():
+        items = self.get_maintenance_status(now_dt)
+        if not items:
             return False
         cfg = self._cfg.get("maintenance_reminders") or {}
         check_hour = int(cfg.get("remind_hour", 9))
@@ -2217,6 +2301,584 @@ class ButlerUtilitiesEngine:
 
         return fired
 
+    # --- User-Defined Custom Utilities (Add / Edit / Toggle / Test / Delete for ANY house) ---
+    @staticmethod
+    def _normalize_custom_utility(payload: dict[str, Any], *, existing_id: str = "") -> dict[str, Any]:
+        u_type = str(payload.get("type") or "").strip().lower()
+        if u_type not in CUSTOM_UTILITY_TYPES:
+            raise ValueError(f"Loại tiện ích không hợp lệ: '{u_type}'. Hợp lệ: {', '.join(CUSTOM_UTILITY_TYPES)}")
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            raise ValueError("Tên tiện ích không được để trống")
+
+        uid = existing_id.strip() or str(payload.get("id") or "").strip() or f"u_{uuid.uuid4().hex[:8]}"
+        enabled = bool(payload.get("enabled", True))
+        presence_cond = str(payload.get("presence_condition") or "any").strip().lower()
+        if presence_cond not in ("any", "home", "away"):
+            presence_cond = "any"
+        notify_channel = str(payload.get("notify_channel") or ("both" if u_type == "schedule_reminder" else "zalo")).strip().lower()
+        if notify_channel not in ("none", "zalo", "tts", "both"):
+            notify_channel = "zalo"
+
+        raw_days = payload.get("days") or []
+        days = [str(d).strip().lower() for d in raw_days if str(d).strip().lower() in WEEKDAY_CODES] if isinstance(raw_days, list) else []
+
+        item: dict[str, Any] = {
+            "id": uid,
+            "type": u_type,
+            "name": name,
+            "enabled": enabled,
+            "presence_condition": presence_cond,
+            "notify_channel": notify_channel,
+        }
+
+        if u_type == "schedule_action":
+            t_str = str(payload.get("time") or "07:00").strip()
+            th, tm = ButlerUtilitiesEngine._parse_hhmm(t_str, (-1, -1))
+            if th < 0:
+                raise ValueError(f"Giờ hẹn không hợp lệ (định dạng HH:MM): '{t_str}'")
+            eid = str(payload.get("entity_id") or "").strip()
+            if not eid or "." not in eid:
+                raise ValueError("Vui lòng chọn thiết bị Home Assistant hợp lệ (vd: light.*, switch.*, cover.*, climate.*)")
+            service = str(payload.get("service") or "turn_on").strip().lower()
+            if "." in service:
+                service = service.split(".", 1)[1]
+            sdata = payload.get("service_data") if isinstance(payload.get("service_data"), dict) else {}
+            item.update(
+                {
+                    "time": f"{th:02d}:{tm:02d}",
+                    "days": days,
+                    "entity_id": eid,
+                    "service": service,
+                    "service_data": dict(sdata),
+                    "title": str(payload.get("title") or f"⏰ {name}").strip(),
+                    "message": str(payload.get("message") or "").strip(),
+                }
+            )
+        elif u_type == "schedule_reminder":
+            t_str = str(payload.get("time") or "08:00").strip()
+            th, tm = ButlerUtilitiesEngine._parse_hhmm(t_str, (-1, -1))
+            if th < 0:
+                raise ValueError(f"Giờ nhắc không hợp lệ (định dạng HH:MM): '{t_str}'")
+            msg = str(payload.get("message") or "").strip()
+            if not msg:
+                raise ValueError("Nội dung lời nhắc không được để trống")
+            item.update(
+                {
+                    "time": f"{th:02d}:{tm:02d}",
+                    "days": days,
+                    "title": str(payload.get("title") or f"🔔 {name}").strip(),
+                    "message": msg,
+                }
+            )
+        elif u_type == "state_watch":
+            eid = str(payload.get("entity_id") or "").strip()
+            if not eid or "." not in eid:
+                raise ValueError("Vui lòng chọn cảm biến hoặc thiết bị cần theo dõi")
+            op = str(payload.get("operator") or "eq").strip().lower()
+            if op not in ("eq", "neq", "gt", "lt", "became"):
+                op = "eq"
+            target_val = str(payload.get("target_value") if payload.get("target_value") is not None else "on").strip()
+            for_sec = max(0, int(payload.get("for_seconds") or 0))
+            cd_min = max(1, int(payload.get("cooldown_minutes") or 15))
+            act_eid = str(payload.get("action_entity_id") or "").strip()
+            act_srv = str(payload.get("action_service") or "").strip().lower()
+            if "." in act_srv:
+                act_srv = act_srv.split(".", 1)[1]
+            act_data = payload.get("action_data") if isinstance(payload.get("action_data"), dict) else {}
+            item.update(
+                {
+                    "entity_id": eid,
+                    "operator": op,
+                    "target_value": target_val,
+                    "for_seconds": for_sec,
+                    "cooldown_minutes": cd_min,
+                    "title": str(payload.get("title") or f"⚡ {name}").strip(),
+                    "message": str(payload.get("message") or f"Dạ {{name}} hiện đang ở trạng thái {{state}} ạ.").strip(),
+                    "action_entity_id": act_eid,
+                    "action_service": act_srv,
+                    "action_data": dict(act_data),
+                }
+            )
+        elif u_type == "maintenance":
+            interval_days = max(1, int(payload.get("interval_days") or 30))
+            last_done = str(payload.get("last_done_date") or datetime.datetime.now().strftime("%Y-%m-%d")).strip()[:10]
+            try:
+                datetime.date.fromisoformat(last_done)
+            except ValueError:
+                last_done = datetime.datetime.now().strftime("%Y-%m-%d")
+            remind_hour = max(0, min(23, int(payload.get("remind_hour") if payload.get("remind_hour") is not None else 9)))
+            repeat_days = max(1, int(payload.get("repeat_every_days") or 3))
+            item.update(
+                {
+                    "interval_days": interval_days,
+                    "last_done_date": last_done,
+                    "remind_hour": remind_hour,
+                    "repeat_every_days": repeat_days,
+                    "entity_id": str(payload.get("entity_id") or "").strip(),
+                }
+            )
+        return item
+
+    def list_custom_utilities(self) -> list[dict[str, Any]]:
+        return [dict(u) for u in self._custom_utilities]
+
+    async def _persist_custom_utilities(self) -> None:
+        mem = getattr(self._sup, "memory_engine", None)
+        if mem is None or not hasattr(mem, "save_house_profile"):
+            return
+        try:
+            await mem.save_house_profile(
+                CUSTOM_UTILITIES_STORAGE_KEY,
+                {"items": list(self._custom_utilities)},
+            )
+        except Exception as exc:
+            logger.debug("Could not persist custom utilities: %s", exc)
+
+    async def import_custom_utilities(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = []
+        for raw in items:
+            if isinstance(raw, dict) and raw.get("type") in CUSTOM_UTILITY_TYPES:
+                try:
+                    normalized.append(self._normalize_custom_utility(raw, existing_id=str(raw.get("id") or "")))
+                except ValueError:
+                    continue
+        self._custom_utilities = normalized
+        await self._persist_custom_utilities()
+        return self.list_custom_utilities()
+
+    async def create_custom_utility(self, payload: dict[str, Any]) -> dict[str, Any]:
+        item = self._normalize_custom_utility(payload)
+        self._custom_utilities.append(item)
+        await self._persist_custom_utilities()
+        logger.info("Created custom utility [%s] (%s): %s", item["id"], item["type"], item["name"])
+        return dict(item)
+
+    async def update_custom_utility(self, uid: str, payload: dict[str, Any]) -> dict[str, Any]:
+        idx = next((i for i, u in enumerate(self._custom_utilities) if u["id"] == uid), -1)
+        if idx < 0:
+            raise ValueError(f"Không tìm thấy tiện ích tùy chỉnh '{uid}'")
+        merged = {**self._custom_utilities[idx], **payload}
+        item = self._normalize_custom_utility(merged, existing_id=uid)
+        self._custom_utilities[idx] = item
+        self._custom_state_since.pop(uid, None)
+        await self._persist_custom_utilities()
+        logger.info("Updated custom utility [%s]: %s", uid, item["name"])
+        return dict(item)
+
+    async def toggle_custom_utility(self, uid: str, enabled: bool) -> dict[str, Any]:
+        item = next((u for u in self._custom_utilities if u["id"] == uid), None)
+        if item is None:
+            raise ValueError(f"Không tìm thấy tiện ích tùy chỉnh '{uid}'")
+        item["enabled"] = bool(enabled)
+        if not enabled:
+            self._custom_state_since.pop(uid, None)
+        await self._persist_custom_utilities()
+        return dict(item)
+
+    async def delete_custom_utility(self, uid: str) -> bool:
+        before = len(self._custom_utilities)
+        self._custom_utilities = [u for u in self._custom_utilities if u["id"] != uid]
+        if len(self._custom_utilities) == before:
+            raise ValueError(f"Không tìm thấy tiện ích tùy chỉnh '{uid}'")
+        self._custom_last_run_date.pop(uid, None)
+        self._custom_state_prev.pop(uid, None)
+        self._custom_state_since.pop(uid, None)
+        self._custom_last_trigger_ts.pop(uid, None)
+        await self._persist_custom_utilities()
+        logger.info("Deleted custom utility [%s]", uid)
+        return True
+
+    def _matches_presence_condition(self, cond: str, snapshot: dict[str, Any]) -> bool:
+        if cond == "any":
+            return True
+        home, away, unknown = self._family_members_status(snapshot)
+        total = len(home) + len(away) + len(unknown)
+        if total == 0:
+            return True
+        if cond == "home":
+            return len(home) > 0
+        if cond == "away":
+            return len(home) == 0 and len(unknown) == 0 and len(away) > 0
+        return True
+
+    async def _send_custom_notify(
+        self,
+        *,
+        channel: str,
+        title: str,
+        message: str,
+        scenario: str,
+        now_dt: datetime.datetime,
+        force_tts: bool = False,
+    ) -> dict[str, bool]:
+        zalo_sent = False
+        tts_sent = False
+        if channel in ("zalo", "both") and self._sup.notifier is not None:
+            zalo_sent = await self._sup.notifier.send(
+                title=title,
+                message=message,
+                scenario=scenario,
+                mirror_tts=(channel == "zalo"),
+                now_dt=now_dt,
+            )
+        if channel in ("tts", "both"):
+            tts_sent = await self.speak_google_home(
+                message,
+                force=force_tts,
+                now_dt=now_dt,
+                skip_if_playing=not force_tts,
+                scenario=f"{scenario}_tts",
+            )
+        return {"zalo": zalo_sent, "tts": tts_sent}
+
+    async def _execute_custom_item(
+        self,
+        item: dict[str, Any],
+        now_dt: datetime.datetime,
+        *,
+        duration_min: int = 0,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        uid = item["id"]
+        u_type = item["type"]
+        channel = str(item.get("notify_channel") or "zalo")
+        action_results: list[dict[str, Any]] = []
+        notif_res = {"zalo": False, "tts": False}
+
+        if u_type == "schedule_action":
+            eid = str(item["entity_id"])
+            domain = eid.split(".", 1)[0]
+            service = str(item["service"])
+            if self._sup.current_mode in ("stage2_basic", "full_auto") or force:
+                exec_res = await self._sup.action_gateway.execute_plan(
+                    [
+                        ProposedAction(
+                            domain=domain,
+                            service=service,
+                            entity_id=eid,
+                            data=dict(item.get("service_data") or {}),
+                            reason=item.get("message") or f"Thực hiện lịch tiện ích: {item['name']}",
+                            manager="butler_custom",
+                        )
+                    ],
+                    mode=self._sup.current_mode,
+                )
+                action_results = [r.to_dict() for r in exec_res]
+            if channel != "none":
+                dev_name = self._sup.notifier.resolve_device_name(eid) if self._sup.notifier else eid
+                msg = str(item.get("message") or f"Dạ đến giờ {item['time']}, em đã thực hiện '{item['name']}' cho {dev_name} rồi ạ.")
+                notif_res = await self._send_custom_notify(
+                    channel=channel,
+                    title=str(item.get("title") or f"⏰ {item['name']}"),
+                    message=msg,
+                    scenario=f"custom_{uid}",
+                    now_dt=now_dt,
+                    force_tts=force,
+                )
+        elif u_type == "schedule_reminder":
+            notif_res = await self._send_custom_notify(
+                channel=channel,
+                title=str(item.get("title") or f"🔔 {item['name']}"),
+                message=str(item.get("message") or item["name"]),
+                scenario=f"custom_{uid}",
+                now_dt=now_dt,
+                force_tts=force,
+            )
+        elif u_type == "state_watch":
+            eid = str(item["entity_id"])
+            cur_state = str((self._sup.context_engine.get_state(eid) or {}).get("state") or "unknown")
+            dev_name = self._sup.notifier.resolve_device_name(eid) if self._sup.notifier else eid
+            act_eid = str(item.get("action_entity_id") or "").strip()
+            act_srv = str(item.get("action_service") or "").strip()
+            if act_eid and "." in act_eid and act_srv and (self._sup.current_mode in ("stage2_basic", "full_auto") or force):
+                act_domain = act_eid.split(".", 1)[0]
+                exec_res = await self._sup.action_gateway.execute_plan(
+                    [
+                        ProposedAction(
+                            domain=act_domain,
+                            service=act_srv,
+                            entity_id=act_eid,
+                            data=dict(item.get("action_data") or {}),
+                            reason=f"Tự động theo tiện ích '{item['name']}' ({dev_name} = {cur_state})",
+                            manager="butler_custom",
+                        )
+                    ],
+                    mode=self._sup.current_mode,
+                )
+                action_results = [r.to_dict() for r in exec_res]
+            if channel != "none":
+                raw_msg = str(item.get("message") or f"Dạ {dev_name} đang ở trạng thái {cur_state} ạ.")
+                try:
+                    msg = raw_msg.format(name=dev_name, state=cur_state, duration_min=max(1, duration_min))
+                except Exception:
+                    msg = raw_msg
+                notif_res = await self._send_custom_notify(
+                    channel=channel,
+                    title=str(item.get("title") or f"⚡ {item['name']}"),
+                    message=msg,
+                    scenario=f"custom_{uid}",
+                    now_dt=now_dt,
+                    force_tts=force,
+                )
+        elif u_type == "maintenance":
+            st_list = [m for m in self.get_maintenance_status(now_dt) if m.get("custom_id") == uid]
+            info = st_list[0] if st_list else {}
+            msg = (
+                f"Dạ nhắc lịch bảo trì '{item['name']}': đã qua {info.get('days_ago', 0)} ngày "
+                f"(chu kỳ {item.get('interval_days', 30)} ngày, mốc gần nhất {item.get('last_done_date')})."
+            )
+            notif_res = await self._send_custom_notify(
+                channel="zalo",
+                title=f"🔧 Nhắc bảo trì: {item['name']}",
+                message=msg,
+                scenario=f"custom_maint_{uid}",
+                now_dt=now_dt,
+                force_tts=force,
+            )
+
+        return {"id": uid, "name": item["name"], "type": u_type, "actions": action_results, "notified": notif_res}
+
+    async def test_custom_utility(self, uid: str, now_dt: datetime.datetime | None = None) -> dict[str, Any]:
+        item = next((u for u in self._custom_utilities if u["id"] == uid), None)
+        if item is None:
+            raise ValueError(f"Không tìm thấy tiện ích tùy chỉnh '{uid}'")
+        return await self._execute_custom_item(item, now_dt or datetime.datetime.now(), force=True)
+
+    async def _check_custom_utilities(
+        self,
+        now_dt: datetime.datetime,
+        now_ts: float,
+        snapshot: dict[str, Any],
+    ) -> list[str]:
+        if not self._custom_utilities:
+            return []
+        fired: list[str] = []
+        today = now_dt.strftime("%Y-%m-%d")
+        weekday = WEEKDAY_CODES[now_dt.weekday()]
+        cur_min = now_dt.hour * 60 + now_dt.minute
+
+        for item in list(self._custom_utilities):
+            if not item.get("enabled", True):
+                continue
+            uid = str(item["id"])
+            u_type = str(item["type"])
+            if not self._matches_presence_condition(str(item.get("presence_condition") or "any"), snapshot):
+                continue
+
+            if u_type in ("schedule_action", "schedule_reminder"):
+                days = item.get("days") or []
+                if days and weekday not in days:
+                    continue
+                if self._custom_last_run_date.get(uid) == today:
+                    continue
+                th, tm = self._parse_hhmm(item.get("time"), (-1, -1))
+                if th < 0:
+                    continue
+                target_min = th * 60 + tm
+                if target_min <= cur_min <= target_min + 5:
+                    self._custom_last_run_date[uid] = today
+                    await self._execute_custom_item(item, now_dt)
+                    fired.append(uid)
+
+            elif u_type == "state_watch":
+                eid = str(item.get("entity_id") or "")
+                st_raw = (self._sup.context_engine.get_state(eid) or {}).get("state")
+                if st_raw in (None, "unknown", "unavailable", ""):
+                    self._custom_state_since[uid] = None
+                    continue
+                cur_s = str(st_raw).strip()
+                prev_s = self._custom_state_prev.get(uid)
+                self._custom_state_prev[uid] = cur_s
+
+                op = str(item.get("operator") or "eq")
+                target = str(item.get("target_value") or "").strip()
+                matched = False
+                if op == "became":
+                    if prev_s is not None and prev_s.lower() != cur_s.lower():
+                        matched = (not target) or (cur_s.lower() == target.lower())
+                elif op == "eq":
+                    matched = cur_s.lower() == target.lower()
+                elif op == "neq":
+                    matched = cur_s.lower() != target.lower()
+                elif op in ("gt", "lt"):
+                    cur_f = self._safe_float(cur_s)
+                    tgt_f = self._safe_float(target)
+                    if cur_f is not None and tgt_f is not None:
+                        matched = (cur_f > tgt_f) if op == "gt" else (cur_f < tgt_f)
+
+                if not matched:
+                    self._custom_state_since[uid] = None
+                    continue
+
+                for_sec = float(item.get("for_seconds") or 0)
+                cd_sec = float(item.get("cooldown_minutes") or 15) * 60.0
+                if op == "became" and for_sec <= 0:
+                    if (now_ts - self._custom_last_trigger_ts.get(uid, 0.0)) >= cd_sec:
+                        self._custom_last_trigger_ts[uid] = now_ts
+                        await self._execute_custom_item(item, now_dt, duration_min=0)
+                        fired.append(uid)
+                else:
+                    since = self._custom_state_since.get(uid)
+                    if since is None:
+                        self._custom_state_since[uid] = now_ts
+                        since = now_ts
+                    held_sec = now_ts - since
+                    if held_sec >= for_sec and (now_ts - self._custom_last_trigger_ts.get(uid, 0.0)) >= cd_sec:
+                        self._custom_last_trigger_ts[uid] = now_ts
+                        await self._execute_custom_item(item, now_dt, duration_min=int(round(held_sec / 60.0)))
+                        fired.append(uid)
+
+            elif u_type == "maintenance":
+                # If built-in maintenance_reminders is OFF, still alert individually for custom maintenance items
+                if not self.is_enabled("maintenance_reminders", True):
+                    rem_h = int(item.get("remind_hour") if item.get("remind_hour") is not None else 9)
+                    rep_days = max(1, int(item.get("repeat_every_days") or 3))
+                    if now_dt.hour == rem_h:
+                        last_d = self._custom_last_run_date.get(uid, "")
+                        can_remind = True
+                        if last_d:
+                            try:
+                                can_remind = (now_dt.date() - datetime.date.fromisoformat(last_d)).days >= rep_days
+                            except ValueError:
+                                can_remind = True
+                        if can_remind:
+                            days_ago = self._parse_iso_days_ago(str(item.get("last_done_date") or ""), now_dt)
+                            if days_ago is not None and days_ago >= int(item.get("interval_days") or 30):
+                                self._custom_last_run_date[uid] = today
+                                await self._execute_custom_item(item, now_dt)
+                                fired.append(uid)
+
+        return fired
+
+    def get_builtin_applicability(self) -> dict[str, dict[str, Any]]:
+        """Describe which built-in modules match this house's configured devices & their active schedules."""
+        ek = self._energy_keys()
+        has_solar = bool(ek.get("pv_total_power") or ek.get("today_pv"))
+        has_battery = bool(ek.get("battery_soc"))
+        has_doors = bool(self._fridge_door_entity() or self._exterior_doors_map())
+        has_bedrooms = bool(self._managed_bedrooms())
+        has_curtains = bool(self._routines_cfg().get("curtains"))
+        has_morning_ac = bool(self._routines_cfg().get("morning_ac_entities"))
+        has_robot = bool(str(self._routines_cfg().get("robot_vacuum") or "").strip())
+        has_appliances = bool(self._routines_cfg().get("monitored_appliances"))
+        has_maint = bool(self._maintenance_items_cfg() or any(u.get("type") == "maintenance" for u in self._custom_utilities))
+        tts_cfg = self._cfg.get("google_home_tts") or {}
+        has_tts = bool(str(tts_cfg.get("tts_entity") or "").strip() and str(tts_cfg.get("speaker_entity") or "").strip())
+        has_weather_or_cal = bool(self._weather_entity() or str(self._routines_cfg().get("calendar_holiday") or "").strip() or self._routines_cfg().get("medicine_reminders"))
+
+        curtain_cfg = self._cfg.get("smart_curtain") or {}
+        robot_cfg = self._cfg.get("robot_vacuum") or {}
+        morn_cfg = self._cfg.get("morning_routines") or {}
+
+        return {
+            "fridge_and_doors": {
+                "applicable": has_doors,
+                "hint": "Cần cấu hình cửa tủ lạnh / cửa ngoài trong Thiết lập Nhà",
+                "schedule": f"Kiểm tra đêm {str((self._cfg.get('fridge_and_doors') or {}).get('bedtime_check_time', '22:30'))}",
+                "editable": {"bedtime_check_time": str((self._cfg.get("fridge_and_doors") or {}).get("bedtime_check_time", "22:30"))},
+            },
+            "solar_summary": {
+                "applicable": has_solar or has_battery,
+                "hint": "Chỉ áp dụng cho nhà có hệ thống điện mặt trời / pin lưu trữ",
+                "schedule": f"Hằng ngày lúc {str((self._cfg.get('solar_summary') or {}).get('time', '17:15'))}",
+                "editable": {"time": str((self._cfg.get("solar_summary") or {}).get("time", "17:15"))},
+            },
+            "daily_briefing": {
+                "applicable": True,
+                "hint": "Phù hợp mọi ngôi nhà",
+                "schedule": f"Hằng ngày lúc {str((self._cfg.get('daily_briefing') or {}).get('time', '21:30'))}",
+                "editable": {"time": str((self._cfg.get("daily_briefing") or {}).get("time", "21:30"))},
+            },
+            "battery_alerts": {
+                "applicable": has_battery,
+                "hint": "Chỉ áp dụng cho nhà có pin lưu trữ (inverter hybrid)",
+                "schedule": f"Kiểm tra tối {str((self._cfg.get('battery_alerts') or {}).get('evening_notify_time', '19:00'))}",
+                "editable": {"evening_notify_time": str((self._cfg.get("battery_alerts") or {}).get("evening_notify_time", "19:00"))},
+            },
+            "room_away": {
+                "applicable": has_bedrooms,
+                "hint": "Cần cấu hình phòng ngủ & chủ phòng trong Thiết lập Nhà",
+                "schedule": f"Sau {int((self._cfg.get('room_away') or {}).get('confirm_away_minutes', 15))} phút vắng",
+                "editable": {"confirm_away_minutes": int((self._cfg.get("room_away") or {}).get("confirm_away_minutes", 15))},
+            },
+            "away_mode": {
+                "applicable": True,
+                "hint": "Phù hợp mọi ngôi nhà có person.*",
+                "schedule": f"Sau {int((self._cfg.get('away_mode') or {}).get('confirm_away_minutes', 15))} phút cả nhà vắng",
+                "editable": {"confirm_away_minutes": int((self._cfg.get("away_mode") or {}).get("confirm_away_minutes", 15))},
+            },
+            "smart_curtain": {
+                "applicable": has_curtains,
+                "hint": "Chỉ áp dụng khi đã khai báo rèm motor trong Thiết lập Nhà",
+                "schedule": f"{curtain_cfg.get('open_morning', '08:00')} / {curtain_cfg.get('close_noon', '12:00')} / {curtain_cfg.get('open_afternoon', '16:00')} / {curtain_cfg.get('close_evening', '18:00')}",
+                "editable": {
+                    "open_morning": str(curtain_cfg.get("open_morning", "08:00")),
+                    "close_noon": str(curtain_cfg.get("close_noon", "12:00")),
+                    "open_afternoon": str(curtain_cfg.get("open_afternoon", "16:00")),
+                    "close_evening": str(curtain_cfg.get("close_evening", "18:00")),
+                },
+            },
+            "morning_ac_off": {
+                "applicable": has_morning_ac,
+                "hint": "Cần khai báo điều hòa cần tắt sáng trong Thiết lập Nhà",
+                "schedule": f"Hằng ngày lúc {str((self._cfg.get('morning_ac_off') or {}).get('time', '06:00'))}",
+                "editable": {"time": str((self._cfg.get("morning_ac_off") or {}).get("time", "06:00"))},
+            },
+            "morning_routines": {
+                "applicable": has_weather_or_cal,
+                "hint": "Cần cảm biến thời tiết hoặc lịch ngày lễ trong Thiết lập Nhà",
+                "schedule": f"Thời tiết {morn_cfg.get('weather_time', '06:20')} • Lễ {morn_cfg.get('holiday_time', '06:50')}",
+                "editable": {
+                    "weather_time": str(morn_cfg.get("weather_time", "06:20")),
+                    "holiday_time": str(morn_cfg.get("holiday_time", "06:50")),
+                },
+            },
+            "robot_vacuum": {
+                "applicable": has_robot,
+                "hint": "Chỉ áp dụng cho nhà có robot hút bụi (vacuum.*)",
+                "schedule": f"Nhắc {robot_cfg.get('warn_time', '16:15')} • Chạy {robot_cfg.get('start_time', '16:20')} • Về dock {robot_cfg.get('return_idle_time', '19:00')}",
+                "editable": {
+                    "warn_time": str(robot_cfg.get("warn_time", "16:15")),
+                    "start_time": str(robot_cfg.get("start_time", "16:20")),
+                    "return_idle_time": str(robot_cfg.get("return_idle_time", "19:00")),
+                },
+            },
+            "pump_heater_notify": {
+                "applicable": has_appliances,
+                "hint": "Hoặc dùng '+ Thêm tiện ích mới' → Theo dõi trạng thái cho bất kỳ thiết bị nào",
+                "schedule": "Theo dõi tức thì",
+                "editable": {},
+            },
+            "maintenance_reminders": {
+                "applicable": has_maint,
+                "hint": "Tự thêm hạng mục bảo trì ngay bên trên hoặc dùng nút HA",
+                "schedule": f"Nhắc lúc {int((self._cfg.get('maintenance_reminders') or {}).get('remind_hour', 9)):02d}:00",
+                "editable": {"remind_hour": int((self._cfg.get("maintenance_reminders") or {}).get("remind_hour", 9))},
+            },
+            "solar_surplus": {
+                "applicable": has_solar and has_battery,
+                "hint": "Chỉ áp dụng cho nhà có điện mặt trời + pin lưu trữ",
+                "schedule": f"Khung giờ {int((self._cfg.get('solar_surplus') or {}).get('start_hour', 9)):02d}h–{int((self._cfg.get('solar_surplus') or {}).get('end_hour', 15)):02d}h",
+                "editable": {},
+            },
+            "google_home_tts": {
+                "applicable": has_tts,
+                "hint": "Cần cấu hình TTS & Loa trong Thiết lập Nhà",
+                "schedule": f"Cho phép phát {tts_cfg.get('start_time', '06:15')}–{tts_cfg.get('end_time', '22:30')}",
+                "editable": {
+                    "start_time": str(tts_cfg.get("start_time", "06:15")),
+                    "end_time": str(tts_cfg.get("end_time", "22:30")),
+                },
+            },
+            "zalo_mirror_tts": {
+                "applicable": has_tts,
+                "hint": "Phát lại tin nhắn Zalo ra loa khi có người ở nhà",
+                "schedule": "Tự động theo khung giờ loa",
+                "editable": {},
+            },
+        }
+
     # --- Dashboard live status ---
     def get_rooms_away_status(self) -> list[dict[str, Any]]:
         members_labels = self._house().get("members") or {}
@@ -2301,6 +2963,8 @@ class ButlerUtilitiesEngine:
                 "evening_warned_date": self._bat_evening_warned_date or None,
             },
             "maintenance": self.get_maintenance_status(),
+            "custom_utilities": self.list_custom_utilities(),
+            "builtin_meta": self.get_builtin_applicability(),
             "last_solar_summary_date": self._last_solar_summary_date or None,
             "last_daily_briefing_date": self._last_daily_briefing_date or None,
             "last_solar_surplus_date": self._last_solar_surplus_date or None,

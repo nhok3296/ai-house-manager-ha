@@ -91,6 +91,42 @@ class HouseSetupSaveRequest(BaseModel):
     house_profile: dict[str, Any] | None = None
     settings: dict[str, Any] | None = None
     policies: dict[str, Any] | None = None
+    custom_utilities: list[dict[str, Any]] | None = None
+
+
+class CustomUtilityRequest(BaseModel):
+    type: str
+    name: str
+    enabled: bool = True
+    presence_condition: str = "any"
+    notify_channel: str = "zalo"
+    time: str | None = None
+    days: list[str] = Field(default_factory=list)
+    entity_id: str | None = None
+    service: str | None = None
+    service_data: dict[str, Any] = Field(default_factory=dict)
+    title: str | None = None
+    message: str | None = None
+    operator: str | None = None
+    target_value: str | None = None
+    for_seconds: int = 0
+    cooldown_minutes: int = 15
+    action_entity_id: str | None = None
+    action_service: str | None = None
+    action_data: dict[str, Any] = Field(default_factory=dict)
+    interval_days: int | None = None
+    last_done_date: str | None = None
+    remind_hour: int | None = None
+    repeat_every_days: int | None = None
+
+
+class CustomUtilityToggleRequest(BaseModel):
+    enabled: bool
+
+
+class BuiltinUtilityConfigRequest(BaseModel):
+    feature: str
+    updates: dict[str, Any] = Field(default_factory=dict)
 
 
 class TTSTestRequest(BaseModel):
@@ -337,8 +373,8 @@ async def retry_primary_model(request: Request) -> dict[str, Any]:
 async def switch_model(body: ModelSwitchRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     prov = body.provider.lower().strip()
-    if prov not in ("9router", "ollama", "openai"):
-        raise HTTPException(status_code=400, detail="Provider phải là '9router', 'ollama' hoặc 'openai'")
+    if prov not in ("9router", "ai_proxy_router", "ollama"):
+        raise HTTPException(status_code=400, detail="Provider phải là '9router', 'ai_proxy_router' hoặc 'ollama'")
     sup.ai_brain.switch_model(prov, body.model, fallback_provider=body.fallback_provider)
     if body.persist:
         await sup.persist_runtime_override(
@@ -358,10 +394,10 @@ async def switch_model(body: ModelSwitchRequest, request: Request) -> dict[str, 
                     update_env_key(env_file, "LLM_FALLBACK_PROVIDER", body.fallback_provider)
                 if prov == "9router":
                     update_env_key(env_file, "NINEROUTER_MODEL", body.model)
-                elif prov == "ollama":
-                    update_env_key(env_file, "OLLAMA_MODEL", body.model)
+                elif prov == "ai_proxy_router":
+                    update_env_key(env_file, "AI_PROXY_MODEL", body.model)
                 else:
-                    update_env_key(env_file, "OPENAI_MODEL", body.model)
+                    update_env_key(env_file, "OLLAMA_MODEL", body.model)
             except Exception:
                 pass
     return sup.ai_brain.get_status()
@@ -466,6 +502,86 @@ async def toggle_utility(body: UtilityToggleRequest, request: Request) -> dict[s
         raise HTTPException(status_code=400, detail=f"Tiện ích không hợp lệ: {body.feature}")
     await sup.utilities.set_feature_enabled_async(body.feature, body.enabled)
     return sup.utilities.get_status()
+
+
+@router.post("/utilities/builtin/config")
+async def update_builtin_utility_config(body: BuiltinUtilityConfigRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    if body.feature not in set(ALL_UTILITY_KEYS):
+        raise HTTPException(status_code=400, detail=f"Tiện ích không hợp lệ: {body.feature}")
+    settings = dict(sup.config.settings or {})
+    butler = dict(settings.get("butler_utilities") or {})
+    feat_cfg = dict(butler.get(body.feature) or {})
+    for k, v in (body.updates or {}).items():
+        if k == "enabled":
+            continue
+        feat_cfg[k] = v
+    butler[body.feature] = feat_cfg
+    settings["butler_utilities"] = butler
+    cfg_dir = sup.config.config_dir
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "settings.yaml").write_text(
+        yaml.safe_dump(settings, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    await sup.reload_house_config(sync_feature_toggles_from_settings=False)
+    return sup.utilities.get_status()
+
+
+@router.get("/utilities/custom")
+async def list_custom_utilities(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return {"items": sup.utilities.list_custom_utilities()}
+
+
+@router.post("/utilities/custom")
+async def create_custom_utility(body: CustomUtilityRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        item = await sup.utilities.create_custom_utility(body.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"item": item, "status": sup.utilities.get_status()}
+
+
+@router.put("/utilities/custom/{uid}")
+async def update_custom_utility(uid: str, body: CustomUtilityRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        item = await sup.utilities.update_custom_utility(uid, body.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"item": item, "status": sup.utilities.get_status()}
+
+
+@router.post("/utilities/custom/{uid}/toggle")
+async def toggle_custom_utility(uid: str, body: CustomUtilityToggleRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        item = await sup.utilities.toggle_custom_utility(uid, body.enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"item": item, "status": sup.utilities.get_status()}
+
+
+@router.post("/utilities/custom/{uid}/test")
+async def test_custom_utility(uid: str, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        result = await sup.utilities.test_custom_utility(uid)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"result": result, "status": sup.utilities.get_status()}
+
+
+@router.delete("/utilities/custom/{uid}")
+async def delete_custom_utility(uid: str, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        await sup.utilities.delete_custom_utility(uid)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"deleted": uid, "status": sup.utilities.get_status()}
 
 
 @router.post("/utilities/room-guest")
@@ -628,6 +744,7 @@ async def setup_get_config(request: Request) -> dict[str, Any]:
         "house_profile": sup.config.house_profile,
         "settings": sup.config.settings,
         "policies": sup.config.policies,
+        "custom_utilities": sup.utilities.list_custom_utilities(),
     }
 
 
@@ -666,6 +783,9 @@ async def setup_save_config(body: HouseSetupSaveRequest, request: Request) -> di
         saved_files.append("policies.yaml")
 
     await sup.reload_house_config(sync_feature_toggles_from_settings=(body.settings is not None))
+    if body.custom_utilities is not None:
+        await sup.utilities.import_custom_utilities(body.custom_utilities)
+        saved_files.append("custom_utilities")
     return {
         "saved": saved_files,
         "utilities_status": sup.utilities.get_status(),

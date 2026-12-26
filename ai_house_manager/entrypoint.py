@@ -95,13 +95,14 @@ def main() -> None:
     _set_opt("NINEROUTER_MODEL", "ninerouter_model", "auto")
     _set_opt("NINEROUTER_VISION_MODEL", "ninerouter_vision_model", "auto")
 
+    _set_opt("AI_PROXY_BASE_URL", "ai_proxy_base_url", "http://homeassistant.local:1236/v1")
+    _set_opt("AI_PROXY_API_KEY", "ai_proxy_api_key", "")
+    _set_opt("AI_PROXY_MODEL", "ai_proxy_model", "auto-ai")
+    _set_opt("AI_PROXY_VISION_MODEL", "ai_proxy_vision_model", "auto-vision")
+
     _set_opt("OLLAMA_BASE_URL", "ollama_base_url", "")
     _set_opt("OLLAMA_MODEL", "ollama_model", "qwen2.5:7b")
     _set_opt("OLLAMA_VISION_MODEL", "ollama_vision_model", "")
-
-    _set_opt("OPENAI_BASE_URL", "openai_base_url", "https://api.openai.com/v1")
-    _set_opt("OPENAI_API_KEY", "openai_api_key", "")
-    _set_opt("OPENAI_MODEL", "openai_model", "gpt-4o-mini")
 
     _set_opt("ZALO_ENABLED", "zalo_enabled", "true")
     _set_opt("LOG_LEVEL", "log_level", "INFO")
