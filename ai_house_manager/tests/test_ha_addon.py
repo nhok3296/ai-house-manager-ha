@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.4.0"
+    assert addon_cfg["version"] == "2.4.1"
     assert "ai_proxy_base_url" in addon_cfg["options"]
     assert "ai_proxy_api_key" in addon_cfg["options"]
     assert "ai_proxy_model" in addon_cfg["options"]
@@ -1898,3 +1898,88 @@ async def test_v240_butler_chat_learned_preferences_and_live_provider_config(tmp
 
 async def _async_val(val: Any) -> Any:
     return val
+
+
+@pytest.mark.asyncio
+async def test_v241_ai_proxy_cpu_optimization_headers_health_and_skip_routine_wakeups(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+
+    brain = AIBrain(
+        provider="ai_proxy_router",
+        fallback_provider="",
+        ai_proxy_base_url="http://homeassistant.local:1236/v1",
+        ai_proxy_api_key="sk-proxy-abc",
+    )
+    # 1. Headers disable Token Saver to prevent unnecessary CPU compression on compact smart-home JSON
+    hdrs = brain._ai_proxy_headers(bypass_cache=True)
+    assert hdrs["X-AI-Proxy-Token-Saver"] == "off"
+    assert hdrs["X-AI-Proxy-Cache"] == "bypass"
+
+    # 2. Periodic health check hits lightweight /health instead of /v1/models
+    checked_urls: list[str] = []
+
+    async def _fake_get(self, url, **kwargs):
+        checked_urls.append(str(url))
+        return httpx.Response(200, json={"status": "ok"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_get)
+    assert await brain._check_provider_health("ai_proxy_router") is True
+    assert checked_urls == ["http://homeassistant.local:1236/health"]
+
+    # 3. Supervisor skips routine non-critical EnergyManager/HomeManager LLM calls when nothing is actionable
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+    cfg = AppConfig(base_dir=tmp_path)
+
+    class _DummyHA:
+        async def call_service(self, domain, service, data=None):
+            return []
+
+        async def get_state(self, entity_id):
+            return {"entity_id": entity_id, "state": "off", "attributes": {}}
+
+        async def close(self):
+            pass
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self):
+            pass
+
+    ctx = ContextEngine(house_profile=cfg.house_profile)
+    gw = ActionGateway(_DummyHA(), PolicyEngine(cfg.policies), ctx)  # type: ignore[arg-type]
+    mem = MemoryEngine(tmp_path / "v241.db")
+    await mem.initialize()
+    sup = Supervisor(cfg, _DummyHA(), _DummyWS(), EventEngine(), ctx, brain, gw, mem)  # type: ignore[arg-type]
+    try:
+        healthy_snap = {
+            "energy_summary": {
+                "offgrid_shed": {"state": "off"},
+                "battery_soc": {"state": "72"},
+                "inverter_fault": {"state": "0"},
+            },
+            "climate_details": {"units": [{"entity_id": "climate.a", "hvac_mode": "off"}]},
+            "fan_details": [{"entity_id": "fan.a", "state": "off"}],
+            "presence": [{"entity_id": "person.nguyen", "state": "home"}],
+        }
+        assert sup._should_skip_routine_llm_call("energy_manager", healthy_snap) is True
+        assert sup._should_skip_routine_llm_call("home_manager", healthy_snap) is True
+
+        # When SOC is low or off-grid or an AC is running, DO NOT skip!
+        stressed_snap = {
+            **healthy_snap,
+            "energy_summary": {"offgrid_shed": {"state": "off"}, "battery_soc": {"state": "20"}},
+            "climate_details": {"units": [{"entity_id": "climate.a", "hvac_mode": "cool"}]},
+        }
+        assert sup._should_skip_routine_llm_call("energy_manager", stressed_snap) is False
+        assert sup._should_skip_routine_llm_call("home_manager", stressed_snap) is False
+    finally:
+        await sup.stop()
+        await mem.close()

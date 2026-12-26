@@ -717,19 +717,10 @@ class ButlerUtilitiesEngine:
             if (time.time() - self._last_mirror_tts_ts) < mirror_cd:
                 return False
 
+        # Zalo message was already phrased naturally by ButlerVoiceEngine; sanitize directly to spoken Vietnamese
+        # instead of firing a redundant second LLM call (saves 50% AI proxy CPU/tokens & cuts speaker latency).
         voice = getattr(self._sup, "voice_engine", None)
-        spoken_message = message
-        if voice is not None:
-            try:
-                spoken_message, _ = await voice.compose(
-                    scenario=f"mirror_{scenario}",
-                    base_message=message,
-                    channel="tts",
-                    now_dt=now_dt,
-                )
-            except Exception as exc:
-                logger.debug("Zalo mirror TTS compose skipped (%s): %s", scenario, exc)
-                spoken_message = voice._sanitize_output(message, "tts")
+        spoken_message = voice._sanitize_output(message, "tts") if voice is not None else message
 
         if not spoken_message or len(spoken_message.strip()) < 4:
             return False

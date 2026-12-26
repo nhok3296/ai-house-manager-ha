@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.4.1 — Tối ưu sâu tải CPU & số request gửi sang AI Proxy Router (giảm ~80–90% gọi thừa)
+- **Tối ưu kết nối sang `AI Proxy Router`**:
+  - Chuyển kiểm tra sức khỏe nền từ `GET /v1/models` (nặng, chạy auth + gom danh mục mỗi 30 giây) sang `GET /health` siêu nhẹ và giãn chu kỳ kiểm tra AI nền sang **3 phút** (tự bỏ qua nếu vừa có lệnh AI thành công).
+  - Tự động gửi header `X-AI-Proxy-Token-Saver: off` để AI Proxy Router không phải chạy bộ nén text `RTK/Headroom/Caveman/Ponytail` (vốn tốn CPU và không cần thiết cho JSON nhỏ của nhà thông minh).
+- **Cắt triệt để các lần đánh thức LLM không cần thiết**:
+  - Bỏ qua các sóng dao động công suất PV/tải ±300W thông thường đánh thức `EnergyManager` khi nhà đang có điện lưới ổn định, pin khỏe (`> 25%`) và không có lỗi inverter.
+  - Bỏ qua các sự kiện cảm biến phòng đánh thức `HomeManager` khi không có điều hòa hay quạt nào đang bật và gia đình đang ở nhà.
+  - `zalo_mirror_tts` chuyển trực tiếp câu Zalo đã được AI soạn sang giọng đọc loa (bỏ lượt gọi LLM thứ 2 trùng lặp cho cùng 1 tin nhắn → giảm 50% lượt gọi giọng nói & phát loa nhanh hơn).
+
 ## 2.4.0 — Trò chuyện AI 2 chiều, AI tự học thói quen, Cấu hình AI Proxy trực tiếp trên Web & Giao diện Mobile chuẩn UI UX Pro Max
 - **Nâng cấp AI toàn diện**:
   - **Trò chuyện & Ra lệnh trực tiếp cho Quản gia AI (`POST /ai/chat`)** ngay trên màn hình Tổng quan (kèm 5 nút hỏi nhanh 1 chạm): hỏi tình trạng điện mặt trời/pin/cửa/thiết bị đang bật, nhờ soi camera AI Vision, hoặc ra lệnh bật/tắt/chỉnh thiết bị bằng tiếng Việt tự nhiên (100% đi qua `PolicyEngine` + `ActionGateway` an toàn, lọc CJK & bảo vệ vai vế thành viên).

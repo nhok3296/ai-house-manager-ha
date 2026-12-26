@@ -754,6 +754,7 @@ class Supervisor:
             self.config.settings.get("supervisor", {}).get("manager_min_interval_sec", 180)
         )
         now = time.time()
+        pre_snap = self.context_engine.build_snapshot() if not has_critical else None
 
         async with self._eval_lock:
             for m_name in target_managers:
@@ -765,8 +766,47 @@ class Supervisor:
                         min_interval - (now - last_run),
                     )
                     continue
+                if not has_critical and pre_snap is not None and self._should_skip_routine_llm_call(m_name, pre_snap):
+                    logger.debug("Skipping routine %s LLM wakeup (no actionable condition).", m_name)
+                    continue
                 self._last_manager_run_ts[m_name] = time.time()
                 await self.run_manager_cycle(m_name)
+
+    def _should_skip_routine_llm_call(self, manager_name: str, snapshot: dict[str, Any]) -> bool:
+        """Avoid waking the LLM on routine sensor ripples when no device adjustment is actionable."""
+        if manager_name == "energy_manager":
+            es = snapshot.get("energy_summary") or {}
+            offgrid_st = str((es.get("offgrid_shed") or {}).get("state", "")).lower()
+            if offgrid_st == "on":
+                return False
+            fault_st = str((es.get("inverter_fault") or {}).get("state", "")).strip().lower()
+            if fault_st and fault_st not in ("0", "0.0", "none", "ok", "normal", "no_fault", "no fault", "unknown", "unavailable"):
+                return False
+            soc_raw = (es.get("battery_soc") or {}).get("state")
+            low_warn = float((self.config.settings.get("energy_limits") or {}).get("low_soc_warning_pct", 25))
+            if soc_raw not in (None, "unknown", "unavailable", ""):
+                try:
+                    if float(soc_raw) <= low_warn:
+                        return False
+                    # On-grid, healthy SOC > warning threshold, no inverter fault -> skip routine PV/load ripple LLM calls
+                    return True
+                except (TypeError, ValueError):
+                    pass
+            return False
+
+        if manager_name == "home_manager":
+            units = (snapshot.get("climate_details") or {}).get("units") or []
+            active_acs = [u for u in units if str(u.get("hvac_mode", "")).lower() in ("cool", "dry", "heat_cool")]
+            fans = snapshot.get("fan_details") or []
+            active_fans = [f for f in fans if str(f.get("state", "")).lower() == "on"]
+            family_home = any(
+                str(p.get("entity_id", "")).startswith("person.") and str(p.get("state", "")).lower() == "home"
+                for p in (snapshot.get("presence") or [])
+            )
+            # If 0 ACs and 0 fans are running while family is home, HomeManager has nothing to tune
+            if not active_acs and not active_fans and family_home:
+                return True
+        return False
 
     async def run_manager_cycle(self, manager_name: str) -> dict[str, Any]:
         """Run one analyze -> policy -> action cycle for a specific manager."""
@@ -1054,9 +1094,11 @@ class Supervisor:
     async def _watchdog_loop(self) -> None:
         sup_cfg = self.config.settings.get("supervisor", {})
         interval = float(sup_cfg.get("health_check_interval_sec", 30))
+        ai_health_interval = float(sup_cfg.get("ai_health_check_interval_sec", 180))
         stale_threshold = float(sup_cfg.get("ha_stale_threshold_sec", 120))
         report_interval = float(sup_cfg.get("periodic_report_interval_sec", 1800))
         climate_interval = float(sup_cfg.get("climate_optimize_interval_sec", 600))
+        last_ai_health = time.time()
         last_report = time.time()
         last_climate_opt = time.time()
         last_db_prune = time.time()
@@ -1074,8 +1116,15 @@ class Supervisor:
                 logger.warning("HA WebSocket stale (%.0fs); triggering REST re-sync.", age)
                 await self.sync_ha_states()
 
-            # 2. Check AI Brain health (latch anomaly once per outage episode to avoid DB spam every 30s)
-            self._last_ai_ok = await self.ai_brain.health_check()
+            # 2. Check AI Brain health periodically (every 3 min, skipped if a recent AI call already succeeded)
+            now_hc = time.time()
+            recent_ai_ok = (now_hc - float(getattr(self.ai_brain, "_last_success_ts", 0.0))) < ai_health_interval
+            if recent_ai_ok:
+                self._last_ai_ok = True
+                last_ai_health = now_hc
+            elif (now_hc - last_ai_health) >= ai_health_interval:
+                last_ai_health = now_hc
+                self._last_ai_ok = await self.ai_brain.health_check()
             max_ai_fail = int(sup_cfg.get("ai_max_consecutive_failures", 3))
             if self.ai_brain.consecutive_failures >= max_ai_fail:
                 if not self._ai_fail_anomaly_logged:

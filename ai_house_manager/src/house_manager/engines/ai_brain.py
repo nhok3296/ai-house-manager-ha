@@ -215,6 +215,7 @@ class AIBrain:
         self._cached_9r_catalog_ts: float = 0.0
         # Per-provider latency & reliability telemetry
         self._telemetry: dict[str, dict[str, Any]] = {}
+        self._last_success_ts: float = 0.0
 
     def get_model_for(self, provider: str) -> str:
         p = provider.lower()
@@ -320,6 +321,7 @@ class AIBrain:
             stat["calls_ok"] += 1
             stat["total_ms"] += max(0.0, latency_ms)
             stat["last_ms"] = int(round(latency_ms))
+            self._last_success_ts = time.time()
         else:
             stat["calls_err"] += 1
 
@@ -588,7 +590,11 @@ class AIBrain:
         return reason
 
     def _ai_proxy_headers(self, *, bypass_cache: bool = False) -> dict[str, str]:
-        headers: dict[str, str] = {"Content-Type": "application/json"}
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            # Smart-home prompts are already compact JSON; bypass heavy Token Saver CPU pipelines & coding-mode rewrites
+            "X-AI-Proxy-Token-Saver": "off",
+        }
         if self.ai_proxy_api_key:
             headers["Authorization"] = f"Bearer {self.ai_proxy_api_key}"
         if bypass_cache:
@@ -657,12 +663,7 @@ class AIBrain:
                 if p == "ai_proxy_router":
                     if not self.ai_proxy_base_url:
                         return False
-                    if self.ai_proxy_api_key:
-                        resp = await client.get(
-                            f"{self.ai_proxy_base_url}/models",
-                            headers={"Authorization": f"Bearer {self.ai_proxy_api_key}"},
-                        )
-                        return resp.status_code == 200
+                    # Use lightweight /health instead of /v1/models on periodic checks to avoid CPU/auth overhead on AI Proxy Router
                     resp = await client.get(self._ai_proxy_health_url())
                     return resp.status_code == 200
         except Exception:
