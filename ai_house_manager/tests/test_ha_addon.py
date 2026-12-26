@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.2.1"
+    assert addon_cfg["version"] == "2.2.2"
     assert "ollama_vision_model" in addon_cfg["options"]
     assert "ollama_vision_model" in addon_cfg["schema"]
     assert addon_cfg["ingress"] is True
@@ -1193,3 +1193,179 @@ async def test_v221_policy_and_gateway_block_hallucinated_nonexistent_entities()
     assert res[0].executed is False
     assert "không tồn tại" in res[0].policy_reason.lower()
     assert len(ha.calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_v222_energy_light_guard_home_off_ac_guard_and_cjk_filter() -> None:
+    from house_manager.engines.butler_voice import ButlerVoiceEngine
+    from house_manager.engines.policy_engine import ProposedAction
+    from house_manager.managers.energy_manager import EnergyManager
+    from house_manager.managers.home_manager import HomeManager
+
+    policies = load_yaml(ADDON_ROOT / "config" / "policies.yaml")
+    pe = PolicyEngine(policies, {"min_safe_soc_pct": 15, "low_soc_warning_pct": 25})
+
+    # 1. EnergyManager must NEVER have light.turn_off and PolicyEngine blocks it even when off-grid
+    em = EnergyManager()
+    assert "light.turn_off" not in em.allowed_services
+
+    snap_cooking_ongrid = {
+        "known_entity_ids": {
+            "light.den_downlight_bep",
+            "climate.gssmartac_cdb4",
+            "fan.phongbome_fan",
+        },
+        "presence": [{"entity_id": "person.nguyen", "state": "home"}],
+        "energy_summary": {
+            "battery_soc": {"entity_id": "sensor.inverter_battery", "state": "56"},
+            "load_power": {"entity_id": "sensor.inverter_load_power", "state": "8400"},
+            "offgrid_shed": {"entity_id": "input_boolean.offgrid_load_shed", "state": "off"},
+        },
+        "climate_details": {
+            "units": [{"entity_id": "climate.gssmartac_cdb4", "hvac_mode": "off", "setpoint": 26.0}]
+        },
+        "fan_details": [{"entity_id": "fan.phongbome_fan", "state": "off", "percentage": 0}],
+        "devices": {
+            "lights": [{"entity_id": "light.den_downlight_bep", "state": "on"}],
+            "climates": [{"entity_id": "climate.gssmartac_cdb4", "state": "off"}],
+            "fans": [{"entity_id": "fan.phongbome_fan", "state": "off"}],
+        },
+    }
+
+    # EnergyManager cannot turn off kitchen light OR AC/fan when ON-GRID with SOC=56%
+    d_em_light = pe.validate_action(
+        ProposedAction(domain="light", service="turn_off", entity_id="light.den_downlight_bep", manager="energy_manager"),
+        mode="full_auto",
+        context_snapshot=snap_cooking_ongrid,
+    )
+    assert d_em_light.allowed is False
+    assert "đèn" in d_em_light.reason.lower()
+
+    snap_ongrid_ac_running = {
+        **snap_cooking_ongrid,
+        "climate_details": {"units": [{"entity_id": "climate.gssmartac_cdb4", "hvac_mode": "cool", "setpoint": 26.0}]},
+        "devices": {
+            **snap_cooking_ongrid["devices"],
+            "climates": [{"entity_id": "climate.gssmartac_cdb4", "state": "cool"}],
+        },
+    }
+    d_em_ac_ongrid = pe.validate_action(
+        ProposedAction(domain="climate", service="turn_off", entity_id="climate.gssmartac_cdb4", manager="energy_manager"),
+        mode="full_auto",
+        context_snapshot=snap_ongrid_ac_running,
+    )
+    assert d_em_ac_ongrid.allowed is False
+    assert "điện lưới" in d_em_ac_ongrid.reason.lower()
+
+    # When off-grid outage happens: EnergyManager CAN shed AC, but STILL CANNOT turn off kitchen light!
+    snap_offgrid = {
+        **snap_ongrid_ac_running,
+        "energy_summary": {
+            "battery_soc": {"entity_id": "sensor.inverter_battery", "state": "20"},
+            "offgrid_shed": {"entity_id": "input_boolean.offgrid_load_shed", "state": "on"},
+        },
+    }
+    assert pe.validate_action(
+        ProposedAction(domain="climate", service="turn_off", entity_id="climate.gssmartac_cdb4", manager="energy_manager"),
+        mode="full_auto",
+        context_snapshot=snap_offgrid,
+    ).allowed is True
+    assert pe.validate_action(
+        ProposedAction(domain="light", service="turn_off", entity_id="light.den_downlight_bep", manager="energy_manager"),
+        mode="full_auto",
+        context_snapshot=snap_offgrid,
+    ).allowed is False
+
+    # EnergyManager.evaluate() strips climate/fan turn_off when ON-GRID & SOC=56%
+    captured_em: dict[str, Any] = {}
+
+    class _CaptureBrain:
+        async def reason(self, manager_name, system_prompt, context_payload, allowed_tools_desc):
+            captured_em[manager_name] = {"ctx": context_payload, "tools": list(allowed_tools_desc)}
+            from house_manager.engines.ai_brain import AIPlan
+
+            return AIPlan(manager=manager_name, summary="OK", no_action_needed=True, actions=[])
+
+    await em.evaluate(_CaptureBrain(), snap_cooking_ongrid, [])  # type: ignore[arg-type]
+    assert captured_em["energy_manager"]["tools"] == ["zalo_bot.send_message"]
+    assert captured_em["energy_manager"]["ctx"]["load_shedding_allowed"] is False
+
+    # 2. HomeManager strips climate.* when 0 ACs running and strips light.* when family is home
+    hm = HomeManager()
+    assert "climate.turn_on" not in hm.allowed_services
+    assert "fan.turn_on" not in hm.allowed_services
+    await hm.evaluate(_CaptureBrain(), snap_cooking_ongrid, [])  # type: ignore[arg-type]
+    hm_tools = captured_em["home_manager"]["tools"]
+    assert not any(t.startswith("climate.") for t in hm_tools)
+    assert not any(t.startswith("light.") for t in hm_tools)
+    assert not any(t.startswith("fan.") for t in hm_tools)
+    assert captured_em["home_manager"]["ctx"]["active_ac_count"] == 0
+
+    # PolicyEngine blocks HomeManager from touching OFF AC or turning off kitchen light while family is home
+    assert pe.validate_action(
+        ProposedAction(domain="climate", service="set_temperature", entity_id="climate.gssmartac_cdb4", data={"temperature": 27.0}, manager="home_manager"),
+        mode="full_auto",
+        context_snapshot=snap_cooking_ongrid,
+    ).allowed is False
+    assert pe.validate_action(
+        ProposedAction(domain="climate", service="set_hvac_mode", entity_id="climate.gssmartac_cdb4", data={"hvac_mode": "cool"}, manager="home_manager"),
+        mode="full_auto",
+        context_snapshot=snap_cooking_ongrid,
+    ).allowed is False
+    assert pe.validate_action(
+        ProposedAction(domain="light", service="turn_off", entity_id="light.den_downlight_bep", manager="home_manager"),
+        mode="full_auto",
+        context_snapshot=snap_cooking_ongrid,
+    ).allowed is False
+    # Deterministic room-away utility is STILL allowed to turn off forgotten lights
+    assert pe.validate_action(
+        ProposedAction(domain="light", service="turn_off", entity_id="light.den_downlight_bep", manager="butler_room_away"),
+        mode="full_auto",
+        context_snapshot=snap_cooking_ongrid,
+    ).allowed is True
+
+    # 3. CJK / Chinese leak filter in ButlerVoiceEngine & AIBrain + no AC parrot example in prompt
+    class _ChineseLeakBrain:
+        has_healthy_provider = True
+
+        async def generate_text(self, *args, **kwargs):
+            return (
+                "Dạ em vừa tắt Đèn trần phòng ngủ Bố Mẹ rồi ạ. Trời ngoài vẫn còn hơi阴冷，关掉卧室的灯可以节省一些电。",
+                "qwen2.5:7b",
+            )
+
+    voice = ButlerVoiceEngine(ai_brain=_ChineseLeakBrain())
+    base_vi = "Dạ em vừa tắt Đèn trần phòng ngủ Bố Mẹ rồi ạ."
+    out_text, meta = await voice.compose(
+        scenario="action_light_turn_off",
+        base_message=base_vi,
+        channel="zalo",
+        required_substrings=["Đèn trần phòng ngủ Bố Mẹ"],
+    )
+    assert meta["source"] == "template"
+    assert out_text == base_vi
+    assert "阴" not in out_text and "关" not in out_text
+
+    # AIBrain._parse_plan strips CJK summary/reason and drops CJK zalo_bot messages
+    cjk_plan = AIBrain._parse_plan(
+        "energy_manager",
+        '{"summary":"关闭灯光可以省电","no_action_needed":false,"actions":['
+        '{"domain":"zalo_bot","service":"send_message","data":{"title":"Báo cáo","message":"天气阴冷关灯省电"},"reason":"省电"}'
+        "]}",
+    )
+    assert "关" not in cjk_plan.summary and "省" not in cjk_plan.summary
+    assert len(cjk_plan.actions) == 0
+    assert cjk_plan.no_action_needed is True
+
+    # AIBrain.reason() prompt must NOT include the old AC parrot example
+    captured_prompt = ""
+    brain = AIBrain(provider="ollama", fallback_provider="")
+
+    async def _fake_call(provider, sys_p, usr_m):
+        nonlocal captured_prompt
+        captured_prompt = usr_m
+        return '{"summary":"Ổn định","no_action_needed":true,"actions":[]}', "qwen2.5:7b"
+
+    brain._call_provider = _fake_call  # type: ignore[method-assign]
+    await brain.reason("home_manager", "sys", {}, [])
+    assert "tăng nhẹ điều hòa" not in captured_prompt

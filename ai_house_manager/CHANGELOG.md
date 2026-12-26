@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.2.2 — Chặn tắt đèn khi đang sinh hoạt, khóa chặt lệnh điều hòa đang tắt & lọc tuyệt đối chữ Trung Quốc
+- **Cấm `EnergyManager` tắt đèn sinh hoạt & cắt tải nhầm khi còn điện lưới/pin khỏe**:
+  - Loại bỏ hoàn toàn `light.turn_off` khỏi `EnergyManager` và khóa cứng trong `PolicyEngine`: **không bao giờ** tắt đèn trong nhà vì mục đích tiết kiệm pin (ví dụ đang nấu ăn/ăn cơm dưới bếp với tải 8 kW, còn điện lưới và pin 56%).
+  - Chỉ cho phép `EnergyManager` đề xuất giảm tải điều hòa/quạt khi thực sự **mất điện lưới (`offgrid_shed = on`)** hoặc **pin xuống thấp (`SOC ≤ 25%`)**.
+- **Chặn tuyệt đối chỉnh điều hòa đang tắt & tắt đèn từ `HomeManager` khi có người ở nhà**:
+  - `HomeManager` tự động gỡ bỏ toàn bộ dịch vụ `climate.*` khỏi `allowed_services` khi không có điều hòa nào đang bật (`active_ac_count = 0`), gỡ `fan.*` khi không có quạt nào bật, và gỡ `light.*` khi gia đình đang ở nhà (việc tắt đèn quên đã do tiện ích Vắng phòng / Vắng nhà xử lý an toàn).
+  - Xóa câu ví dụ mồi chỉnh điều hòa trong prompt chung của `AIBrain` (nguyên nhân khiến model dự phòng Ollama `qwen2.5:7b` nhại nguyên văn câu `"Phòng đang mát nên em tăng nhẹ điều hòa cho dễ chịu ạ"` dù không bật điều hòa nào).
+  - Khóa cứng trong `PolicyEngine`: chặn `home_manager` tự bật hoặc chỉnh điều hòa đang `off`, và chặn tắt đèn sinh hoạt khi đang có thành viên ở nhà.
+- **Lọc tuyệt đối ký tự Trung Quốc / ngoại ngữ (CJK) từ model dự phòng Ollama**:
+  - `ButlerVoiceEngine` và `AIBrain` tự động phát hiện và loại bỏ mọi phản hồi lẫn Hán tự/ký tự ngoại ngữ từ `qwen2.5:7b`, chuyển mượt sang câu tiếng Việt chuẩn để không bao giờ lọt chữ Trung Quốc lên Zalo hay loa Google Home.
+
 ## 2.2.1 — Chặn tuyệt đối entity ảo do AI tự bịa (hallucination)
 - **Khóa cứng kiểm tra entity tồn tại trong `PolicyEngine` & `ActionGateway`**:
   - Mọi lệnh điều khiển thiết bị đều phải khớp với `known_entity_ids` có thật trên Home Assistant (`climate_details.units`, `fan_details`, `ContextEngine`).

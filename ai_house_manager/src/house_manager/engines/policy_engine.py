@@ -135,6 +135,46 @@ class PolicyEngine:
                         action,
                     )
 
+        # 2c. Manager-specific household comfort & energy load-shedding safety guards
+        mgr = (action.manager or "").strip().lower()
+        if mgr == "energy_manager":
+            if domain == "light":
+                return PolicyDecision(
+                    False,
+                    "Từ chối tắt đèn sinh hoạt: EnergyManager không được phép tắt đèn trong nhà",
+                    action,
+                )
+            if service == "turn_off" and domain in ("climate", "fan", "switch") and context_snapshot is not None:
+                if not self._is_energy_shed_allowed(context_snapshot):
+                    return PolicyDecision(
+                        False,
+                        "Từ chối cắt tải từ EnergyManager vì đang có điện lưới ổn định và pin còn trên ngưỡng cảnh báo",
+                        action,
+                    )
+
+        if mgr == "home_manager":
+            if domain in ("climate", "fan") and service == "turn_on":
+                return PolicyDecision(
+                    False,
+                    f"Từ chối tự bật {domain} đang tắt từ HomeManager: {entity_id}",
+                    action,
+                )
+            if domain == "light" and service == "turn_off" and context_snapshot is not None:
+                if self._is_family_home(context_snapshot):
+                    return PolicyDecision(
+                        False,
+                        f"Từ chối tắt đèn sinh hoạt khi đang có người ở nhà: {entity_id}",
+                        action,
+                    )
+            if domain == "climate" and service in ("set_temperature", "set_hvac_mode", "turn_off") and context_snapshot and entity_id:
+                cur_ac_state = self._get_climate_state(entity_id, context_snapshot)
+                if cur_ac_state in ("off", "unavailable", "unknown"):
+                    return PolicyDecision(
+                        False,
+                        f"Từ chối chỉnh điều hòa vì {entity_id} đang tắt ({cur_ac_state})",
+                        action,
+                    )
+
         # 3. Whitelist check for switch / script / notify
         approved = self._policies.get("approved_entities", {})
         if domain == "switch":
@@ -396,6 +436,54 @@ class PolicyEngine:
                     pass
 
         return None
+
+    @staticmethod
+    def _is_family_home(snapshot: dict[str, Any]) -> bool:
+        return any(
+            str(p.get("entity_id", "")).startswith("person.") and str(p.get("state", "")).lower() == "home"
+            for p in (snapshot.get("presence") or [])
+        )
+
+    @staticmethod
+    def _get_climate_state(entity_id: str, snapshot: dict[str, Any]) -> str | None:
+        units = (snapshot.get("climate_details") or {}).get("units") or []
+        for u in units:
+            if u.get("entity_id") == entity_id:
+                return str(u.get("hvac_mode", "")).lower() or None
+        for item in (snapshot.get("devices") or {}).get("climates") or []:
+            if item.get("entity_id") == entity_id:
+                return str(item.get("state", "")).lower() or None
+        return None
+
+    def _is_energy_shed_allowed(self, snapshot: dict[str, Any]) -> bool:
+        """Allow EnergyManager load-shedding ONLY during off-grid outage or low battery SOC <= low_soc_warning_pct."""
+        low_soc_warn = float(self._energy_limits.get("low_soc_warning_pct", 25))
+        es = snapshot.get("energy_summary") or {}
+        if es:
+            offgrid_st = str((es.get("offgrid_shed") or {}).get("state", "")).lower()
+            if offgrid_st == "on":
+                return True
+            soc_state = (es.get("battery_soc") or {}).get("state")
+            if soc_state not in (None, "unknown", "unavailable", ""):
+                try:
+                    return float(soc_state) <= low_soc_warn
+                except (TypeError, ValueError):
+                    pass
+
+        non_ess_keywords = ("phone", "iphone", "android", "watch", "door", "cua_", "contact", "lock", "vacuum", "robot", "remote")
+        for item in snapshot.get("energy", []):
+            eid = str(item.get("entity_id", "")).lower()
+            state = item.get("state")
+            if "offgrid_load_shed" in eid and str(state).lower() == "on":
+                return True
+            if any(k in eid for k in non_ess_keywords):
+                continue
+            if ("soc" in eid or eid == "sensor.inverter_battery") and state not in (None, "unknown", "unavailable", ""):
+                try:
+                    return float(state) <= low_soc_warn
+                except (TypeError, ValueError):
+                    pass
+        return False
 
     def _is_energy_stressed(self, snapshot: dict[str, Any]) -> bool:
         min_safe_soc = float(self._energy_limits.get("min_safe_soc_pct", 15))

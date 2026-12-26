@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +16,9 @@ import httpx
 from house_manager.engines.policy_engine import ProposedAction
 
 logger = logging.getLogger(__name__)
+
+# Reject/sanitize CJK (Chinese/Japanese/Korean) and Cyrillic leaks from multilingual fallback LLMs (e.g. qwen2.5)
+_FOREIGN_SCRIPT_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff]")
 
 QUOTA_ERROR_KEYWORDS = (
     "quota",
@@ -453,9 +457,10 @@ class AIBrain:
                 "instruction": (
                     "Phân tích dữ liệu thực tế. Chỉ dùng entity_id có trong context và dịch vụ có trong allowed_services. "
                     "Trường 'service' CHỈ ghi tên ngắn (vd: 'turn_on', 'close_cover', 'send_message'), KHÔNG lặp tên domain. "
-                    "VĂN PHONG QUẢN GIA: Các trường 'summary', 'reason' và nội dung gửi Zalo phải viết bằng tiếng Việt tự nhiên, "
-                    "lịch sự như người quản gia báo cáo cho chủ nhà (vd: 'Phòng đang mát nên em tăng nhẹ điều hòa cho dễ chịu ạ'), "
-                    "KHÔNG viết mã kỹ thuật hay tên entity_id vào trong câu văn lý do/tin nhắn. "
+                    "VĂN PHONG QUẢN GIA: Các trường 'summary', 'reason' và nội dung gửi Zalo BẮT BUỘC viết 100% bằng tiếng Việt (chữ Quốc ngữ) tự nhiên, "
+                    "lịch sự như người quản gia báo cáo cho chủ nhà (vd: 'Dạ mọi thiết bị trong nhà hiện hoạt động ổn định, chưa cần điều chỉnh gì ạ'), "
+                    "TUYỆT ĐỐI KHÔNG trộn chữ Trung Quốc (Hán tự) hay ngoại ngữ khác, KHÔNG viết mã kỹ thuật hay tên entity_id vào trong câu văn lý do/tin nhắn. "
+                    "TUYỆT ĐỐI KHÔNG đề xuất hành động cho thiết bị đang tắt hoặc không có trong allowed_services. "
                     "Nếu không cần can thiệp, đặt no_action_needed=true và actions=[]. "
                     "Trả về DUY NHẤT JSON hợp lệ theo schema: "
                     '{"summary": str, "risk_level": "low|medium|high|critical", '
@@ -1108,14 +1113,21 @@ class AIBrain:
         except (TypeError, ValueError):
             conf = 0.0
 
+        activity_str = str(parsed.get("activity", ""))
+        reason_str = str(parsed.get("reason", ""))
+        if _FOREIGN_SCRIPT_RE.search(activity_str):
+            activity_str = "Đã kiểm tra hình ảnh camera"
+        if _FOREIGN_SCRIPT_RE.search(reason_str):
+            reason_str = "Đã phân tích khung hình camera thực tế."
+
         return VisionVerificationResult(
             camera_key=camera_key,
             verified=True,
             has_real_person=bool(parsed.get("has_real_person", False)),
             suspicious=bool(parsed.get("suspicious", False)),
             confidence=conf,
-            activity=str(parsed.get("activity", "")),
-            reason=str(parsed.get("reason", "")),
+            activity=activity_str,
+            reason=reason_str,
             provider_used=provider,
             model_used=model,
             used_fallback=used_fallback,
@@ -1216,6 +1228,9 @@ class AIBrain:
 
             data = dict(item.get("data")) if isinstance(item.get("data"), dict) else {}
             reason = str(item.get("reason", ""))
+            if _FOREIGN_SCRIPT_RE.search(reason):
+                logger.warning("Stripped foreign-script action reason from %s: %s", manager_name, reason[:80])
+                reason = ""
             raw_eid = item.get("entity_id")
 
             # Normalize script.<script_name> emitted as service instead of script.turn_on + entity_id
@@ -1233,6 +1248,9 @@ class AIBrain:
             if domain == "zalo_bot" and service == "send_message":
                 data.setdefault("title", "🏠 Quản gia báo cáo")
                 data.setdefault("message", reason or str(parsed.get("summary", "Dạ em xin báo tình hình ngôi nhà ạ.")))
+                if _FOREIGN_SCRIPT_RE.search(str(data.get("message", ""))) or _FOREIGN_SCRIPT_RE.search(str(data.get("title", ""))):
+                    logger.warning("Dropped foreign-script zalo_bot.send_message from %s", manager_name)
+                    continue
                 raw_eid = None
 
             eids = (
@@ -1253,11 +1271,23 @@ class AIBrain:
                     )
                 )
 
+        no_action = bool(parsed.get("no_action_needed", len(actions) == 0))
+        if not actions:
+            no_action = True
+        summary = str(parsed.get("summary", ""))
+        if _FOREIGN_SCRIPT_RE.search(summary):
+            logger.warning("Replaced foreign-script summary from %s: %s", manager_name, summary[:80])
+            summary = (
+                "Dạ hệ thống đã kiểm tra tình trạng ngôi nhà, hiện chưa cần điều chỉnh ạ."
+                if no_action
+                else "Dạ em đề xuất điều chỉnh thiết bị cho phù hợp với ngôi nhà ạ."
+            )
+
         return AIPlan(
             manager=manager_name,
-            summary=str(parsed.get("summary", "")),
+            summary=summary,
             risk_level=str(parsed.get("risk_level", "low")),
-            no_action_needed=bool(parsed.get("no_action_needed", len(actions) == 0)),
+            no_action_needed=no_action,
             conflicts=[str(c) for c in (parsed.get("conflicts") or [])],
             actions=actions,
             raw_response=raw,

@@ -42,6 +42,9 @@ _ENTITY_ID_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Reject CJK (Chinese/Japanese/Korean) and Cyrillic leaks from multilingual fallback models like qwen2.5
+_FOREIGN_SCRIPT_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff]")
+
 # Multi-variant natural Vietnamese fallback templates (used instantaneously when AI is offline/timed out/disabled)
 _LOCAL_VARIANTS: dict[str, list[str]] = {
     "fridge_open_zalo": [
@@ -317,6 +320,8 @@ class ButlerVoiceEngine:
             return False
         if _ENTITY_ID_RE.search(candidate):
             return False
+        if _FOREIGN_SCRIPT_RE.search(candidate):
+            return False
         cand_lower = candidate.lower()
         for req in required_substrings or []:
             req_s = str(req or "").strip()
@@ -383,7 +388,8 @@ class ButlerVoiceEngine:
             "QUY TẮC BẮT BUỘC: "
             "1) Giữ chính xác 100% mọi con số (%, kWh, kW, W, °C, phút, giờ) và tên riêng (tên cửa, tên phòng, tên thiết bị, tên thành viên, tên ngày lễ). "
             "2) KHÔNG thêm thông tin bịa đặt, KHÔNG viết mã kỹ thuật (light.*, sensor.*, cover.*). "
-            "3) Chỉ trả về DUY NHẤT nội dung câu nói/tin nhắn tiếng Việt hoàn chỉnh, không giải thích, không đặt trong dấu ngoặc kép."
+            "3) BẮT BUỘC viết 100% bằng tiếng Việt (chữ Quốc ngữ), TUYỆT ĐỐI KHÔNG trộn chữ Trung Quốc (Hán tự) hay ký tự ngoại ngữ nào. "
+            "4) Chỉ trả về DUY NHẤT nội dung câu nói/tin nhắn tiếng Việt hoàn chỉnh, không giải thích, không đặt trong dấu ngoặc kép."
         )
 
         ctx_parts = [f"Thời điểm: {ctx['time_of_day']} ({ctx['clock']})"]
