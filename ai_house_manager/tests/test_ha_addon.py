@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.2.2"
+    assert addon_cfg["version"] == "2.2.3"
     assert "ollama_vision_model" in addon_cfg["options"]
     assert "ollama_vision_model" in addon_cfg["schema"]
     assert addon_cfg["ingress"] is True
@@ -1369,3 +1369,43 @@ async def test_v222_energy_light_guard_home_off_ac_guard_and_cjk_filter() -> Non
     brain._call_provider = _fake_call  # type: ignore[method-assign]
     await brain.reason("home_manager", "sys", {}, [])
     assert "tăng nhẹ điều hòa" not in captured_prompt
+
+
+@pytest.mark.asyncio
+async def test_v223_silent_on_ai_quota_and_fallback_failover() -> None:
+    class _SpyHA:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.calls.append((domain, service, dict(data or {})))
+            return []
+
+    ha = _SpyHA()
+    notifier = ZaloNotifier(ha, enabled=True, dedup_sec=0)  # type: ignore[arg-type]
+
+    # Switching to backup / out-of-token / 429 / cooldown must NEVER send Zalo or TTS
+    assert (
+        await notifier.report_anomaly(
+            "ai_brain",
+            "medium",
+            "Đã tự động chuyển sang AI dự phòng 'ollama' (qwen2.5:7b). Lý do: 9router hết token/quota (HTTP 429)",
+        )
+        is False
+    )
+    assert (
+        await notifier.report_anomaly(
+            "ai_brain",
+            "medium",
+            "AI lỗi ở energy_manager: Toàn bộ model 9router đang hết quota hoặc tạm nghỉ cooldown",
+        )
+        is False
+    )
+    assert len(ha.calls) == 0
+
+    # Real HA disconnect anomaly still notifies normally
+    assert (
+        await notifier.report_anomaly("supervisor", "high", "Mất kết nối HA REST: timeout")
+        is True
+    )
+    assert len(ha.calls) == 1

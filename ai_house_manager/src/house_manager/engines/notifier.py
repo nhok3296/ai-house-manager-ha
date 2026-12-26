@@ -263,14 +263,17 @@ class ZaloNotifier:
             return False
 
         desc_l = (description or "").lower()
-        if "dự phòng" in desc_l or "backup" in desc_l:
-            return await self.send(
-                title="ℹ️ Quản gia thông báo nhỏ",
-                message=(
-                    "Dạ nguồn AI chính đang tạm hết lượt hoặc nghỉ ngắn, em đã tự chuyển sang chế độ "
-                    "dự phòng ngay trên máy nhà nên mọi việc vẫn vận hành bình thường ạ."
-                ),
+        # Silent on AI token/quota exhaustion or automatic failover to local backup (logged in Web UI only)
+        if (
+            "dự phòng" in desc_l
+            or "backup" in desc_l
+            or any(
+                k in desc_l
+                for k in ("hết token", "hết quota", "quota", "rate_limit", "rate limit", "hết lượt", "429", "402", "cooldown")
             )
+        ):
+            logger.info("Suppressed Zalo/TTS notification for AI quota/fallback event (%s): %s", source, description)
+            return False
         if "mất kết nối ha" in desc_l:
             return await self.send(
                 title="⚠️ Quản gia tạm mất kết nối nhà thông minh",

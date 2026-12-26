@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.2.3 — Tắt thông báo Zalo/Loa khi hết token hoặc tự chuyển sang AI dự phòng
+- **Chuyển AI dự phòng hoàn toàn im lặng (không gửi Zalo, không phát loa Google Home)**:
+  - Khi nguồn AI chính (`9Router`) tạm hết lượt/token (`429`/`402`/cooldown) hoặc tự chuyển sang chế độ dự phòng (`Ollama`), hệ thống chỉ ghi nhận nhẹ nhàng trong nhật ký Web Dashboard, không nhắn Zalo hay làm phiền gia đình qua loa nữa.
+
 ## 2.2.2 — Chặn tắt đèn khi đang sinh hoạt, khóa chặt lệnh điều hòa đang tắt & lọc tuyệt đối chữ Trung Quốc
 - **Cấm `EnergyManager` tắt đèn sinh hoạt & cắt tải nhầm khi còn điện lưới/pin khỏe**:
   - Loại bỏ hoàn toàn `light.turn_off` khỏi `EnergyManager` và khóa cứng trong `PolicyEngine`: **không bao giờ** tắt đèn trong nhà vì mục đích tiết kiệm pin (ví dụ đang nấu ăn/ăn cơm dưới bếp với tải 8 kW, còn điện lưới và pin 56%).

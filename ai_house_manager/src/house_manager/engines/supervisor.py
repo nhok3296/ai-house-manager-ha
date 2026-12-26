@@ -778,7 +778,7 @@ class Supervisor:
         plan_dict = plan.to_dict()
         await self.memory_engine.log_decision(plan_dict)
 
-        # Notify once when primary (e.g. 9router) fails over to backup (ollama)
+        # Log quietly when primary (e.g. 9router) fails over to backup (ollama); never spam Zalo/TTS
         now_fb = self.ai_brain.using_fallback
         if now_fb and not self._was_using_fallback:
             self._was_using_fallback = True
@@ -786,18 +786,20 @@ class Supervisor:
                 f"Đã tự động chuyển sang AI dự phòng '{self.ai_brain.active_provider}' "
                 f"({self.ai_brain.active_model}). Lý do: {self.ai_brain.fallback_reason}"
             )
-            await self.memory_engine.log_anomaly("ai_brain", "medium", fb_msg)
-            if self.notifier is not None:
-                await self.notifier.report_anomaly("ai_brain", "medium", fb_msg)
+            await self.memory_engine.log_anomaly("ai_brain", "low", fb_msg)
         elif not now_fb and self._was_using_fallback:
             self._was_using_fallback = False
 
         if plan.error:
-            await self.memory_engine.log_anomaly(
-                "ai_brain", "medium", f"AI lỗi ở {manager_name}: {plan.error}"
+            err_msg = f"AI lỗi ở {manager_name}: {plan.error}"
+            await self.memory_engine.log_anomaly("ai_brain", "medium", err_msg)
+            err_l = str(plan.error).lower()
+            is_quota_err = any(
+                k in err_l
+                for k in ("hết token", "hết quota", "quota", "rate_limit", "rate limit", "hết lượt", "429", "402", "cooldown")
             )
-            if self.notifier is not None and self.ai_brain.consecutive_failures >= 2:
-                await self.notifier.report_anomaly("ai_brain", "medium", f"AI lỗi ở {manager_name}: {plan.error}")
+            if self.notifier is not None and self.ai_brain.consecutive_failures >= 2 and not is_quota_err:
+                await self.notifier.report_anomaly("ai_brain", "medium", err_msg)
             return {"plan": plan_dict, "execution": []}
 
         if plan.risk_level in ("high", "critical") and self.notifier is not None:
