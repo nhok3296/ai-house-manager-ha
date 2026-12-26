@@ -15,6 +15,12 @@ class ContextEngine:
         self._last_full_sync: float = 0.0
         self._recent_actions: list[dict[str, Any]] = []
         self._house_profile: dict[str, Any] = house_profile or {}
+        self._snapshot_cache: dict[str, Any] | None = None
+        self._snapshot_cache_ts: float = 0.0
+
+    def _invalidate_snapshot_cache(self) -> None:
+        self._snapshot_cache = None
+        self._snapshot_cache_ts = 0.0
 
     @property
     def entity_count(self) -> int:
@@ -33,10 +39,12 @@ class ContextEngine:
                 new_map[eid] = item
         self._states = new_map
         self._last_full_sync = time.time()
+        self._invalidate_snapshot_cache()
 
     async def update_state(self, entity_id: str, state_obj: dict[str, Any]) -> None:
         """Update a single entity state from WebSocket state_changed."""
         self._states[entity_id] = state_obj
+        self._invalidate_snapshot_cache()
 
     def get_state(self, entity_id: str) -> dict[str, Any] | None:
         return self._states.get(entity_id)
@@ -48,6 +56,7 @@ class ContextEngine:
         self._recent_actions.append(action_record)
         if len(self._recent_actions) > 50:
             self._recent_actions = self._recent_actions[-50:]
+        self._invalidate_snapshot_cache()
 
     def _compact_entity(self, eid: str, obj: dict[str, Any]) -> dict[str, Any]:
         attrs = obj.get("attributes") or {}
@@ -62,6 +71,7 @@ class ContextEngine:
 
     def update_house_profile(self, house_profile: dict[str, Any]) -> None:
         self._house_profile = house_profile or {}
+        self._invalidate_snapshot_cache()
 
     @staticmethod
     def detect_season(month: int, region: str = "tropical_central") -> dict[str, str]:
@@ -128,7 +138,11 @@ class ContextEngine:
         return cls.detect_season(month, region="tropical_central")
 
     def build_snapshot(self) -> dict[str, Any]:
-        """Build a structured, token-efficient snapshot of the house for AI & APIs."""
+        """Build a structured, token-efficient snapshot of the house for AI & APIs (1s read cache)."""
+        now_ts = time.time()
+        if self._snapshot_cache is not None and (now_ts - self._snapshot_cache_ts) < 1.0:
+            return dict(self._snapshot_cache)
+
         presence: list[dict[str, Any]] = []
         active_devices: list[dict[str, Any]] = []
         lights: list[dict[str, Any]] = []
@@ -209,8 +223,8 @@ class ContextEngine:
         region = str((self._house_profile.get("house") or {}).get("climate_region") or "tropical_central")
         season_info = self.detect_season(now_dt.month, region=region)
 
-        return {
-            "timestamp": time.time(),
+        snapshot = {
+            "timestamp": now_ts,
             "local_time": now_dt.strftime("%H:%M %d/%m/%Y"),
             "local_hour": now_dt.hour,
             "month": now_dt.month,
@@ -233,6 +247,9 @@ class ContextEngine:
             "environment": environment,
             "recent_actions": self._recent_actions[-10:],
         }
+        self._snapshot_cache = snapshot
+        self._snapshot_cache_ts = now_ts
+        return dict(snapshot)
 
     def _build_energy_summary(self) -> dict[str, Any]:
         key_map = (

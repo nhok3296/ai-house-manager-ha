@@ -73,6 +73,8 @@ class Supervisor:
         self._security_auto_off_tasks: dict[str, asyncio.Task[None]] = {}
         # Per-manager cooldown for non-critical event batches to avoid LLM bursts
         self._last_manager_run_ts: dict[str, float] = {}
+        # Per-camera cooldown for Vision intruder alerts (prevent repeated alerts during one visit)
+        self._last_camera_alert_ts: dict[str, float] = {}
         # Track fallback transition so we only alert Zalo once when switching to backup
         self._was_using_fallback: bool = False
         # Latch AI failure anomaly so watchdog doesn't spam DB every 30s during prolonged outage
@@ -401,7 +403,12 @@ class Supervisor:
             return False
 
     def _extract_camera_keys_from_batch(self, batch: list[NormalizedEvent]) -> tuple[list[str], bool]:
-        """Identify camera keys triggered by person detection and whether non-camera security events exist."""
+        """Identify camera keys triggered by person detection and whether non-camera security events exist.
+
+        Any Frigate/camera sub-entity belonging to a configured camera (e.g. *_all_occupancy,
+        *_car_occupancy, *_motorcycle_occupancy, *_motion, camera.<key>) is treated as a camera event
+        so it NEVER leaks to blind text-only SecurityManager without Vision photo verification.
+        """
         cam_map = self.config.settings.get("security_vision", {}).get("camera_map", {})
         cam_keys: list[str] = []
         has_other_security = False
@@ -410,18 +417,61 @@ class Supervisor:
             if ev.category != "security":
                 continue
             eid = ev.entity_id.lower()
-            matched_cam = None
-            for cam_key in cam_map:
-                if (
-                    eid == f"binary_sensor.{cam_key}_person_occupancy"
-                    or eid == f"image.{cam_key}_person"
-                ) and ev.new_state != "off":
-                    matched_cam = cam_key
+            matched_person_cam: str | None = None
+            belongs_to_camera = False
+
+            for cam_key, cam_info in cam_map.items():
+                ck = str(cam_key).lower()
+                cam_entity = str((cam_info or {}).get("camera") or f"camera.{ck}").lower() if isinstance(cam_info, dict) else f"camera.{ck}"
+                custom_person = str((cam_info or {}).get("person_sensor") or "").lower() if isinstance(cam_info, dict) else ""
+
+                is_person_trigger = (
+                    eid == f"binary_sensor.{ck}_person_occupancy"
+                    or eid == f"image.{ck}_person"
+                    or (custom_person and eid == custom_person)
+                )
+                if is_person_trigger:
+                    belongs_to_camera = True
+                    if ev.new_state not in ("off", "unavailable", "unknown", None):
+                        matched_person_cam = cam_key
                     break
-            if matched_cam:
-                if matched_cam not in cam_keys:
-                    cam_keys.append(matched_cam)
-            else:
+
+                # Any other sub-entity belonging to this configured camera
+                if (
+                    eid == cam_entity
+                    or eid.startswith(f"binary_sensor.{ck}_")
+                    or eid.startswith(f"image.{ck}_")
+                    or eid.startswith(f"sensor.{ck}_")
+                ):
+                    belongs_to_camera = True
+                    break
+
+            # Also treat unmapped Frigate camera occupancy/motion/camera.* entities (not camera_server health) as camera-only
+            if not belongs_to_camera:
+                is_cam_server_health = "camera_server" in eid and not any(
+                    k in eid for k in ("occupancy", "motion", "person", "car", "motorcycle", "dog", "cat", "detected")
+                )
+                if not is_cam_server_health and (
+                    ev.domain == "camera"
+                    or any(
+                        k in eid
+                        for k in (
+                            "_person_occupancy",
+                            "_all_occupancy",
+                            "_car_occupancy",
+                            "_motorcycle_occupancy",
+                            "_dog_occupancy",
+                            "_cat_occupancy",
+                            "_motion",
+                        )
+                    )
+                ):
+                    belongs_to_camera = True
+
+            if matched_person_cam:
+                if matched_person_cam not in cam_keys:
+                    cam_keys.append(matched_person_cam)
+            elif not belongs_to_camera:
                 has_other_security = True
         return cam_keys, has_other_security
 
@@ -485,6 +535,34 @@ class Supervisor:
                 "actions": [],
             }
 
+        # Per-camera Vision alert cooldown: prevent repeated photo alerts for the same ongoing presence
+        alert_cooldown_sec = float(vis_cfg.get("alert_cooldown_sec", 300))
+        if trigger_alert and alert_cooldown_sec > 0:
+            last_alert_ts = self._last_camera_alert_ts.get(camera_key, 0.0)
+            if (time.time() - last_alert_ts) < alert_cooldown_sec:
+                remaining = int(alert_cooldown_sec - (time.time() - last_alert_ts))
+                logger.info(
+                    "Skipping repeated Vision alert check for %s (cooldown %ds remaining).",
+                    camera_key,
+                    remaining,
+                )
+                return {
+                    "camera_key": camera_key,
+                    "images_analyzed": 0,
+                    "should_alert": False,
+                    "zalo_sent": False,
+                    "vision": {
+                        "camera_key": camera_key,
+                        "verified": True,
+                        "has_real_person": False,
+                        "suspicious": False,
+                        "confidence": 1.0,
+                        "activity": "Đang trong thời gian giãn cách cảnh báo",
+                        "reason": f"Đã vừa gửi cảnh báo cho khu vực {area_name} trước đó, tạm giãn cách {remaining}s để tránh lặp tin.",
+                    },
+                    "actions": [],
+                }
+
         # Capture ONE authoritative snapshot file and analyze THAT exact JPEG (never mix stale Frigate images!)
         images: list[bytes] = []
         captured_photo_path: str | None = None
@@ -529,24 +607,9 @@ class Supervisor:
         actions_executed: list[dict[str, Any]] = []
         zalo_sent = False
         if should_alert and trigger_alert:
-            caption = (
-                f"🚨 Quản gia báo động an ninh — {area_name}\n"
-                f"Dạ em quan sát thấy có người khả nghi ở khu vực {area_name.lower()} "
-                f"(mức độ chắc chắn {int(res.confidence * 100)}%).\n"
-                f"• Ghi nhận: {res.activity}\n"
-                f"• Nhận định: {res.reason}\n"
-                f"Gia đình kiểm tra giúp em ngay nhé ạ!"
-            )
-            if self.notifier is not None:
-                zalo_sent = await self.notifier.send_camera_alert_photo(
-                    cam_entity,
-                    camera_key,
-                    caption,
-                    existing_photo_path=captured_photo_path,
-                    camera_label=area_name,
-                )
-
+            self._last_camera_alert_ts[camera_key] = time.time()
             # Turn on deterrent light ONLY at night and auto-off after 5 minutes
+            deterrent_turned_on = False
             if is_night and deterrent_light and self._runtime_mode in ("stage2_basic", "full_auto"):
                 exec_res = await self.action_gateway.execute_plan(
                     [
@@ -555,7 +618,7 @@ class Supervisor:
                             service="turn_on",
                             entity_id=deterrent_light,
                             reason=f"Em bật sáng khu vực {area_name.lower()} để cảnh giác và sẽ tự tắt lại sau 5 phút ạ.",
-                            manager="security_manager",
+                            manager="security_vision_deterrent",
                             expected_state="on",
                         )
                     ],
@@ -567,7 +630,30 @@ class Supervisor:
                 )
                 for r in exec_res:
                     if r.allowed and r.executed and r.verified and r.before_state == "off" and r.after_state == "on":
+                        deterrent_turned_on = True
                         self._schedule_security_light_auto_off(deterrent_light, delay_sec=auto_off_sec)
+
+            light_note = (
+                f"\n• Đã bật đèn khu vực {area_name.lower()} để cảnh giác (tự tắt sau 5 phút)."
+                if deterrent_turned_on
+                else ""
+            )
+            caption = (
+                f"🚨 Quản gia báo động an ninh — {area_name}\n"
+                f"Dạ em quan sát thấy có người khả nghi ở khu vực {area_name.lower()} "
+                f"(mức độ chắc chắn {int(res.confidence * 100)}%).\n"
+                f"• Ghi nhận: {res.activity}\n"
+                f"• Nhận định: {res.reason}{light_note}\n"
+                f"Gia đình kiểm tra giúp em ngay nhé ạ!"
+            )
+            if self.notifier is not None:
+                zalo_sent = await self.notifier.send_camera_alert_photo(
+                    cam_entity,
+                    camera_key,
+                    caption,
+                    existing_photo_path=captured_photo_path,
+                    camera_label=area_name,
+                )
         else:
             logger.info(
                 "Security Vision [%s]: alert suppressed (verified=%s, person=%s, suspicious=%s, conf=%.2f) | %s",
@@ -608,8 +694,10 @@ class Supervisor:
         if "energy" in categories:
             target_managers.append("energy_manager")
         if "security" in categories:
-            # Skip text-only security_manager if batch ONLY had camera detections already handled by Vision
-            if not (vision_enabled and cam_keys and not has_other_security):
+            # When Vision gate is active, camera/Frigate events are handled EXCLUSIVELY by AI Vision (with photo);
+            # only wake text-only security_manager for real non-camera security events (doors, locks, camera_server).
+            require_vision = bool(vis_cfg.get("require_vision_before_alert", True))
+            if not (vision_enabled and require_vision and not has_other_security):
                 target_managers.append("security_manager")
         if "environment" in categories:
             target_managers.append("environment_manager")
@@ -655,6 +743,10 @@ class Supervisor:
         }
         snapshot["climate_user_override_protected"] = list(self._climate_user_override_ts.keys())
         snapshot["fan_user_override_protected"] = list(self._fan_user_override_ts.keys())
+        vis_cfg = self.config.settings.get("security_vision") or {}
+        snapshot["security_vision_enabled"] = bool(
+            vis_cfg.get("enabled", True) and vis_cfg.get("require_vision_before_alert", True)
+        )
         recent_events = self.event_engine.get_recent_events(limit=30)
         plan = await manager.evaluate(self.ai_brain, snapshot, recent_events)
         plan_dict = plan.to_dict()

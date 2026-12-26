@@ -1,6 +1,6 @@
 app:
   name: "AI House Manager"
-  version: "2.0.3"
+  version: "2.0.4"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"
@@ -88,6 +88,7 @@ security_vision:
   enabled: true
   require_vision_before_alert: true
   min_confidence: 0.82
+  alert_cooldown_sec: 300
   daytime_quiet_when_family_home: true
   night_start_hour: 21
   night_end_hour: 6

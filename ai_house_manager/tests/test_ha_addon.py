@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.0.3"
+    assert addon_cfg["version"] == "2.0.4"
     assert "ollama_vision_model" in addon_cfg["options"]
     assert "ollama_vision_model" in addon_cfg["schema"]
     assert addon_cfg["ingress"] is True
@@ -100,6 +100,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
     assert "function formatEnergyKwh(" in html
     assert "function parsePowerW(" in html
     assert "if (STATE.polling) return;" in html
+    assert "document.hidden" in html
     assert "m.can_press === false" in html
     assert "const fallback = provider === 'ollama' ? '' : 'ollama';" not in html
 
@@ -665,3 +666,207 @@ async def test_v203_sqlite_prune_policy_hvac_notifier_dedup_kw_and_nonblocking_w
         await sup.stop()
     finally:
         await mem2.close()
+
+
+@pytest.mark.asyncio
+async def test_v204_cover_position_verify_and_vision_only_security_no_text_repeat(tmp_path: Path, monkeypatch) -> None:
+    from house_manager.engines.ai_brain import VisionVerificationResult
+    from house_manager.engines.event_engine import NormalizedEvent
+    from house_manager.engines.policy_engine import ProposedAction
+    from house_manager.managers.security_manager import SecurityManager
+
+    # 1. Cover verification accepts current_position progress AND slower direct closed->open flip
+    policies = load_yaml(ADDON_ROOT / "config" / "policies.yaml")
+
+    class _CoverPosHA:
+        def __init__(self) -> None:
+            self.polls = 0
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.calls.append((domain, service, dict(data or {})))
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            self.polls += 1
+            if self.polls < 3:
+                return {"entity_id": entity_id, "state": "closed", "attributes": {"current_position": 0}}
+            # Motor still reports state='closed' while moving, but position increased 0 -> 20
+            return {"entity_id": entity_id, "state": "closed", "attributes": {"current_position": 20}}
+
+        async def close(self) -> None:
+            pass
+
+    cov_ha = _CoverPosHA()
+    cov_ctx = ContextEngine()
+    cov_ctx.load_all_states([{"entity_id": "cover.rem_nguyen", "state": "closed", "attributes": {"current_position": 0}}])
+    cov_gw = ActionGateway(cov_ha, PolicyEngine(policies), cov_ctx, verify_timeout_sec=0.3, verify_poll_interval_sec=0.02, verify_cover_timeout_sec=0.5)  # type: ignore[arg-type]
+    cov_res = await cov_gw.execute_plan(
+        [ProposedAction(domain="cover", service="open_cover", entity_id="cover.rem_nguyen", expected_state="open")],
+        mode="full_auto",
+    )
+    assert cov_res[0].executed is True and cov_res[0].verified is True
+    assert "20%" in str(cov_res[0].after_state)
+
+    # 2. EventEngine classifies Frigate *_all_occupancy / *_motorcycle_occupancy / camera.* as normal (never important)
+    ev_eng = EventEngine(dedup_window_sec=1.0, batch_window_sec=0.05)
+    for non_person_eid, new_st in (
+        ("binary_sensor.truoc_cong_all_occupancy", "on"),
+        ("binary_sensor.truoc_cong_motorcycle_occupancy", "on"),
+        ("binary_sensor.truoc_cong_car_occupancy", "on"),
+        ("camera.truoc_cong", "recording"),
+    ):
+        norm = await ev_eng.process_raw_event(
+            {
+                "event_type": "state_changed",
+                "data": {
+                    "entity_id": non_person_eid,
+                    "old_state": {"state": "off", "attributes": {}},
+                    "new_state": {"state": new_st, "attributes": {}},
+                },
+            }
+        )
+        assert norm is not None and norm.severity == "normal", f"{non_person_eid} should be normal, got {norm}"
+
+    # 3. Supervisor: batch with truoc_cong_person_occupancy + truoc_cong_all_occupancy triggers ONLY Vision (photo + single alert + cooldown)
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        src = ADDON_ROOT / "config" / fname
+        (cfg_dir / fname).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+    cfg = AppConfig(base_dir=tmp_path)
+    cfg.settings["security_vision"]["camera_map"] = {
+        "truoc_cong": {
+            "camera": "camera.truoc_cong",
+            "label": "Trước cổng",
+            "deterrent_light": "light.den_cong",
+            "is_public_sidewalk": True,
+            "zone_desc": "Vỉa hè trước cổng",
+        }
+    }
+    cfg.settings["security_vision"]["alert_cooldown_sec"] = 300
+
+    class _SecHA:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+            self.light_state = "off"
+
+        async def capture_and_fetch_snapshot(self, cam: str, key: str) -> tuple[bytes, str]:
+            return b"\xff\xd8\xff\xd9", f"/config/www/ai_security_{key}.jpg"
+
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.calls.append((domain, service, dict(data or {})))
+            if domain == "light" and service == "turn_on":
+                self.light_state = "on"
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            if entity_id == "light.den_cong":
+                return {"entity_id": entity_id, "state": self.light_state, "attributes": {}}
+            return {"entity_id": entity_id, "state": "off", "attributes": {}}
+
+        async def close(self) -> None:
+            pass
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self) -> None:
+            pass
+
+    sec_ha = _SecHA()
+    sec_ctx = ContextEngine(house_profile=cfg.house_profile)
+    sec_ctx.load_all_states(
+        [
+            {"entity_id": "light.den_cong", "state": "off", "attributes": {"friendly_name": "Đèn cổng"}},
+            {"entity_id": "binary_sensor.truoc_cong_person_occupancy", "state": "on", "attributes": {}},
+        ]
+    )
+    sec_gw = ActionGateway(sec_ha, PolicyEngine(cfg.policies), sec_ctx, verify_timeout_sec=0.3, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
+    sec_mem = MemoryEngine(tmp_path / "sec_v204.db")
+    await sec_mem.initialize()
+    sec_notifier = ZaloNotifier(sec_ha, enabled=True)  # type: ignore[arg-type]
+    sec_notifier.attach_context(sec_ctx)
+    sec_gw.attach_notifier(sec_notifier)
+    sec_brain = AIBrain()
+    sup = Supervisor(cfg, sec_ha, _DummyWS(), EventEngine(), sec_ctx, sec_brain, sec_gw, sec_mem, notifier=sec_notifier)  # type: ignore[arg-type]
+    sup.set_mode("full_auto")
+
+    try:
+        batch = [
+            NormalizedEvent(1.0, "binary_sensor.truoc_cong_person_occupancy", "binary_sensor", "off", "on", "Person", "important", "security"),
+            NormalizedEvent(1.0, "binary_sensor.truoc_cong_all_occupancy", "binary_sensor", "off", "on", "All", "important", "security"),
+        ]
+        cam_keys, has_other = sup._extract_camera_keys_from_batch(batch)
+        assert cam_keys == ["truoc_cong"]
+        assert has_other is False
+
+        # Ensure text-only security_manager is NEVER called for this batch
+        manager_calls: list[str] = []
+
+        async def _fail_if_called(m_name: str) -> dict[str, Any]:
+            manager_calls.append(m_name)
+            return {}
+
+        monkeypatch.setattr(sup, "run_manager_cycle", _fail_if_called)
+
+        orig_build = sec_ctx.build_snapshot
+        monkeypatch.setattr(sec_ctx, "build_snapshot", lambda: {**orig_build(), "local_hour": 22, "local_time": "22:00 25/12/2026"})
+
+        async def _fake_vision(**kwargs: Any) -> VisionVerificationResult:
+            return VisionVerificationResult(
+                camera_key="truoc_cong",
+                verified=True,
+                has_real_person=True,
+                suspicious=True,
+                confidence=0.92,
+                activity="Người lạ đứng sát cổng",
+                reason="Khả nghi ban đêm",
+            )
+
+        monkeypatch.setattr(sec_brain, "verify_camera_images", _fake_vision)
+
+        await sup.handle_event_batch(batch)
+        assert manager_calls == []
+        photo_calls = [p for d, s, p in sec_ha.calls if d == "zalo_bot" and s == "send_photo"]
+        text_calls = [p for d, s, p in sec_ha.calls if d == "zalo_bot" and s == "send_message"]
+        assert len(photo_calls) == 1
+        assert "Trước cổng" in photo_calls[0]["caption"]
+        assert "Đã bật đèn" in photo_calls[0]["caption"]
+        assert len(text_calls) == 0  # No duplicate light.turn_on text or blind text-only security warning!
+
+        # Second trigger within alert_cooldown_sec (300s) -> suppressed (no repeat!)
+        sec_ha.calls.clear()
+        await sup.handle_event_batch(batch)
+        assert len([p for d, s, p in sec_ha.calls if d == "zalo_bot"]) == 0
+
+        # 4. SecurityManager.slice_context strips camera/Frigate occupancy when security_vision_enabled=True
+        sm = SecurityManager()
+        sliced = sm.slice_context(
+            {
+                "security_vision_enabled": True,
+                "security": [
+                    {"entity_id": "binary_sensor.truoc_cong_person_occupancy", "state": "on"},
+                    {"entity_id": "binary_sensor.truoc_cong_all_occupancy", "state": "on"},
+                    {"entity_id": "camera.truoc_cong", "state": "recording"},
+                    {"entity_id": "lock.main_door", "state": "unlocked"},
+                    {"entity_id": "binary_sensor.camera_server_ping", "state": "off"},
+                ],
+                "presence": [],
+                "devices": {"lights": []},
+            },
+            [],
+        )
+        sec_ids = [s["id"] for s in sliced["security"]]
+        assert "lock.main_door" in sec_ids
+        assert "binary_sensor.camera_server_ping" in sec_ids
+        assert "binary_sensor.truoc_cong_person_occupancy" not in sec_ids
+        assert "binary_sensor.truoc_cong_all_occupancy" not in sec_ids
+        assert "camera.truoc_cong" not in sec_ids
+    finally:
+        await sup.stop()
+        await sec_mem.close()

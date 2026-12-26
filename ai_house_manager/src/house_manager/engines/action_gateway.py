@@ -57,12 +57,19 @@ class ActionGateway:
         context_engine: ContextEngine,
         verify_timeout_sec: float = 6.0,
         verify_poll_interval_sec: float = 1.0,
+        verify_cover_timeout_sec: float | None = None,
     ) -> None:
         self._ha = ha_client
         self._policy = policy_engine
         self._context = context_engine
         self._verify_timeout = verify_timeout_sec
         self._verify_poll = verify_poll_interval_sec
+        # Motorized curtains (Zigbee/Tuya) often jump straight closed->open after 10-22s of travel
+        self._verify_cover_timeout = (
+            verify_cover_timeout_sec
+            if verify_cover_timeout_sec is not None
+            else (max(verify_timeout_sec, 25.0) if verify_timeout_sec >= 1.0 else verify_timeout_sec)
+        )
         self._memory: Any = None
         self._notifier: Any = None
         # Track recent AI actions for user-override detection & rollback:
@@ -192,7 +199,7 @@ class ActionGateway:
                 results.append(res)
                 continue
 
-            res = await self._execute_single(action, before_state, decision.reason)
+            res = await self._execute_single(action, before_state, decision.reason, before_obj=before_obj)
             await self._record_result(action, res)
             results.append(res)
 
@@ -203,6 +210,7 @@ class ActionGateway:
         action: ProposedAction,
         before_state: str | None,
         policy_reason: str,
+        before_obj: dict[str, Any] | None = None,
     ) -> ActionExecutionResult:
         service_data = dict(action.data)
         if action.entity_id:
@@ -232,7 +240,7 @@ class ActionGateway:
                     action.entity_id,
                     err_msg,
                 )
-                verified_after_to, after_after_to = await self._verify_entity_state(action)
+                verified_after_to, after_after_to = await self._verify_entity_state(action, before_obj=before_obj)
                 if verified_after_to:
                     self._policy.mark_executed(action)
                     self._recent_ai_targets[action.entity_id] = {
@@ -288,7 +296,7 @@ class ActionGateway:
         verified = True
         after_state = before_state
         if action.entity_id and action.domain not in ("notify", "zalo_bot", "tts", "script"):
-            verified, after_state = await self._verify_entity_state(action)
+            verified, after_state = await self._verify_entity_state(action, before_obj=before_obj)
 
         if action.entity_id:
             # Keep grace-window target even when verified=False so slow IR/Tuya echoes arriving
@@ -323,10 +331,52 @@ class ActionGateway:
             timestamp=time.time(),
         )
 
-    async def _verify_entity_state(self, action: ProposedAction) -> tuple[bool, str | None]:
+    async def _verify_entity_state(
+        self,
+        action: ProposedAction,
+        before_obj: dict[str, Any] | None = None,
+    ) -> tuple[bool, str | None]:
         assert action.entity_id is not None
-        deadline = time.time() + self._verify_timeout
+        timeout = self._verify_cover_timeout if action.domain == "cover" else self._verify_timeout
+        poll_interval = max(self._verify_poll, 1.0) if (action.domain == "cover" and self._verify_timeout >= 1.0) else self._verify_poll
+        deadline = time.time() + timeout
         last_state: str | None = None
+
+        # Special verification for cover.open_cover / close_cover:
+        # Motorized curtains may take 10-25s to flip state directly closed<->open OR update current_position first.
+        if action.domain == "cover" and action.service in ("open_cover", "close_cover"):
+            acceptable_states = {"open", "opening"} if action.service == "open_cover" else {"closed", "closing"}
+            before_pos_raw = ((before_obj or {}).get("attributes") or {}).get("current_position")
+            try:
+                before_pos = float(before_pos_raw) if before_pos_raw is not None else None
+            except (TypeError, ValueError):
+                before_pos = None
+
+            while time.time() <= deadline:
+                try:
+                    st = await self._ha.get_state(action.entity_id)
+                    await self._context.update_state(action.entity_id, st)
+                    last_state = st.get("state")
+                    if last_state in acceptable_states:
+                        return True, last_state
+                    pos_raw = (st.get("attributes") or {}).get("current_position")
+                    if pos_raw is not None:
+                        try:
+                            pos = float(pos_raw)
+                            if action.service == "open_cover" and (
+                                pos >= 95.0 or (before_pos is not None and pos >= before_pos + 5.0)
+                            ):
+                                return True, f"open ({int(round(pos))}%)"
+                            if action.service == "close_cover" and (
+                                pos <= 5.0 or (before_pos is not None and pos <= before_pos - 5.0)
+                            ):
+                                return True, f"closed ({int(round(pos))}%)"
+                        except (TypeError, ValueError):
+                            pass
+                except Exception as exc:
+                    logger.debug("Verify cover poll error for %s: %s", action.entity_id, exc)
+                await asyncio.sleep(poll_interval)
+            return False, last_state
 
         # Special verification for climate.set_temperature: verify attributes.temperature
         if action.domain == "climate" and action.service == "set_temperature" and "temperature" in action.data:
@@ -365,28 +415,18 @@ class ActionGateway:
             return False, last_state
 
         expected = action.expected_state or self._infer_expected_state(action)
-        # Motorized covers take 10-25s to travel; accept transitional 'opening'/'closing' states as verified
-        acceptable_states: set[str] | None = None
-        if action.domain == "cover" and action.service == "open_cover":
-            acceptable_states = {"open", "opening"}
-        elif action.domain == "cover" and action.service == "close_cover":
-            acceptable_states = {"closed", "closing"}
-
         while time.time() <= deadline:
             try:
                 st = await self._ha.get_state(action.entity_id)
                 await self._context.update_state(action.entity_id, st)
                 last_state = st.get("state")
-                if acceptable_states is not None:
-                    if last_state in acceptable_states:
-                        return True, last_state
-                elif expected is None or last_state == expected:
+                if expected is None or last_state == expected:
                     return True, last_state
             except Exception as exc:
                 logger.debug("Verify poll error for %s: %s", action.entity_id, exc)
             await asyncio.sleep(self._verify_poll)
 
-        return (expected is None and acceptable_states is None), last_state
+        return (expected is None), last_state
 
     @staticmethod
     def _format_exc(exc: Exception) -> str:

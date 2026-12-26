@@ -283,6 +283,20 @@ class EventEngine:
             except ValueError:
                 pass
 
+        # Frigate non-person camera sub-sensors and camera.* idle/recording flips must never wake AI directly
+        if domain == "camera" or any(
+            k in eid
+            for k in (
+                "_all_occupancy",
+                "_car_occupancy",
+                "_motorcycle_occupancy",
+                "_dog_occupancy",
+                "_cat_occupancy",
+                "_motion",
+            )
+        ):
+            return "normal"
+
         # Important triggers that may warrant AI evaluation
         if domain in self._important_domains:
             # Only wake security/home when binary_sensor turns ON (or door opens), not every 'off' reset

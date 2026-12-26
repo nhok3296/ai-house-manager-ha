@@ -2221,8 +2221,9 @@
     }
 
     // Main Polling Loop
-    async function pollAll() {
+    async function pollAll(force = false) {
       if (STATE.polling) return;
+      if (!force && document.hidden) return;
       STATE.polling = true;
       try {
         const [h, ctx, decRes, actRes, utilSt] = await Promise.all([
@@ -2593,8 +2594,11 @@
         $('chk-zalo').checked = Boolean(STATE.meta.zalo_enabled);
       } catch {}
       buildCameraCards();
-      await pollAll();
-      setInterval(pollAll, 3000);
+      await pollAll(true);
+      setInterval(() => pollAll(false), 5000);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) pollAll(true);
+      });
     }
 
     init();

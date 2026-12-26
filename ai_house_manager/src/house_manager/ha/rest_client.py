@@ -146,7 +146,7 @@ class HARestClient:
             "snapshot",
             {"entity_id": camera_entity_id, "filename": photo_path},
         )
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(1.2)
         # Home Assistant Supervisor proxy only proxies /core/api/* (not /core/local/*),
         # so skip the guaranteed-404 /local/ fetch when running through Supervisor proxy.
         is_supervisor_proxy = self.base_url.endswith("/core") and "supervisor" in self.base_url

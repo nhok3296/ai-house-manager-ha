@@ -140,9 +140,9 @@ class ZaloNotifier:
                 ),
             )
 
-        # Avoid duplicate per-device Zalo spam for butler routines that already send a dedicated summary notice
+        # Avoid duplicate per-device Zalo spam for routines/vision alerts that already send a dedicated summary/photo notice
         mgr = str(action_rec.get("manager") or "").lower()
-        if mgr in ("butler_away", "butler_room_away", "butler_robot"):
+        if mgr in ("butler_away", "butler_room_away", "butler_robot", "security_vision_deterrent"):
             return False
 
         # Natural phrasing by action type
@@ -260,7 +260,7 @@ class ZaloNotifier:
                     "snapshot",
                     {"entity_id": camera_entity_id, "filename": photo_path},
                 )
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(1.5)
             await self._ha.call_service(
                 self.domain,
                 "send_photo",

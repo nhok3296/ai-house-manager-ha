@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.4 — Sửa triệt để xác minh rèm motor, chặn báo động an ninh chữ lặp không ảnh & tối ưu tải HA Ingress
+- **Sửa triệt để lỗi rèm (`cover.*`) hay báo "chưa xác nhận xong trạng thái mới"**:
+  - `ActionGateway` tăng thời gian xác minh riêng cho rèm motor lên `25s` (vì nhiều rèm Zigbee/Tuya nhảy thẳng `closed ↔ open` sau 10–22s chạy hành trình mà không qua `opening`/`closing`), đồng thời nhận diện ngay khi `attributes.current_position` dịch chuyển đúng chiều (`±5%`).
+- **Sửa triệt để lỗi cảnh báo an ninh Zalo bị lặp và không có ảnh**:
+  - Chặn các cảm biến phụ của Frigate (`*_all_occupancy`, `*_car_occupancy`, `*_motorcycle_occupancy`, `*_motion`, `camera.*`) không đánh thức bộ `SecurityManager` chỉ đọc chữ (nguyên nhân khiến hệ thống vừa bật đèn vừa bắn tin cảnh báo chữ không ảnh lặp lại mỗi 3 phút).
+  - Mọi sự kiện camera khi bật `security_vision` chỉ đi qua duy nhất cổng **AI Vision** (chụp ảnh thật → xác minh người khả nghi → bật đèn răn đe nếu ban đêm → gửi **1 tin Zalo duy nhất kèm ảnh chụp**).
+  - Bổ sung `security_vision.alert_cooldown_sec` (mặc định `300s` = 5 phút) chống lặp cảnh báo trên cùng 1 camera trong 1 lượt có người, và tăng nhẹ thời gian chờ flush file ảnh `camera.snapshot` trước khi gửi Zalo.
+- **Giảm tải HA Ingress & CPU khi mở giao diện Quản gia**:
+  - Tự động tạm dừng polling khi tab trình duyệt/app bị ẩn (`document.hidden`), giãn chu kỳ cập nhật từ `3s → 5s`, và cache snapshot `ContextEngine` 1 giây để tránh duyệt lại ~1.000 entity nhiều lần liên tiếp.
+
 ## 2.0.3 — Gia cố chạy 24/7 (WebSocket không nghẽn, SQLite WAL & tự dọn DB, chống spam Zalo & vá Policy)
 - **Không làm treo WebSocket HA khi có sự kiện `critical`**:
   - Tách xử lý `handle_event_batch()` sang background task được quản lý vòng đời trong `Supervisor`, tránh gọi LLM 30–120s trực tiếp trên vòng đọc WebSocket gây ngắt kết nối do timeout ping.
