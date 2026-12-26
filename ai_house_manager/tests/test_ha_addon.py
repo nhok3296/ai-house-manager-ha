@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.2.3"
+    assert addon_cfg["version"] == "2.2.4"
     assert "ollama_vision_model" in addon_cfg["options"]
     assert "ollama_vision_model" in addon_cfg["schema"]
     assert addon_cfg["ingress"] is True
@@ -1409,3 +1409,78 @@ async def test_v223_silent_on_ai_quota_and_fallback_failover() -> None:
         is True
     )
     assert len(ha.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_v224_member_kinship_titles_preserved_and_misgendering_blocked() -> None:
+    from house_manager.engines.butler_voice import ButlerVoiceEngine
+
+    profile = {
+        "house": {
+            "members": {
+                "person.nguyen": "Nguyễn",
+                "person.thu": "Thư",
+                "person.thuan": "Mẹ Thuận",
+                "person.uyen": "Chị Uyên",
+            },
+            "member_profiles": {
+                "person.nguyen": {"name": "Nguyễn", "role": "Chủ nhà"},
+                "person.thu": {"name": "Thư", "role": "Vợ chủ nhà"},
+                "person.thuan": {"name": "Thuận", "role": "Mẹ chủ nhà", "note": "Mẹ Thuận"},
+                "person.uyen": {"name": "Uyên", "role": "Chị chủ nhà"},
+            },
+        }
+    }
+    ctx = ContextEngine(house_profile=profile)
+    ctx.load_all_states(
+        [
+            {"entity_id": "person.nguyen", "state": "home", "attributes": {"friendly_name": "Nguyen"}},
+            {"entity_id": "person.thu", "state": "home", "attributes": {"friendly_name": "Thu"}},
+            {"entity_id": "person.thuan", "state": "home", "attributes": {"friendly_name": "Thuan"}},
+        ]
+    )
+
+    # 1. ContextEngine preserves full "Mẹ Thuận" display label + role + note
+    snap = ctx.build_snapshot()
+    thuan_entry = next(p for p in snap["presence"] if p["entity_id"] == "person.thuan")
+    assert thuan_entry["name"] == "Mẹ Thuận"
+    assert thuan_entry["role"] == "Mẹ chủ nhà"
+    assert thuan_entry["note"] == "Mẹ Thuận"
+
+    # 2. ButlerVoiceEngine includes full title & role in live context prompt
+    captured_user_prompt = ""
+
+    class _WrongTitleBrain:
+        has_healthy_provider = True
+
+        async def generate_text(self, sys_p, user_p, **kwargs):
+            nonlocal captured_user_prompt
+            captured_user_prompt = user_p
+            return (
+                "Dạ em đã cho robot bắt đầu dọn dẹp rồi ạ. Anh Nguyễn, chị Thư với anh Thuận cứ yên tâm nghỉ ngơi nhé!",
+                "fake-model",
+            )
+
+    voice = ButlerVoiceEngine(ai_brain=_WrongTitleBrain(), context_engine=ctx)
+    base_msg = "Dạ đến giờ dọn nhà, em đã cho robot hút bụi bắt đầu chạy rồi ạ!"
+    out_text, meta = await voice.compose(scenario="robot_start_zalo", base_message=base_msg, channel="zalo")
+    assert "Mẹ Thuận (Mẹ chủ nhà" in captured_user_prompt
+    # Validator MUST reject "anh Thuận" and fall back cleanly!
+    assert meta["source"] == "template"
+    assert out_text == base_msg
+    assert "anh thuận" not in out_text.lower()
+
+    # 3. Respectful addressing ("Cô Thuận" / "Mẹ Thuận") is accepted normally
+    class _RightTitleBrain:
+        has_healthy_provider = True
+
+        async def generate_text(self, sys_p, user_p, **kwargs):
+            return (
+                "Dạ chào buổi chiều cả nhà, em đã cho robot bắt đầu dọn dẹp rồi ạ. Cả nhà cùng Cô Thuận cứ yên tâm nghỉ ngơi nhé!",
+                "fake-model",
+            )
+
+    voice_ok = ButlerVoiceEngine(ai_brain=_RightTitleBrain(), context_engine=ctx)
+    ok_text, ok_meta = await voice_ok.compose(scenario="robot_start_zalo", base_message=base_msg, channel="zalo")
+    assert ok_meta["source"] == "ai"
+    assert "Cô Thuận" in ok_text

@@ -45,6 +45,9 @@ _ENTITY_ID_RE = re.compile(
 # Reject CJK (Chinese/Japanese/Korean) and Cyrillic leaks from multilingual fallback models like qwen2.5
 _FOREIGN_SCRIPT_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff]")
 
+_FEMALE_ROLE_RE = re.compile(r"\b(?:mẹ|má|bà|cô|chị|vợ|dì|mợ|thím|nữ)\b", re.IGNORECASE)
+_MALE_ROLE_RE = re.compile(r"\b(?:bố|ba|cha|ông|chú|cậu|anh|chồng|nam)\b", re.IGNORECASE)
+
 # Multi-variant natural Vietnamese fallback templates (used instantaneously when AI is offline/timed out/disabled)
 _LOCAL_VARIANTS: dict[str, list[str]] = {
     "fridge_open_zalo": [
@@ -254,13 +257,23 @@ class ButlerVoiceEngine:
                 ctx_info["outdoor_temp_c"] = weather.get("temperature")
             if weather.get("condition"):
                 ctx_info["weather"] = weather.get("condition")
-            home_members = [
-                str(p.get("name") or "")
-                for p in (snap.get("presence") or [])
-                if str(p.get("entity_id", "")).startswith("person.") and p.get("state") == "home"
-            ]
+            home_members: list[str] = []
+            member_records: list[dict[str, str]] = []
+            for p in snap.get("presence") or []:
+                if not str(p.get("entity_id", "")).startswith("person."):
+                    continue
+                name = str(p.get("name") or "").strip()
+                role = str(p.get("role") or "").strip()
+                note = str(p.get("note") or "").strip()
+                if name:
+                    member_records.append({"name": name, "role": role, "note": note})
+                if p.get("state") == "home" and name:
+                    meta_parts = [x for x in (role, note) if x]
+                    home_members.append(f"{name} ({', '.join(meta_parts)})" if meta_parts else name)
             if home_members:
-                ctx_info["members_home"] = ", ".join(m for m in home_members if m)
+                ctx_info["members_home"] = "; ".join(home_members)
+            if member_records:
+                ctx_info["member_records"] = member_records
         except Exception:
             pass
         return ctx_info
@@ -306,12 +319,37 @@ class ButlerVoiceEngine:
         """Extract key measurement values with units (e.g. '18.50 kWh', '91%', '26.5°C') so AI never drops facts."""
         return re.findall(r"\b\d+(?:[.,]\d+)?\s?(?:%|°C|kWh|kW|W)", text)
 
+    @staticmethod
+    def _has_wrong_member_title(candidate: str, member_records: list[dict[str, str]] | None) -> bool:
+        """Detect inverted Vietnamese gender/kinship titles (e.g. calling 'Mẹ Thuận' 'anh Thuận')."""
+        if not candidate or not member_records:
+            return False
+        for rec in member_records:
+            name = (rec.get("name") or "").strip()
+            if not name:
+                continue
+            parts = [w for w in re.split(r"\s+", name) if w]
+            given = parts[-1] if parts else ""
+            if len(given) < 2 or not given.isalpha():
+                continue
+            info_text = f"{name} {rec.get('role', '')} {rec.get('note', '')}"
+            is_female = bool(_FEMALE_ROLE_RE.search(info_text))
+            is_male = bool(_MALE_ROLE_RE.search(info_text))
+            if is_female and not is_male:
+                if re.search(rf"\b(?:anh|ông|chú|cậu|bố|ba|cha)\s+{re.escape(given)}\b", candidate, re.IGNORECASE):
+                    return True
+            elif is_male and not is_female:
+                if re.search(rf"\b(?:chị|cô|mẹ|má|bà|dì|mợ|thím)\s+{re.escape(given)}\b", candidate, re.IGNORECASE):
+                    return True
+        return False
+
     def _validate_candidate(
         self,
         candidate: str,
         base_message: str,
         channel: str,
         required_substrings: list[str] | None = None,
+        member_records: list[dict[str, str]] | None = None,
     ) -> bool:
         if not candidate or len(candidate) < 12:
             return False
@@ -321,6 +359,8 @@ class ButlerVoiceEngine:
         if _ENTITY_ID_RE.search(candidate):
             return False
         if _FOREIGN_SCRIPT_RE.search(candidate):
+            return False
+        if self._has_wrong_member_title(candidate, member_records):
             return False
         cand_lower = candidate.lower()
         for req in required_substrings or []:
@@ -389,7 +429,10 @@ class ButlerVoiceEngine:
             "1) Giữ chính xác 100% mọi con số (%, kWh, kW, W, °C, phút, giờ) và tên riêng (tên cửa, tên phòng, tên thiết bị, tên thành viên, tên ngày lễ). "
             "2) KHÔNG thêm thông tin bịa đặt, KHÔNG viết mã kỹ thuật (light.*, sensor.*, cover.*). "
             "3) BẮT BUỘC viết 100% bằng tiếng Việt (chữ Quốc ngữ), TUYỆT ĐỐI KHÔNG trộn chữ Trung Quốc (Hán tự) hay ký tự ngoại ngữ nào. "
-            "4) Chỉ trả về DUY NHẤT nội dung câu nói/tin nhắn tiếng Việt hoàn chỉnh, không giải thích, không đặt trong dấu ngoặc kép."
+            "4) XƯNG HÔ THÀNH VIÊN: Ưu tiên gọi chung 'cả nhà' hoặc 'gia đình'. Nếu nhắc tên riêng thành viên đang ở nhà, "
+            "BẮT BUỘC tuân theo đúng danh xưng và vai vế trong ngữ cảnh (ví dụ 'Mẹ Thuận (Mẹ chủ nhà)' thì gọi 'Mẹ Thuận' / 'Cô Thuận' / 'Bác Thuận', "
+            "'Chị Uyên' thì gọi 'Chị Uyên'); TUYỆT ĐỐI KHÔNG tự đoán giới tính hay gọi sai vai vế (không bao giờ gọi 'anh' với người có vai vế Mẹ/Bà/Cô/Chị/Vợ). "
+            "5) Chỉ trả về DUY NHẤT nội dung câu nói/tin nhắn tiếng Việt hoàn chỉnh, không giải thích, không đặt trong dấu ngoặc kép."
         )
 
         ctx_parts = [f"Thời điểm: {ctx['time_of_day']} ({ctx['clock']})"]
@@ -430,7 +473,13 @@ class ButlerVoiceEngine:
                 timeout_sec=self.ai_timeout_sec,
             )
             cleaned = self._sanitize_output(raw_text, channel)
-            if self._validate_candidate(cleaned, base, channel, required_substrings):
+            if self._validate_candidate(
+                cleaned,
+                base,
+                channel,
+                required_substrings,
+                member_records=ctx.get("member_records"),
+            ):
                 self._stats["ai_generated"] += 1
                 self._remember(scenario, cleaned)
                 return cleaned, {"source": "ai", "model": model_used}

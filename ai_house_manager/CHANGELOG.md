@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.4 — Giữ đúng danh xưng & vai vế thành viên gia đình khi AI tạo sinh câu nói
+- **Sửa lỗi AI gọi sai danh xưng thành viên (ví dụ gọi nhầm "Mẹ Thuận" thành "anh Thuận")**:
+  - `ContextEngine` nay giữ nguyên tên hiển thị đầy đủ từ `house.members` (ví dụ `"Mẹ Thuận"`, `"Chị Uyên"`) thay vì bị ghi đè bởi tên rút gọn trong `member_profiles`, đồng thời mang theo đầy đủ `role` (`"Mẹ chủ nhà"`) và `note`/`notes`.
+  - `ButlerVoiceEngine` truyền đầy đủ `Tên hiển thị (vai vế, ghi chú)` vào ngữ cảnh tạo sinh câu nói, bổ sung quy tắc bắt buộc tôn trọng vai vế gia đình, và thêm bộ lọc tự động chặn ngay lập tức nếu AI lỡ gọi sai giới tính/vai vế (như gọi `"anh Thuận"` cho `"Mẹ Thuận"`).
+
 ## 2.2.3 — Tắt thông báo Zalo/Loa khi hết token hoặc tự chuyển sang AI dự phòng
 - **Chuyển AI dự phòng hoàn toàn im lặng (không gửi Zalo, không phát loa Google Home)**:
   - Khi nguồn AI chính (`9Router`) tạm hết lượt/token (`429`/`402`/cooldown) hoặc tự chuyển sang chế độ dự phòng (`Ollama`), hệ thống chỉ ghi nhận nhẹ nhàng trong nhật ký Web Dashboard, không nhắn Zalo hay làm phiền gia đình qua loa nữa.

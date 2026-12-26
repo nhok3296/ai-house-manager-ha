@@ -163,11 +163,24 @@ class ContextEngine:
 
             if domain == "person" or "fp1" in eid_l or dc in ("occupancy", "presence"):
                 if domain == "person":
-                    mprof = ((self._house_profile.get("house") or {}).get("member_profiles") or {}).get(eid)
+                    house_cfg = self._house_profile.get("house") or {}
+                    members_map = house_cfg.get("members") or {}
+                    mprof = (house_cfg.get("member_profiles") or {}).get(eid)
+                    member_label = str(members_map.get(eid) or "").strip()
+                    if member_label:
+                        compact["name"] = member_label
                     if isinstance(mprof, dict):
-                        compact["name"] = mprof.get("name", compact["name"])
-                        compact["role"] = mprof.get("role")
-                        compact["room"] = mprof.get("room")
+                        prof_name = str(mprof.get("name") or "").strip()
+                        # Preserve richer display label from house.members (e.g. "Mẹ Thuận") over bare name ("Thuận")
+                        if not member_label and prof_name:
+                            compact["name"] = prof_name
+                        if mprof.get("role"):
+                            compact["role"] = mprof.get("role")
+                        if mprof.get("room"):
+                            compact["room"] = mprof.get("room")
+                        note_val = mprof.get("note") or mprof.get("notes")
+                        if note_val:
+                            compact["note"] = str(note_val).strip()
                 presence.append(compact)
 
             if domain == "light":
