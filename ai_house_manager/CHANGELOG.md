@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.1.2 — Hotfix Web UI (Sửa lỗi ReferenceError `escHtml` làm thanh trạng thái kẹt "Đang kết nối lại...")
+- **Sửa triệt để lỗi runtime JavaScript `ReferenceError: escHtml is not defined`** trong `gui/web/index.html` ở `renderMonitoringOverview()`, `renderExcludedEntities()` và `renderPendingApprovals()` (thay bằng hàm `esc()` chuẩn của trang và giữ alias `escHtml = esc`).
+- **Cô lập lỗi hiển thị từng bảng phụ trong `pollAll()`** (`renderUtilities`, `renderPendingApprovals`, `renderMonitoringOverview`) để lỗi ở bảng phụ không bao giờ làm kẹt trạng thái kết nối của toàn dashboard.
+- Đồng bộ chuẩn CSS badge (`badge-red`, `badge-amber`, `badge-green`) cho khu vực giám sát và bổ sung bài kiểm thử chạy thật `pollAll()` bằng Node.js trên payload thật từ FastAPI để ngăn tái diễn vĩnh viễn.
+
 ## 3.1.1 — Hotfix P0 (NotificationGateway duy nhất, Khóa Atomic, Loại trừ Mặc định quản trị trên UI & Build Provenance)
 - **Single `NotificationGateway` duy nhất cho toàn bộ cảnh báo monitoring** (`house_manager/engines/notification_gateway.py`):
   - Xóa hoàn toàn đường fallback bypass Zalo khỏi `ProactiveEngine`; khóa chặn tầng cuối ngay trong `ZaloNotifier.send()` (từ chối mọi scenario monitoring nếu không đi qua `IncidentManager -> NotificationGateway`).

@@ -1980,8 +1980,8 @@
               </span>
               <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
                 <span class="badge badge-muted mono" id="mon-build-badge">v--</span>
-                <span class="badge badge-err" id="mon-cnt-crit">0 Critical</span>
-                <span class="badge badge-warn" id="mon-cnt-warn">0 Warning</span>
+                <span class="badge badge-red" id="mon-cnt-crit">0 Critical</span>
+                <span class="badge badge-amber" id="mon-cnt-warn">0 Warning</span>
                 <span class="badge badge-muted" id="mon-cnt-info">0 Info</span>
                 <span class="badge badge-sky" id="mon-telemetry-badge">Telemetry: --</span>
                 <button class="btn btn-sm btn-primary" id="btn-mon-scan" style="min-height:36px;">Quét ngay</button>
@@ -2494,6 +2494,7 @@
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
+    const escHtml = esc;
 
     function friendlyName(eid) {
       if (!eid) return 'Hệ thống';
@@ -3839,9 +3840,9 @@
           api('/approvals?status=pending&limit=10').catch(() => ({ items: [] })),
           api('/monitoring/overview').catch(() => null),
         ]);
-        renderUtilities(utilSt);
-        renderPendingApprovals((apprRes && apprRes.items) || []);
-        if (monRes) renderMonitoringOverview(monRes);
+        try { renderUtilities(utilSt); } catch (subErr) { console.error('renderUtilities error:', subErr); }
+        try { renderPendingApprovals((apprRes && apprRes.items) || []); } catch (subErr) { console.error('renderPendingApprovals error:', subErr); }
+        try { if (monRes) renderMonitoringOverview(monRes); } catch (subErr) { console.error('renderMonitoringOverview error:', subErr); }
 
         // Clock, mode & emergency Kill Switch
         $('live-clock').textContent = ctx.local_time || new Date().toLocaleTimeString('vi-VN');
@@ -4096,6 +4097,7 @@
           </tr>`;
         }).join('') || '<tr><td colspan="7" style="color:var(--text-muted);">Chưa có hành động nào.</td></tr>';
       } catch (e) {
+        console.error('pollAll error:', e);
         $('sidebar-dot').className = 'pulse-dot err';
         const mDot = $('mobile-dot');
         if (mDot) mDot.className = 'pulse-dot err mobile-status-dot';
@@ -4301,12 +4303,12 @@
         const acts = (item.actions || []).map(a => `${a.domain}.${a.service}${a.entity_id ? ' → ' + a.entity_id : ''}`).join(', ');
         return `<div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.55); border:1px solid rgba(245,158,11,0.28);">
           <div style="min-width:0; flex:1;">
-            <div style="font-weight:600; color:#fef3c7;">${escHtml(item.summary || item.id)}</div>
-            <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">${escHtml(acts)} • Rủi ro: ${escHtml(item.risk_tier || '')} • Còn ~${remMin} phút</div>
+            <div style="font-weight:600; color:#fef3c7;">${esc(item.summary || item.id)}</div>
+            <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">${esc(acts)} • Rủi ro: ${esc(item.risk_tier || '')} • Còn ~${remMin} phút</div>
           </div>
           <div style="display:flex; gap:6px; flex-shrink:0;">
-            <button class="btn btn-sm" style="background:rgba(34,197,94,0.2); border-color:rgba(34,197,94,0.5); color:#86efac; min-height:36px;" onclick="resolveApproval('${escHtml(item.id)}', true)">Duyệt</button>
-            <button class="btn btn-sm" style="background:rgba(239,68,68,0.18); border-color:rgba(239,68,68,0.45); color:#fca5a5; min-height:36px;" onclick="resolveApproval('${escHtml(item.id)}', false)">Từ chối</button>
+            <button class="btn btn-sm" style="background:rgba(34,197,94,0.2); border-color:rgba(34,197,94,0.5); color:#86efac; min-height:36px;" onclick="resolveApproval('${esc(item.id)}', true)">Duyệt</button>
+            <button class="btn btn-sm" style="background:rgba(239,68,68,0.18); border-color:rgba(239,68,68,0.45); color:#fca5a5; min-height:36px;" onclick="resolveApproval('${esc(item.id)}', false)">Từ chối</button>
           </div>
         </div>`;
       }).join('');
@@ -4339,8 +4341,8 @@
 
     function _sevBadgeHtml(sev) {
       const s = String(sev || 'warning').toLowerCase();
-      if (s === 'critical') return '<span class="badge badge-err">Critical</span>';
-      if (s === 'warning') return '<span class="badge badge-warn">Warning</span>';
+      if (s === 'critical') return '<span class="badge badge-red">Critical</span>';
+      if (s === 'warning') return '<span class="badge badge-amber">Warning</span>';
       return '<span class="badge badge-muted">Info</span>';
     }
 
@@ -4348,13 +4350,13 @@
       const v = String(ver || 'verified').toLowerCase();
       const labels = {
         verified: ['Đã xác minh', 'badge-sky'],
-        integration_outage: ['Mất kết nối integration', 'badge-err'],
-        integration_healthy: ['Integration ổn định', 'badge-ok'],
+        integration_outage: ['Mất kết nối integration', 'badge-red'],
+        integration_healthy: ['Integration ổn định', 'badge-green'],
         unverified: ['Chưa xác minh', 'badge-muted'],
-        partial: ['Xác minh một phần', 'badge-warn'],
+        partial: ['Xác minh một phần', 'badge-amber'],
       };
       const pair = labels[v] || [v, 'badge-muted'];
-      return `<span class="badge ${pair[1]}">${escHtml(pair[0])}</span>`;
+      return `<span class="badge ${pair[1]}">${esc(pair[0])}</span>`;
     }
 
     function renderExcludedEntities(list) {
@@ -4370,13 +4372,13 @@
       }
       tbody.innerHTML = rows.slice(0, 120).map(item => {
         const actionBtn = item.category === 'muted'
-          ? `<button class="btn btn-sm btn-primary" style="min-height:34px;" onclick="resetMonitoringEntity('${escHtml(item.entity_id)}')">Bật lại</button>`
-          : `<button class="btn btn-sm" style="min-height:34px;" onclick="prefillMonitoringEntity('${escHtml(item.entity_id)}')">Tùy chỉnh</button>`;
+          ? `<button class="btn btn-sm btn-primary" style="min-height:34px;" onclick="resetMonitoringEntity('${esc(item.entity_id)}')">Bật lại</button>`
+          : `<button class="btn btn-sm" style="min-height:34px;" onclick="prefillMonitoringEntity('${esc(item.entity_id)}')">Tùy chỉnh</button>`;
         return `<tr>
-          <td data-label="Entity ID" class="mono" style="font-size:11.5px;">${escHtml(item.entity_id)}</td>
-          <td data-label="Tên hiển thị">${escHtml(item.name || item.entity_id)}</td>
-          <td data-label="Nhóm loại trừ"><span class="badge badge-muted">${escHtml(item.category || '')}</span></td>
-          <td data-label="Lý do" style="font-size:12px; color:var(--text-secondary);">${escHtml(item.reason || '')}</td>
+          <td data-label="Entity ID" class="mono" style="font-size:11.5px;">${esc(item.entity_id)}</td>
+          <td data-label="Tên hiển thị">${esc(item.name || item.entity_id)}</td>
+          <td data-label="Nhóm loại trừ"><span class="badge badge-muted">${esc(item.category || '')}</span></td>
+          <td data-label="Lý do" style="font-size:12px; color:var(--text-secondary);">${esc(item.reason || '')}</td>
           <td data-label="Thao tác">${actionBtn}</td>
         </tr>`;
       }).join('');
@@ -4426,22 +4428,22 @@
             const firstEid = (inc.entity_ids && inc.entity_ids[0]) || '';
             const eidsTag = (inc.entity_ids || []).slice(0, 4).join(', ') + ((inc.entity_ids || []).length > 4 ? ` (+${inc.entity_ids.length - 4})` : '');
             const muteBtn = firstEid && firstEid.includes('.')
-              ? `<button class="btn btn-sm" style="min-height:34px;" onclick="muteMonitoringEntity('${escHtml(firstEid)}')">Tắt giám sát</button>`
+              ? `<button class="btn btn-sm" style="min-height:34px;" onclick="muteMonitoringEntity('${esc(firstEid)}')">Tắt giám sát</button>`
               : '';
             return `<tr>
               <td data-label="Mức độ">${_sevBadgeHtml(inc.severity)}</td>
               <td data-label="Loại & Xác minh">
-                <div style="font-size:12px; font-weight:600;">${escHtml(inc.incident_type || '')}</div>
+                <div style="font-size:12px; font-weight:600;">${esc(inc.incident_type || '')}</div>
                 <div style="margin-top:4px;">${_verBadgeHtml(inc.verification_status)}</div>
               </td>
               <td data-label="Thời lượng" class="mono" style="font-size:12px;">
-                <div>${escHtml(inc.duration_text || '--')}</div>
+                <div>${esc(inc.duration_text || '--')}</div>
                 <div style="font-size:11px; color:var(--text-muted);">Từ ${_fmtEpochShort(inc.started_at)} • Báo ${inc.notified_count || 0} lần</div>
               </td>
               <td data-label="Chi tiết sự cố">
-                <div style="font-weight:600;">${escHtml(inc.title || '')}</div>
-                <div style="font-size:12px; color:var(--text-secondary); margin-top:2px;">${escHtml(inc.summary || '')}</div>
-                ${eidsTag ? `<div class="mono" style="font-size:11px; color:var(--text-muted); margin-top:3px;">${escHtml(eidsTag)}</div>` : ''}
+                <div style="font-weight:600;">${esc(inc.title || '')}</div>
+                <div style="font-size:12px; color:var(--text-secondary); margin-top:2px;">${esc(inc.summary || '')}</div>
+                ${eidsTag ? `<div class="mono" style="font-size:11px; color:var(--text-muted); margin-top:3px;">${esc(eidsTag)}</div>` : ''}
               </td>
               <td data-label="Thao tác">${muteBtn}</td>
             </tr>`;
@@ -4463,8 +4465,8 @@
             if (rule.sensor_profile) parts.push(`loại=${rule.sensor_profile}`);
             if (rule.stale_threshold_min !== undefined) parts.push(`stale=${rule.stale_threshold_min === null ? 'tắt' : rule.stale_threshold_min + 'p'}`);
             return `<span class="dev-pill" style="display:inline-flex; align-items:center; gap:6px;">
-              <span class="mono">${escHtml(eid)}</span> (${escHtml(parts.join(', ') || 'mặc định')})
-              <button class="btn btn-sm" style="padding:2px 6px; min-height:24px; font-size:11px;" onclick="resetMonitoringEntity('${escHtml(eid)}')">Xóa</button>
+              <span class="mono">${esc(eid)}</span> (${esc(parts.join(', ') || 'mặc định')})
+              <button class="btn btn-sm" style="padding:2px 6px; min-height:24px; font-size:11px;" onclick="resetMonitoringEntity('${esc(eid)}')">Xóa</button>
             </span>`;
           }).join('');
         }
@@ -4477,10 +4479,10 @@
         if (!rules.length) {
           exclBox.innerHTML = '<span style="font-size:12px; color:var(--text-muted);">Chưa có quy tắc loại trừ theo mẫu nào.</span>';
         } else {
-          exclBox.innerHTML = rules.map(r => `<span class="dev-pill" style="display:inline-flex; align-items:center; gap:6px;" title="${escHtml(r.reason || '')}">
-            <span class="mono">${escHtml(r.pattern)}</span>
-            <span style="font-size:11px; color:var(--text-muted);">[${escHtml(r.scope || 'no_zalo')}]</span>
-            <button class="btn btn-sm" style="padding:2px 6px; min-height:24px; font-size:11px;" onclick="deleteMonitoringExclusion('${escHtml(r.id)}')">Xóa</button>
+          exclBox.innerHTML = rules.map(r => `<span class="dev-pill" style="display:inline-flex; align-items:center; gap:6px;" title="${esc(r.reason || '')}">
+            <span class="mono">${esc(r.pattern)}</span>
+            <span style="font-size:11px; color:var(--text-muted);">[${esc(r.scope || 'no_zalo')}]</span>
+            <button class="btn btn-sm" style="padding:2px 6px; min-height:24px; font-size:11px;" onclick="deleteMonitoringExclusion('${esc(r.id)}')">Xóa</button>
           </span>`).join('');
         }
       }
@@ -4495,22 +4497,22 @@
         } else {
           decBody.innerHTML = decList.slice(0, 30).map(d => {
             const decBadge = d.decision === 'sent'
-              ? '<span class="badge badge-ok">SENT</span>'
-              : (d.decision === 'blocked' ? '<span class="badge badge-err">BLOCKED</span>' : '<span class="badge badge-muted">SUPPRESSED</span>');
+              ? '<span class="badge badge-green">SENT</span>'
+              : (d.decision === 'blocked' ? '<span class="badge badge-red">BLOCKED</span>' : '<span class="badge badge-muted">SUPPRESSED</span>');
             return `<tr>
               <td data-label="Thời gian" class="mono" style="font-size:11.5px;">${_fmtEpochShort(d.ts)}</td>
               <td data-label="Quyết định">${decBadge}</td>
               <td data-label="Entity / Incident" class="mono" style="font-size:11.5px;">
-                <div>${escHtml(d.entity_id || '')}</div>
-                <div style="font-size:10.5px; color:var(--text-muted);">${escHtml(d.incident_id || '')}</div>
+                <div>${esc(d.entity_id || '')}</div>
+                <div style="font-size:10.5px; color:var(--text-muted);">${esc(d.incident_id || '')}</div>
               </td>
               <td data-label="Phân loại & Hồ sơ" style="font-size:12px;">
-                <div>${_sevBadgeHtml(d.severity)} ${escHtml(d.classification || '')}</div>
-                <div style="font-size:11px; color:var(--text-muted);">${escHtml(d.sensor_profile || '')} • ${escHtml(d.source_module || '')}</div>
+                <div>${_sevBadgeHtml(d.severity)} ${esc(d.classification || '')}</div>
+                <div style="font-size:11px; color:var(--text-muted);">${esc(d.sensor_profile || '')} • ${esc(d.source_module || '')}</div>
               </td>
               <td data-label="Lý do & Phiên bản" style="font-size:12px; color:var(--text-secondary);">
-                <div>${escHtml(d.reason || '')}</div>
-                <div class="mono" style="font-size:10.5px; color:var(--text-muted);">v${escHtml(d.version || '--')} (${escHtml(d.commit_sha || '--')})</div>
+                <div>${esc(d.reason || '')}</div>
+                <div class="mono" style="font-size:10.5px; color:var(--text-muted);">v${esc(d.version || '--')} (${esc(d.commit_sha || '--')})</div>
               </td>
             </tr>`;
           }).join('');
@@ -4528,13 +4530,13 @@
           recBody.innerHTML = recList.slice(0, 30).map(rec => `<tr>
             <td data-label="Bắt đầu" class="mono" style="font-size:11.5px;">${_fmtEpochShort(rec.started_at)}</td>
             <td data-label="Phục hồi" class="mono" style="font-size:11.5px;">${_fmtEpochShort(rec.resolved_at)}</td>
-            <td data-label="Thời gian lỗi" class="mono" style="font-size:12px;">${escHtml(rec.duration_text || '--')}</td>
+            <td data-label="Thời gian lỗi" class="mono" style="font-size:12px;">${esc(rec.duration_text || '--')}</td>
             <td data-label="Mức độ">${_sevBadgeHtml(rec.severity)}</td>
             <td data-label="Thiết bị / Sự cố">
-              <div style="font-weight:600;">${escHtml(rec.title || '')}</div>
-              <div style="font-size:11.5px; color:var(--text-muted);">${escHtml((rec.entity_names || rec.entity_ids || []).join(', '))}</div>
+              <div style="font-weight:600;">${esc(rec.title || '')}</div>
+              <div style="font-size:11.5px; color:var(--text-muted);">${esc((rec.entity_names || rec.entity_ids || []).join(', '))}</div>
             </td>
-            <td data-label="Thông báo">${rec.recovery_notified ? '<span class="badge badge-ok">Đã báo phục hồi</span>' : '<span class="badge badge-muted">Nội bộ</span>'}</td>
+            <td data-label="Thông báo">${rec.recovery_notified ? '<span class="badge badge-green">Đã báo phục hồi</span>' : '<span class="badge badge-muted">Nội bộ</span>'}</td>
           </tr>`).join('');
         }
       }

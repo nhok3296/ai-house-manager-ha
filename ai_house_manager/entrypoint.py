@@ -114,7 +114,7 @@ def main() -> None:
 
         ver_str, commit_str = APP_VERSION, get_build_commit()
     except Exception:
-        ver_str, commit_str = "3.1.1", "unknown"
+        ver_str, commit_str = "3.1.2", "unknown"
 
     print(
         f"[entrypoint] Starting AI House Manager v{ver_str} (commit={commit_str}, pid={os.getpid()}, "

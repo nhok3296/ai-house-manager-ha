@@ -550,3 +550,280 @@ async def test_p0_zero_bypass_schema_v2_migration_exclusions_api_and_build_info(
     finally:
         await mem.close()
         await ha.close()
+
+
+def test_web_ui_js_runtime_poll_all_executes_without_reference_errors() -> None:
+    """Execute the real embedded <script> from index.html in Node.js with rich live payloads
+    (open incidents, recovery history, notification decisions, exclusions, pending approvals)
+    to prove pollAll() NEVER throws ReferenceError (like undefined escHtml) or falsely shows 'Đang kết nối lại...'."""
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to verify Web UI JS runtime execution"
+
+    html = (ADDON_ROOT / "src" / "house_manager" / "gui" / "web" / "index.html").read_text(encoding="utf-8")
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.DOTALL | re.IGNORECASE)
+    assert scripts, "No <script> block in index.html"
+    js_code = "\n".join(scripts)
+
+    # Extract all HTML element IDs present in index.html so getElementById matches the real DOM
+    html_ids = sorted(set(re.findall(r'id="([^"]+)"', html)))
+
+    harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const scriptSrc = fs.readFileSync(process.argv[2], 'utf8');
+const htmlIds = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const appVersion = process.argv[4];
+
+function makeEl(id) {
+  return {
+    id,
+    tagName: 'DIV',
+    value: '',
+    checked: false,
+    disabled: false,
+    textContent: '',
+    innerHTML: '',
+    className: '',
+    title: '',
+    dataset: {},
+    style: {},
+    classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+    addEventListener() {},
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+    appendChild() {},
+    remove() {},
+    closest() { return null; },
+    scrollIntoView() {},
+    querySelector() { return makeEl('sub'); },
+    querySelectorAll() { return []; },
+    getContext() {
+      return {
+        clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fill() {},
+        arc() {}, fillText() {}, createLinearGradient() { return { addColorStop() {} }; },
+        measureText() { return { width: 10 }; }, save() {}, restore() {}, setLineDash() {},
+      };
+    },
+    getBoundingClientRect() { return { width: 400, height: 200 }; },
+  };
+}
+
+const domMap = new Map();
+for (const id of htmlIds) domMap.set(id, makeEl(id));
+
+const payloads = {
+  '/gui/meta': {
+    version: appVersion,
+    build_info: { version: appVersion, commit_sha: 'abc1234', pid: 1, db_path: '/data/house_manager.db' },
+    is_ha_addon: true,
+    house_name: 'Test Home',
+    energy_system: { pv_peak_w: 8680, battery_kwh: 16, max_discharge_w: 3000, inverter: 'Senergy' },
+    energy_limits: { inverter_rated_power_w: 6000 },
+    zalo_enabled: true,
+    butler_voice: { use_ai_generation: true, style: 'warm_family' },
+    camera_labels: {},
+    friendly_names: {},
+    members: {},
+    member_profiles: {},
+  },
+  '/health': {
+    status: 'ok',
+    version: appVersion,
+    commit_sha: 'abc1234',
+    mode: 'full_auto',
+    kill_switch: { enabled: false },
+    ha_ws_connected: true,
+    ai_healthy: true,
+    ai_using_fallback: false,
+    ai_active_provider: 'ai_proxy_router',
+    ai_model: 'auto-ai',
+    uptime_sec: 120,
+    entity_count: 150,
+    zalo_enabled: true,
+  },
+  '/context': {
+    local_time: '21:55',
+    energy_summary: {
+      pv_total_power: { state: '1500', unit: 'W' },
+      load_power: { state: '900', unit: 'W' },
+      battery_soc: { state: '80', unit: '%' },
+      battery_voltage: { state: '53.1', unit: 'V' },
+      battery_power_w: { state: -600, flow: 'charging' },
+      grid_voltage: { state: '229', unit: 'V' },
+      grid_frequency: { state: '50.0', unit: 'Hz' },
+      today_pv: { state: '12.5', unit: 'kWh' },
+      today_load: { state: '9.2', unit: 'kWh' },
+    },
+    presence: [],
+    rooms: {},
+    devices: { lights: [], fans: [], climates: [], covers: [] },
+    climate_details: { units: [] },
+    fan_details: [],
+    active_devices: [],
+  },
+  '/decisions?limit=25': { decisions: [] },
+  '/actions?limit=25': { actions: [] },
+  '/utilities/status': { features: {}, custom_utilities: [], rooms: {}, maintenance: [], camera_occupancy_zones: [] },
+  '/approvals?status=pending&limit=10': {
+    items: [{
+      id: 'appr_1',
+      status: 'pending',
+      summary: 'Tăng điều hòa +1°C tiết kiệm điện',
+      risk_tier: 'MEDIUM_HABIT',
+      expires_at: Date.now() / 1000 + 1800,
+      actions: [{ domain: 'climate', service: 'set_temperature', entity_id: 'climate.ac_1' }],
+    }],
+  },
+  '/monitoring/overview': {
+    build_info: { version: appVersion, commit_sha: 'abc1234', pid: 42, db_path: '/data/house_manager.db' },
+    open_counts: { critical: 1, warning: 0, informational: 1, total: 2 },
+    telemetry_health: { conclusion: 'healthy', stale_check_status: 'ok' },
+    config: {
+      default_cooldown_sec: 21600,
+      telemetry_thresholds_min: { periodic_telemetry: 15, environment: 120 },
+      domain_severity: { sensor: 'informational', lock: 'critical' },
+      entity_overrides: { 'sensor.foo': { muted: true, severity: 'informational' } },
+      excluded_patterns: [{ id: 'excl_1', pattern: '*last_camera*', scope: 'no_zalo', reason: 'Last Camera' }],
+    },
+    open_incidents: [{
+      incident_id: 'inc_1',
+      severity: 'critical',
+      incident_type: 'unavailable',
+      verification_status: 'verified',
+      duration_text: '20 phút',
+      started_at: Date.now() / 1000 - 1200,
+      notified_count: 1,
+      title: 'Thiết bị trọng yếu mất kết nối',
+      summary: 'Camera trước cổng unavailable',
+      entity_ids: ['camera.truoc_cong'],
+    }],
+    recovery_history: [{
+      started_at: Date.now() / 1000 - 3600,
+      resolved_at: Date.now() / 1000 - 1800,
+      duration_text: '30 phút',
+      severity: 'warning',
+      title: 'Phục hồi cảm biến',
+      entity_names: ['Cảm biến 1'],
+      recovery_notified: true,
+    }],
+    notification_decisions: [{
+      ts: Date.now() / 1000 - 60,
+      decision: 'blocked',
+      entity_id: 'sensor.cua_battery',
+      incident_id: 'inc_2',
+      classification: 'unknown',
+      severity: 'informational',
+      sensor_profile: 'event_driven',
+      source_module: 'proactive_engine',
+      reason: 'classification_forbidden_for_zalo:unknown',
+      version: appVersion,
+      commit_sha: 'abc1234',
+    }],
+    excluded_entities: [{
+      entity_id: 'sensor.ct_bep1_power',
+      name: 'Công suất bếp 1',
+      category: 'load_dependent',
+      reason: 'Phụ thuộc tải',
+    }],
+  },
+};
+
+const consoleErrors = [];
+const sandbox = {
+  window: {
+    location: { pathname: '/' },
+    addEventListener() {},
+    matchMedia() { return { matches: false, addEventListener() {} }; },
+    devicePixelRatio: 1,
+  },
+  document: {
+    hidden: false,
+    getElementById(id) { return domMap.get(id) || null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    createElement(tag) { return makeEl(tag); },
+    addEventListener() {},
+    body: makeEl('body'),
+  },
+  localStorage: { getItem() { return null; }, setItem() {} },
+  navigator: {},
+  console: {
+    log() {},
+    warn() {},
+    error(...args) { consoleErrors.push(args.map(a => (a && a.stack) ? a.stack : String(a)).join(' ')); },
+  },
+  fetch: async (url) => {
+    const clean = String(url).replace(/^\/+/, '/');
+    const data = payloads[clean];
+    if (!data) return { ok: true, status: 200, statusText: 'OK', json: async () => ({}) };
+    return { ok: true, status: 200, statusText: 'OK', json: async () => data };
+  },
+  setInterval() { return 1; },
+  clearInterval() {},
+  setTimeout(fn) { return 1; },
+  clearTimeout() {},
+  confirm() { return true; },
+  prompt() { return 'test'; },
+  Blob: class {},
+  URL: { createObjectURL() { return 'blob:1'; }, revokeObjectURL() {} },
+  Date, Math, JSON, Number, String, Boolean, Array, Object, Promise, RegExp, Error, Map, Set,
+  encodeURIComponent, decodeURIComponent, parseFloat, parseInt, isNaN, isFinite,
+};
+sandbox.globalThis = sandbox;
+sandbox.window.window = sandbox.window;
+
+vm.createContext(sandbox);
+vm.runInContext(scriptSrc, sandbox, { filename: 'index.html' });
+
+// Wait briefly for init() -> pollAll(true) promise microtasks to flush
+setTimeout(() => {
+  const statusTxt = (domMap.get('sidebar-status-text') || {}).textContent;
+  const buildBadge = (domMap.get('mon-build-badge') || {}).textContent;
+  const openHtml = (domMap.get('tbl-open-incidents') || {}).innerHTML;
+  const decHtml = (domMap.get('tbl-notification-decisions') || {}).innerHTML;
+  const exclHtml = (domMap.get('mon-excl-rules-list') || {}).innerHTML;
+  const apprHtml = (domMap.get('pending-approvals-list') || {}).innerHTML;
+
+  if (consoleErrors.length > 0) {
+    console.error('CONSOLE ERRORS DETECTED:', consoleErrors.join('\n'));
+    process.exit(2);
+  }
+  if (!statusTxt || statusTxt.includes('Đang kết nối lại')) {
+    console.error('BAD SIDEBAR STATUS:', statusTxt);
+    process.exit(3);
+  }
+  if (!buildBadge.includes(appVersion)) {
+    console.error('BAD BUILD BADGE:', buildBadge);
+    process.exit(4);
+  }
+  if (!openHtml.includes('camera.truoc_cong') || !decHtml.includes('BLOCKED') || !exclHtml.includes('*last_camera*') || !apprHtml.includes('appr_1')) {
+    console.error('RENDER INCOMPLETE:', { openHtml, decHtml, exclHtml, apprHtml });
+    process.exit(5);
+  }
+  process.stdout.write(`JS_RUNTIME_OK status="${statusTxt}" badge="${buildBadge}"\n`);
+  process.exit(0);
+}, 150);
+"""
+
+    with tempfile.TemporaryDirectory() as td:
+        js_p = Path(td) / "app.js"
+        ids_p = Path(td) / "ids.json"
+        h_p = Path(td) / "harness.js"
+        js_p.write_text(js_code, encoding="utf-8")
+        ids_p.write_text(json.dumps(html_ids), encoding="utf-8")
+        h_p.write_text(harness, encoding="utf-8")
+        proc = subprocess.run(
+            [node_bin, str(h_p), str(js_p), str(ids_p), APP_VERSION],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"Web UI JS runtime failed (rc={proc.returncode}):\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+        assert "JS_RUNTIME_OK" in proc.stdout
+
