@@ -248,21 +248,16 @@ class HARestClient:
             "{%- endfor -%}"
             "{{ dict(ns.items) | tojson }}"
         )
-        try:
-            raw_text = (await self.render_template(template)).strip()
-            if not raw_text:
-                return {}
-            parsed = json.loads(raw_text)
-            if not isinstance(parsed, dict):
-                return {}
-            return {
-                eid: (str(parsed[eid]).strip() if parsed.get(eid) else None)
-                for eid in clean_eids
-                if eid in parsed
-            }
-        except Exception as exc:
-            logger.debug("Could not fetch live last_reported via /api/template: %s", exc)
-            return {}
+        raw_text = (await self.render_template(template)).strip()
+        if not raw_text:
+            raise RuntimeError("HA /api/template trả về chuỗi rỗng khi đọc last_reported")
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict):
+            raise RuntimeError("HA /api/template không trả về JSON object hợp lệ")
+        return {
+            eid: (str(parsed[eid]).strip() if parsed.get(eid) else None)
+            for eid in clean_eids
+        }
 
     async def get_image_entity_bytes(self, image_entity_id: str) -> bytes | None:
         """Fetch raw image bytes from a Frigate/HA image.* entity via entity_picture."""

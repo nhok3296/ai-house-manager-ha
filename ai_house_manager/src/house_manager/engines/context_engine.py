@@ -8,7 +8,7 @@ import time
 from collections import deque
 from typing import Any
 
-from house_manager.engines.home_state_model import HomeStateModel, _safe_float
+from house_manager.engines.home_state_model import HomeStateModel, _safe_float, _to_watts
 
 
 class ContextEngine:
@@ -22,7 +22,15 @@ class ContextEngine:
         self._snapshot_cache: dict[str, Any] | None = None
         self._snapshot_cache_ts: float = 0.0
         self._live_last_reported: dict[str, str | None] = {}
+        self._telemetry_check: dict[str, Any] = {
+            "status": "not_run",
+            "checked_at": None,
+            "requested_entities": [],
+            "unchecked_entities": [],
+            "error": None,
+        }
         self._soc_history: deque[tuple[float, float]] = deque(maxlen=120)
+        self._battery_power_history: deque[tuple[float, float]] = deque(maxlen=120)
         self._offline_first_seen: dict[str, float] = {}
 
     def _invalidate_snapshot_cache(self) -> None:
@@ -37,13 +45,19 @@ class ContextEngine:
     def last_full_sync(self) -> float:
         return self._last_full_sync
 
-    def _battery_soc_entity_id(self) -> str:
+    def _energy_key_entity_id(self, key: str) -> str:
         return str(
             ((self._house_profile.get("house") or {}).get("energy_system") or {})
             .get("key_entities", {})
-            .get("battery_soc")
+            .get(key)
             or ""
         ).strip()
+
+    def _battery_soc_entity_id(self) -> str:
+        return self._energy_key_entity_id("battery_soc")
+
+    def _battery_power_entity_id(self) -> str:
+        return self._energy_key_entity_id("battery_power")
 
     def _record_soc_sample(self, soc_val: float | None, now_ts: float) -> None:
         if soc_val is None or not (0.0 <= soc_val <= 100.0):
@@ -56,6 +70,20 @@ class ContextEngine:
             if abs(soc_val - last_val) < 0.05 and (now_ts - last_ts) < 300.0:
                 return
         self._soc_history.append((now_ts, soc_val))
+
+    def _record_battery_power_sample(self, state_obj: dict[str, Any], now_ts: float) -> None:
+        raw_val = _safe_float(state_obj.get("state"))
+        unit = (state_obj.get("attributes") or {}).get("unit_of_measurement")
+        watts = _to_watts(raw_val, str(unit) if unit is not None else None)
+        if watts is None:
+            return
+        if self._battery_power_history:
+            last_ts, last_w = self._battery_power_history[-1]
+            if (now_ts - last_ts) < 15.0:
+                return
+            if abs(watts - last_w) < 25.0 and (now_ts - last_ts) < 60.0:
+                return
+        self._battery_power_history.append((now_ts, watts))
 
     def _track_offline_entity(self, entity_id: str, state_obj: dict[str, Any], now_ts: float) -> None:
         st_val = str(state_obj.get("state") or "").strip().lower()
@@ -80,6 +108,9 @@ class ContextEngine:
         soc_eid = self._battery_soc_entity_id()
         if soc_eid and soc_eid in new_map:
             self._record_soc_sample(_safe_float(new_map[soc_eid].get("state")), now_ts)
+        bp_eid = self._battery_power_entity_id()
+        if bp_eid and bp_eid in new_map:
+            self._record_battery_power_sample(new_map[bp_eid], now_ts)
         self._invalidate_snapshot_cache()
 
     async def update_state(self, entity_id: str, state_obj: dict[str, Any]) -> None:
@@ -90,16 +121,98 @@ class ContextEngine:
         soc_eid = self._battery_soc_entity_id()
         if soc_eid and entity_id == soc_eid:
             self._record_soc_sample(_safe_float(state_obj.get("state")), now_ts)
+        bp_eid = self._battery_power_entity_id()
+        if bp_eid and entity_id == bp_eid:
+            self._record_battery_power_sample(state_obj, now_ts)
         self._invalidate_snapshot_cache()
+
+    def record_telemetry_refresh(
+        self,
+        *,
+        requested_entities: list[str],
+        live_last_reported: dict[str, str | None] | None,
+        ok: bool,
+        error: str | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Record outcome of a /api/template refresh — NEVER retains old timestamps when refresh fails."""
+        ts = float(now_ts) if now_ts is not None else time.time()
+        req = [str(e).strip() for e in requested_entities if str(e).strip()]
+        if not ok:
+            self._live_last_reported = {}
+            self._telemetry_check = {
+                "status": "failed",
+                "checked_at": ts,
+                "requested_entities": req,
+                "unchecked_entities": list(req),
+                "error": error or "Không đọc được last_reported từ HA /api/template",
+            }
+            return dict(self._telemetry_check)
+
+        if not req:
+            self._live_last_reported = {}
+            self._telemetry_check = {
+                "status": "not_applicable",
+                "checked_at": ts,
+                "requested_entities": [],
+                "unchecked_entities": [],
+                "error": None,
+            }
+            return dict(self._telemetry_check)
+
+        raw = live_last_reported if isinstance(live_last_reported, dict) else {}
+        fresh: dict[str, str | None] = {
+            e: str(raw[e]).strip()
+            for e in req
+            if raw.get(e) is not None and str(raw.get(e)).strip()
+        }
+        unchecked = [e for e in req if e not in fresh]
+        self._live_last_reported = fresh
+        if not fresh:
+            status = "failed"
+            err = error or "HA /api/template không trả về last_reported hợp lệ cho cảm biến nào"
+        elif unchecked:
+            status = "partial"
+            err = None
+        else:
+            status = "ok"
+            err = None
+        self._telemetry_check = {
+            "status": status,
+            "checked_at": ts,
+            "requested_entities": req,
+            "unchecked_entities": unchecked,
+            "error": err,
+        }
+        return dict(self._telemetry_check)
+
+    def clear_live_last_reported(self, reason: str = "Mất kết nối Home Assistant") -> None:
+        """Invalidate cached last_reported timestamps immediately when HA disconnects."""
+        req = list(self._telemetry_check.get("requested_entities") or [])
+        self._live_last_reported = {}
+        self._telemetry_check = {
+            "status": "failed",
+            "checked_at": time.time(),
+            "requested_entities": req,
+            "unchecked_entities": req,
+            "error": reason,
+        }
 
     def update_live_last_reported(self, mapping: dict[str, str | None]) -> None:
         """Store live `last_reported` timestamps obtained from HA POST /api/template."""
         if not isinstance(mapping, dict):
             return
-        self._live_last_reported = {str(k): (str(v) if v else None) for k, v in mapping.items()}
+        self.record_telemetry_refresh(
+            requested_entities=list(mapping.keys()),
+            live_last_reported=mapping,
+            ok=True,
+        )
 
     def get_soc_history(self) -> list[tuple[float, float]]:
         return list(self._soc_history)
+
+    def get_battery_power_history(self) -> list[tuple[float, float]]:
+        return list(self._battery_power_history)
 
     def build_home_state(
         self,
@@ -116,7 +229,9 @@ class ContextEngine:
             self._house_profile,
             room_guests=room_guests,
             live_last_reported=self._live_last_reported,
+            telemetry_check=self._telemetry_check,
             soc_history=list(self._soc_history),
+            battery_power_history=list(self._battery_power_history),
             ha_connected=ha_connected,
             last_sync_ts=self._last_full_sync,
             offline_first_seen=self._offline_first_seen,

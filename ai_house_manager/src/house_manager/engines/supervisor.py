@@ -478,32 +478,52 @@ class Supervisor:
             return True
         except Exception as exc:
             self._last_ha_sync_ok = False
+            self.context_engine.clear_live_last_reported(f"Mất kết nối HA REST: {exc}")
             logger.error("Failed to sync HA states: %s", exc)
             await self.memory_engine.log_anomaly("supervisor", "high", f"Mất kết nối HA REST: {exc}")
             return False
 
-    async def refresh_telemetry_last_reported(self) -> dict[str, str | None]:
-        """Query live in-memory `last_reported` via POST /api/template for continuous telemetry sensors."""
-        if not hasattr(self.ha_rest, "fetch_last_reported"):
-            return {}
+    async def refresh_telemetry_last_reported(self) -> dict[str, Any]:
+        """Query live in-memory `last_reported` via POST /api/template for continuous telemetry sensors.
+
+        Never retains old cached timestamps when a refresh fails; records ok/partial/failed status explicitly.
+        """
         eids = select_telemetry_entities_for_template(
             self.context_engine.get_all_states(),
             self.config.house_profile,
         )
+        if not hasattr(self.ha_rest, "fetch_last_reported"):
+            return self.context_engine.record_telemetry_refresh(
+                requested_entities=eids,
+                live_last_reported=None,
+                ok=False,
+                error="HARestClient không hỗ trợ fetch_last_reported",
+            )
         if not eids:
-            return {}
+            return self.context_engine.record_telemetry_refresh(
+                requested_entities=[],
+                live_last_reported={},
+                ok=True,
+            )
         try:
             mapping = await self.ha_rest.fetch_last_reported(eids)
-            if mapping:
-                self.context_engine.update_live_last_reported(mapping)
-            return mapping
+            return self.context_engine.record_telemetry_refresh(
+                requested_entities=eids,
+                live_last_reported=mapping,
+                ok=True,
+            )
         except Exception as exc:
-            logger.debug("Telemetry last_reported template refresh skipped: %s", exc)
-            return {}
+            logger.debug("Telemetry last_reported template refresh failed: %s", exc)
+            return self.context_engine.record_telemetry_refresh(
+                requested_entities=eids,
+                live_last_reported=None,
+                ok=False,
+                error=str(exc),
+            )
 
     def get_home_state(self) -> dict[str, Any]:
         """Return deterministic full-house state computed in Python by HomeStateModel."""
-        ha_connected = bool(self._last_ha_sync_ok or getattr(self.ha_ws, "connected", False))
+        ha_connected = bool(self._last_ha_sync_ok and getattr(self.ha_ws, "connected", True))
         return self.context_engine.build_home_state(
             room_guests=getattr(self.utilities, "_room_guests", None),
             ha_connected=ha_connected,

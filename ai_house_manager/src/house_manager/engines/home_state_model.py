@@ -94,6 +94,8 @@ _CRITICAL_OFFLINE_KEYWORDS: tuple[str, ...] = (
     "lock",
 )
 
+_NON_MANAGED_ENTITY_CATEGORIES: frozenset[str] = frozenset({"diagnostic", "config"})
+
 
 def _safe_float(val: Any) -> float | None:
     if val in (None, "", "unknown", "unavailable", "none", "None"):
@@ -136,6 +138,19 @@ def _to_kwh(val: float | None, unit: str | None) -> float | None:
     if u == "mwh":
         return round(val * 1000.0, 3)
     return round(val, 3)
+
+
+def _is_group_entity(state_obj: dict[str, Any]) -> bool:
+    """Detect Home Assistant group entities (light/fan/cover/lock/switch groups carry list `entity_id` attr)."""
+    attrs = state_obj.get("attributes") or {}
+    members = attrs.get("entity_id")
+    return isinstance(members, (list, tuple)) and len(members) > 0
+
+
+def _is_non_managed_diagnostic(state_obj: dict[str, Any]) -> bool:
+    attrs = state_obj.get("attributes") or {}
+    cat = str(attrs.get("entity_category") or "").strip().lower()
+    return cat in _NON_MANAGED_ENTITY_CATEGORIES
 
 
 def _is_pv_power_entity(eid: str, energy_key_map: dict[str, str]) -> bool:
@@ -218,6 +233,61 @@ def select_telemetry_entities_for_template(
     return ordered
 
 
+def _collect_managed_entities_by_domain(house_profile: dict[str, Any]) -> dict[str, set[str]]:
+    """Collect explicitly managed physical device entities from house_profile across rooms & routines."""
+    house = house_profile.get("house") or {}
+    rooms_cfg = house_profile.get("rooms") or {}
+    doors_cfg = house.get("doors") or {}
+    routines_cfg = house.get("routines_entities") or {}
+    managed_override = house.get("managed_entities") or {}
+
+    managed: dict[str, set[str]] = {
+        "light": set(),
+        "fan": set(),
+        "climate": set(),
+        "cover": set(),
+        "lock": set(),
+    }
+
+    def _add(raw_eid: Any) -> None:
+        eid = str(raw_eid or "").strip()
+        if "." not in eid:
+            return
+        dom = eid.split(".", 1)[0].lower()
+        if dom in managed:
+            managed[dom].add(eid)
+
+    for rcfg in rooms_cfg.values():
+        if not isinstance(rcfg, dict):
+            continue
+        for grp in ("lights", "fans", "climates", "covers", "locks"):
+            for eid in rcfg.get(grp) or []:
+                _add(eid)
+
+    for eid in doors_cfg.get("exterior_security_lights") or []:
+        _add(eid)
+    _add(doors_cfg.get("main_lock"))
+
+    for item in routines_cfg.get("curtains") or []:
+        if isinstance(item, dict):
+            _add(item.get("entity_id"))
+        else:
+            _add(item)
+    for eid in routines_cfg.get("morning_ac_entities") or []:
+        _add(eid)
+
+    if isinstance(managed_override, dict):
+        for dom_key, eids in managed_override.items():
+            if isinstance(eids, (list, tuple, set)):
+                for eid in eids:
+                    _add(eid)
+    elif isinstance(managed_override, (list, tuple, set)):
+        for eid in managed_override:
+            _add(eid)
+
+    return managed
+
+
 class HomeStateModel:
     """Deterministic full-house state analyzer built from live Home Assistant states."""
 
@@ -229,7 +299,9 @@ class HomeStateModel:
         *,
         room_guests: dict[str, bool] | None = None,
         live_last_reported: dict[str, str | None] | None = None,
+        telemetry_check: dict[str, Any] | None = None,
         soc_history: list[tuple[float, float]] | None = None,
+        battery_power_history: list[tuple[float, float]] | None = None,
         ha_connected: bool = True,
         last_sync_ts: float = 0.0,
         offline_first_seen: dict[str, float] | None = None,
@@ -237,6 +309,7 @@ class HomeStateModel:
         now_dt: datetime.datetime | None = None,
         now_ts: float | None = None,
         offline_threshold_min: int = 15,
+        max_telemetry_check_age_sec: float = 600.0,
         ineffective_ac_min_runtime: int = 30,
         ineffective_ac_delta_c: float = 3.0,
     ) -> dict[str, Any]:
@@ -249,7 +322,6 @@ class HomeStateModel:
         energy_keys = energy_cfg.get("key_entities") or {}
         routines_cfg = house.get("routines_entities") or {}
         guests = {str(k): bool(v) for k, v in (room_guests or {}).items()}
-        live_lr = live_last_reported or {}
         offline_seen = offline_first_seen or {}
         elim = energy_limits or {}
 
@@ -291,6 +363,7 @@ class HomeStateModel:
                 "vacuums",
                 "sensors",
                 "presence_sensors",
+                "room_trackers",
                 "cameras",
                 "media_players",
             ):
@@ -298,7 +371,78 @@ class HomeStateModel:
                     if eid not in entity_room:
                         entity_room[eid] = (rid, rname)
 
-        # 1. Data freshness & HA connection health
+        # 1. Telemetry stale-check metadata & HA connection freshness
+        #    NEVER reuse old last_reported data when refresh failed or expired!
+        expected_telemetry_eids = select_telemetry_entities_for_template(states, hp)
+        raw_tc = dict(telemetry_check) if isinstance(telemetry_check, dict) else None
+        raw_lr = dict(live_last_reported or {})
+
+        stale_check_error: str | None = None
+        stale_checked_at: float | None = None
+        unchecked_telemetry: list[str] = []
+        effective_lr: dict[str, str] = {}
+
+        if not ha_connected:
+            stale_check_status = "failed"
+            stale_check_error = "Mất kết nối Home Assistant"
+            unchecked_telemetry = list(expected_telemetry_eids)
+        elif raw_tc is not None:
+            tc_status = str(raw_tc.get("status") or "not_run").strip().lower()
+            stale_check_error = raw_tc.get("error")
+            stale_checked_at = _safe_float(raw_tc.get("checked_at"))
+            age_too_old = (
+                stale_checked_at is not None
+                and max_telemetry_check_age_sec > 0
+                and (now_epoch - stale_checked_at) > max_telemetry_check_age_sec
+            )
+            if tc_status in ("failed", "not_run"):
+                stale_check_status = tc_status
+                unchecked_telemetry = list(raw_tc.get("unchecked_entities") or expected_telemetry_eids)
+            elif age_too_old and tc_status in ("ok", "partial"):
+                stale_check_status = "expired"
+                stale_check_error = "Dữ liệu kiểm tra last_reported đã quá hạn"
+                unchecked_telemetry = list(expected_telemetry_eids)
+            elif tc_status == "not_applicable":
+                stale_check_status = "not_applicable"
+                unchecked_telemetry = []
+            else:
+                # ok or partial
+                effective_lr = {
+                    str(k): str(v).strip()
+                    for k, v in raw_lr.items()
+                    if v is not None and str(v).strip()
+                }
+                req_eids = list(raw_tc.get("requested_entities") or expected_telemetry_eids)
+                unchecked_telemetry = [e for e in req_eids if e not in effective_lr]
+                if not req_eids:
+                    stale_check_status = "not_applicable"
+                elif not effective_lr:
+                    stale_check_status = "failed"
+                    stale_check_error = stale_check_error or "Không đọc được last_reported nào"
+                elif unchecked_telemetry:
+                    stale_check_status = "partial"
+                else:
+                    stale_check_status = "ok"
+        elif raw_lr:
+            # Direct live_last_reported dict passed (e.g. unit test without explicit telemetry_check)
+            effective_lr = {
+                str(k): str(v).strip()
+                for k, v in raw_lr.items()
+                if v is not None and str(v).strip()
+            }
+            unchecked_telemetry = [e for e in expected_telemetry_eids if e not in effective_lr]
+            if not expected_telemetry_eids:
+                stale_check_status = "ok" if effective_lr else "not_applicable"
+            elif not effective_lr:
+                stale_check_status = "failed"
+            elif unchecked_telemetry:
+                stale_check_status = "partial"
+            else:
+                stale_check_status = "ok"
+        else:
+            stale_check_status = "not_applicable" if not expected_telemetry_eids else "not_run"
+            unchecked_telemetry = list(expected_telemetry_eids)
+
         data_age_sec = round(max(0.0, now_epoch - last_sync_ts), 1) if last_sync_ts > 0 else None
         is_stale_snapshot = (not ha_connected) or (data_age_sec is not None and data_age_sec > 300.0)
         data_freshness = {
@@ -306,11 +450,14 @@ class HomeStateModel:
             "last_sync_ts": last_sync_ts,
             "data_age_sec": data_age_sec,
             "is_stale_snapshot": is_stale_snapshot,
-            "stale_check_active": len(live_lr) > 0,
-            "last_reported_source": "api_template" if live_lr else "unavailable",
+            "stale_check_active": stale_check_status in ("ok", "partial"),
+            "stale_check_status": stale_check_status,
+            "stale_checked_at": stale_checked_at,
+            "stale_check_error": stale_check_error,
+            "last_reported_source": "api_template" if stale_check_status in ("ok", "partial") else "unavailable",
         }
 
-        # 2. Household members & presence
+        # 2. Household members & house-level presence (distinct from room-level occupancy!)
         members_cfg = house.get("members") or {}
         member_profiles = house.get("member_profiles") or {}
         person_eids = list(members_cfg.keys()) if members_cfg else sorted(
@@ -334,7 +481,7 @@ class HomeStateModel:
                 "name": label,
                 "role": str(mprof.get("role") or ""),
                 "note": str(mprof.get("note") or mprof.get("notes") or ""),
-                "room": str(mprof.get("room") or ""),
+                "assigned_room": str(mprof.get("room") or ""),
                 "state": st_val,
             }
             if st_val == "home":
@@ -343,6 +490,43 @@ class HomeStateModel:
                 people_away.append(rec)
             else:
                 people_unknown.append(rec)
+
+        # Future ESP32 / BLE room-level person trackers (e.g. ESPresense / Bermuda BLE):
+        # house.room_presence_trackers: {"person.nguyen": "sensor.espresense_nguyen"}
+        # where tracker state matches room_id, room.tracker_area, or room.name.
+        room_presence_trackers = house.get("room_presence_trackers") or {}
+        room_aliases: dict[str, str] = {}
+        for rid, rcfg in rooms_cfg.items():
+            if not isinstance(rcfg, dict):
+                continue
+            room_aliases[rid.strip().lower()] = rid
+            rname_l = str(rcfg.get("name") or "").strip().lower()
+            if rname_l:
+                room_aliases[rname_l] = rid
+            for alias in rcfg.get("tracker_areas") or ([] if not rcfg.get("tracker_area") else [rcfg["tracker_area"]]):
+                a_l = str(alias or "").strip().lower()
+                if a_l:
+                    room_aliases[a_l] = rid
+
+        tracker_occupants_by_room: dict[str, list[dict[str, str]]] = {}
+        if isinstance(room_presence_trackers, dict):
+            for peid, tracker_eid in room_presence_trackers.items():
+                t_eid = str(tracker_eid or "").strip()
+                if not t_eid or t_eid not in states:
+                    continue
+                t_state = str((states.get(t_eid) or {}).get("state") or "").strip().lower()
+                if not t_state or t_state in ("unknown", "unavailable", "not_home", "away", "none", "off"):
+                    continue
+                matched_rid = room_aliases.get(t_state)
+                if matched_rid:
+                    tracker_occupants_by_room.setdefault(matched_rid, []).append(
+                        {
+                            "person_entity_id": str(peid),
+                            "name": person_label_map.get(str(peid), _display_name(str(peid))),
+                            "tracker_entity_id": t_eid,
+                            "source": "esp32_room_tracker",
+                        }
+                    )
 
         # Exterior doors & security lights lookup
         exterior_doors_map = {
@@ -355,7 +539,7 @@ class HomeStateModel:
             str(x).strip() for x in (doors_cfg.get("exterior_security_lights") or []) if str(x).strip()
         }
 
-        # 3. Deterministic room occupancy & per-room breakdown
+        # 3. Deterministic room occupancy — NEVER infer room occupancy from `person.* == home` alone!
         rooms_out: dict[str, dict[str, Any]] = {}
         occupied_rooms: list[dict[str, Any]] = []
         empty_rooms: list[dict[str, Any]] = []
@@ -368,7 +552,7 @@ class HomeStateModel:
             guest_on = bool(guests.get(rid, False))
             room_members = [str(m).strip() for m in (rcfg.get("members") or []) if str(m).strip()]
 
-            # Collect explicit presence_sensors + any occupancy/presence binary_sensor listed in room.sensors
+            # Collect room-level presence/occupancy sensors & optional per-room ESP32 binary trackers
             pres_eids: list[str] = []
             for pe in rcfg.get("presence_sensors") or []:
                 if pe and pe not in pres_eids:
@@ -385,9 +569,29 @@ class HomeStateModel:
                 ):
                     pres_eids.append(se_str)
 
+            room_tracker_eids = [str(t).strip() for t in (rcfg.get("room_trackers") or []) if str(t).strip()]
+            active_room_trackers: list[dict[str, str]] = list(tracker_occupants_by_room.get(rid) or [])
+            online_room_trackers = 0
+            for teid in room_tracker_eids:
+                if teid not in states:
+                    continue
+                tst = str((states.get(teid) or {}).get("state") or "").strip().lower()
+                if tst not in ("unknown", "unavailable", ""):
+                    online_room_trackers += 1
+                if tst == "on" or room_aliases.get(tst) == rid:
+                    active_room_trackers.append(
+                        {
+                            "person_entity_id": "",
+                            "name": _display_name(teid),
+                            "tracker_entity_id": teid,
+                            "source": "esp32_room_tracker",
+                        }
+                    )
+
             m_home = [person_label_map.get(m, m) for m in room_members if person_state_map.get(m) == "home"]
             m_away = [person_label_map.get(m, m) for m in room_members if person_state_map.get(m) == "not_home"]
             m_known = [m for m in room_members if person_state_map.get(m) in ("home", "not_home")]
+            all_owners_away = bool(room_members) and len(m_away) == len(room_members)
 
             active_pres: list[str] = []
             online_pres: list[str] = []
@@ -403,23 +607,39 @@ class HomeStateModel:
                 reasons.append("guest_mode")
             if active_pres:
                 reasons.extend(f"presence_sensor:{_display_name(pe)}" for pe in active_pres)
-            if m_home:
-                reasons.extend(f"member_home:{nm}" for nm in m_home)
+            if active_room_trackers:
+                reasons.extend(
+                    f"room_tracker:{t.get('name') or t.get('tracker_entity_id')}" for t in active_room_trackers
+                )
 
-            if guest_on or active_pres or m_home:
+            if active_pres or active_room_trackers:
                 occ_status = "occupied"
-            elif room_members and len(m_away) == len(room_members) and not active_pres:
+                occ_confidence = "confirmed"
+            elif guest_on:
+                occ_status = "occupied"
+                occ_confidence = "guest_override"
+            elif all_owners_away and not active_pres and not active_room_trackers:
+                # All assigned room owners are away from the house, no guest, no sensor/tracker activity
                 occ_status = "empty"
-            elif not room_members and online_pres and not active_pres:
+                occ_confidence = "inferred_owners_away"
+                reasons.append("all_owners_away")
+            elif not room_members and (online_pres or online_room_trackers) and not active_pres and not active_room_trackers:
+                # Common room with online room-level occupancy sensor(s) / ESP32 tracker all reporting clear
                 occ_status = "empty"
+                occ_confidence = "confirmed"
+                reasons.append("room_sensors_clear")
             else:
+                # Honest unknown: either no room-level sensor, OR an owner is in zone.home without room-level proof
                 occ_status = "unknown"
+                occ_confidence = "none"
+                if m_home:
+                    reasons.append("owner_home_no_room_level_sensor")
 
             # Per-room active devices, open doors, and temperature (honest: None if room has no temp source!)
             r_lights_on = [
                 {"entity_id": eid, "name": _display_name(eid)}
                 for eid in (rcfg.get("lights") or [])
-                if (states.get(eid) or {}).get("state") == "on"
+                if eid in states and not _is_group_entity(states[eid]) and (states.get(eid) or {}).get("state") == "on"
             ]
             r_fans_on = [
                 {
@@ -428,13 +648,13 @@ class HomeStateModel:
                     "percentage": ((states.get(eid) or {}).get("attributes") or {}).get("percentage"),
                 }
                 for eid in (rcfg.get("fans") or [])
-                if (states.get(eid) or {}).get("state") == "on"
+                if eid in states and not _is_group_entity(states[eid]) and (states.get(eid) or {}).get("state") == "on"
             ]
             r_climates_active: list[dict[str, Any]] = []
             room_temp_c: float | None = None
             for ceid in rcfg.get("climates") or []:
                 cobj = states.get(ceid)
-                if not cobj:
+                if not cobj or _is_group_entity(cobj):
                     continue
                 cattrs = cobj.get("attributes") or {}
                 cmode = str(cobj.get("state") or "").lower()
@@ -479,12 +699,15 @@ class HomeStateModel:
                 "room_id": rid,
                 "name": rname,
                 "occupancy_status": occ_status,
+                "occupancy_confidence": occ_confidence,
                 "occupancy_reasons": reasons,
                 "guest_mode": guest_on,
                 "members_home": m_home,
                 "members_away": m_away,
+                "all_owners_away": all_owners_away,
                 "members_known_count": len(m_known),
                 "active_presence_sensors": active_pres,
+                "room_tracker_occupants": active_room_trackers,
                 "lights_on": r_lights_on,
                 "fans_on": r_fans_on,
                 "climates_active": r_climates_active,
@@ -493,15 +716,46 @@ class HomeStateModel:
             }
             rooms_out[rid] = room_rec
 
-            brief = {"room_id": rid, "name": rname, "reasons": reasons}
+            brief = {"room_id": rid, "name": rname, "confidence": occ_confidence, "reasons": reasons}
             if occ_status == "occupied":
                 occupied_rooms.append(brief)
             elif occ_status == "empty":
-                empty_rooms.append({"room_id": rid, "name": rname})
+                empty_rooms.append(brief)
             else:
-                unknown_occupancy_rooms.append({"room_id": rid, "name": rname})
+                unknown_occupancy_rooms.append({"room_id": rid, "name": rname, "members_home": m_home})
 
-        # 4. Exact deterministic device counts (zero truncation!)
+        # 4. Exact deterministic device counts with Managed Scope + Group Deduplication + Strict Consistency
+        managed_by_domain = _collect_managed_entities_by_domain(hp)
+        explicit_excluded = {str(x).strip() for x in (house.get("excluded_entities") or []) if str(x).strip()}
+        scope_by_domain: dict[str, str] = {
+            dom: ("configured_scope" if len(eids) > 0 else "all_physical_fallback")
+            for dom, eids in managed_by_domain.items()
+        }
+        excluded_groups: list[str] = []
+        unmanaged_entities: dict[str, list[str]] = {
+            "lights": [],
+            "fans": [],
+            "climates": [],
+            "covers": [],
+            "locks": [],
+        }
+
+        def _is_in_managed_scope(domain: str, eid: str, obj: dict[str, Any]) -> bool:
+            if eid in explicit_excluded:
+                return False
+            if _is_group_entity(obj):
+                excluded_groups.append(eid)
+                return False
+            if _is_non_managed_diagnostic(obj):
+                return False
+            managed_set = managed_by_domain.get(domain)
+            if managed_set:
+                if eid in managed_set:
+                    return True
+                unmanaged_entities[f"{domain}s"].append(eid)
+                return False
+            return True
+
         lights_on: list[dict[str, Any]] = []
         lights_total = lights_off = lights_unavail = 0
 
@@ -539,15 +793,19 @@ class HomeStateModel:
             dname = _display_name(eid)
 
             if domain == "light":
+                if not _is_in_managed_scope("light", eid, obj):
+                    continue
                 lights_total += 1
                 if st_val == "on":
                     lights_on.append({"entity_id": eid, "name": dname, "room_id": rm_id, "room": rm_name, "state": "on"})
-                elif st_val in ("unavailable", "unknown"):
+                elif st_val in ("unavailable", "unknown", ""):
                     lights_unavail += 1
                 else:
                     lights_off += 1
 
             elif domain == "fan":
+                if not _is_in_managed_scope("fan", eid, obj):
+                    continue
                 fans_total += 1
                 if st_val == "on":
                     fans_on.append(
@@ -560,12 +818,14 @@ class HomeStateModel:
                             "percentage": attrs.get("percentage"),
                         }
                     )
-                elif st_val in ("unavailable", "unknown"):
+                elif st_val in ("unavailable", "unknown", ""):
                     fans_unavail += 1
                 else:
                     fans_off += 1
 
             elif domain == "climate":
+                if not _is_in_managed_scope("climate", eid, obj):
+                    continue
                 climates_total += 1
                 if st_val in _ACTIVE_HVAC_MODES:
                     climates_by_mode[st_val] = climates_by_mode.get(st_val, 0) + 1
@@ -585,12 +845,14 @@ class HomeStateModel:
                             "runtime_minutes": runtime_min,
                         }
                     )
-                elif st_val in ("unavailable", "unknown"):
+                elif st_val in ("unavailable", "unknown", ""):
                     climates_unavail += 1
                 else:
                     climates_off += 1
 
             elif domain == "cover":
+                if not _is_in_managed_scope("cover", eid, obj):
+                    continue
                 covers_total += 1
                 if st_val in ("open", "opening"):
                     covers_open.append(
@@ -603,21 +865,23 @@ class HomeStateModel:
                             "position": attrs.get("current_position"),
                         }
                     )
-                elif st_val in ("unavailable", "unknown"):
+                elif st_val in ("unavailable", "unknown", ""):
                     covers_unavail += 1
                 else:
                     covers_closed += 1
 
             elif domain == "lock":
+                if not _is_in_managed_scope("lock", eid, obj):
+                    continue
                 locks_total += 1
                 if st_val == "locked":
                     locks_locked += 1
-                elif st_val in ("unavailable", "unknown"):
+                elif st_val in ("unavailable", "unknown", ""):
                     locks_unavail += 1
                 else:
                     locks_unlocked.append({"entity_id": eid, "name": dname, "room_id": rm_id, "room": rm_name, "state": st_val})
 
-            elif domain == "switch" and st_val == "on":
+            elif domain == "switch" and st_val == "on" and eid not in explicit_excluded and not _is_group_entity(obj):
                 eid_l = eid.lower()
                 if eid in monitored_switch_map or any(
                     k in eid_l for k in ("nuocnong", "water_heater", "bom_nuoc", "water_pump")
@@ -632,7 +896,7 @@ class HomeStateModel:
                         }
                     )
 
-            elif domain == "binary_sensor" and st_val == "on":
+            elif domain == "binary_sensor" and st_val == "on" and not _is_group_entity(obj):
                 dc = str(attrs.get("device_class") or "").lower()
                 eid_l = eid.lower()
                 is_fridge = (fridge_eid and eid_l == fridge_eid) or ("tu_lanh" in eid_l) or ("fridge" in eid_l)
@@ -653,6 +917,9 @@ class HomeStateModel:
                     )
 
         device_counts = {
+            "scope_by_domain": scope_by_domain,
+            "excluded_groups": excluded_groups,
+            "unmanaged_entities": {k: v for k, v in unmanaged_entities.items() if v},
             "lights": {
                 "total": lights_total,
                 "on": len(lights_on),
@@ -756,7 +1023,100 @@ class HomeStateModel:
                         }
                     )
 
-        # 6. Normalized Energy Model (zero W/kW or Wh/kWh confusion!)
+        # 6. Device health FIRST (so Energy Prediction can check whether SOC / battery_power are fresh!)
+        offline_entities: list[dict[str, Any]] = []
+        critical_offline: list[dict[str, Any]] = []
+        stale_entities: list[dict[str, Any]] = []
+        stale_entity_ids: set[str] = set()
+        offline_entity_ids: set[str] = set()
+
+        for eid, obj in sorted(states.items()):
+            domain = eid.split(".", 1)[0].lower()
+            st_val = str(obj.get("state") or "").strip().lower()
+            eid_l = eid.lower()
+
+            # 6a. Offline check
+            if domain not in _STATELESS_OFFLINE_EXEMPT_DOMAINS and st_val in ("unavailable", "unknown"):
+                lc_dt = _parse_iso_utc(obj.get("last_changed"))
+                if lc_dt is not None:
+                    offline_min = max(0.0, (now_utc - lc_dt).total_seconds() / 60.0)
+                elif eid in offline_seen:
+                    offline_min = max(0.0, (now_epoch - float(offline_seen[eid])) / 60.0)
+                else:
+                    offline_min = 0.0
+
+                if offline_min >= float(offline_threshold_min):
+                    is_crit = any(k in eid_l for k in _CRITICAL_OFFLINE_KEYWORDS) or eid in energy_keys.values()
+                    rec = {
+                        "entity_id": eid,
+                        "name": _display_name(eid),
+                        "state": st_val,
+                        "offline_minutes": int(round(offline_min)),
+                        "critical": is_crit,
+                    }
+                    offline_entities.append(rec)
+                    offline_entity_ids.add(eid)
+                    if is_crit:
+                        critical_offline.append(rec)
+                continue
+
+            # 6b. Stale telemetry check — ONLY evaluated when effective_lr from fresh POST /api/template exists!
+            if eid not in effective_lr:
+                continue
+            group, thresh_min = _classify_sensor_staleness_group(eid, obj, energy_keys)
+            if group is None or thresh_min is None:
+                continue
+
+            # Nighttime PV = 0 W exemption (18:00–06:00)
+            if is_night_pv_window and _is_pv_power_entity(eid, energy_keys):
+                pv_num = _safe_float(obj.get("state"))
+                if pv_num is not None and abs(pv_num) <= 5.0:
+                    continue
+
+            lr_dt = _parse_iso_utc(effective_lr.get(eid))
+            if lr_dt is None:
+                continue
+            age_min = max(0.0, (now_utc - lr_dt).total_seconds() / 60.0)
+            if age_min > float(thresh_min):
+                stale_entity_ids.add(eid)
+                stale_entities.append(
+                    {
+                        "entity_id": eid,
+                        "name": _display_name(eid),
+                        "sensor_group": group,
+                        "stale_minutes": int(round(age_min)),
+                        "threshold_minutes": thresh_min,
+                        "last_reported": effective_lr.get(eid),
+                        "state": obj.get("state"),
+                    }
+                )
+
+        # Honest health conclusion — NEVER claim "healthy" when stale check failed / not_run / partial / expired!
+        if critical_offline or stale_entities:
+            health_conclusion = "unhealthy"
+        elif stale_check_status in ("failed", "not_run", "expired"):
+            health_conclusion = "unknown"
+        elif stale_check_status == "partial":
+            health_conclusion = "degraded_partial"
+        else:
+            health_conclusion = "healthy"
+
+        device_health = {
+            "offline_count": len(offline_entities),
+            "critical_offline_count": len(critical_offline),
+            "offline_entities": offline_entities,
+            "critical_offline_entities": critical_offline,
+            "stale_count": len(stale_entities),
+            "stale_entities": stale_entities,
+            "stale_check_active": stale_check_status in ("ok", "partial"),
+            "stale_check_status": stale_check_status,
+            "stale_check_error": stale_check_error,
+            "stale_checked_at": stale_checked_at,
+            "unchecked_telemetry_entities": unchecked_telemetry,
+            "telemetry_health_conclusion": health_conclusion,
+        }
+
+        # 7. Normalized Energy Model + Trustworthy Energy Prediction
         def _metric_val_unit(metric: str) -> tuple[float | None, str | None, str | None]:
             eid = str(energy_keys.get(metric) or "").strip()
             if not eid or eid not in states:
@@ -767,8 +1127,8 @@ class HomeStateModel:
 
         pv_raw, pv_unit, _ = _metric_val_unit("pv_total_power")
         load_raw, load_unit, _ = _metric_val_unit("load_power")
-        soc_raw, _, _ = _metric_val_unit("battery_soc")
-        bp_raw, bp_unit, _ = _metric_val_unit("battery_power")
+        soc_raw, _, soc_eid = _metric_val_unit("battery_soc")
+        bp_raw, bp_unit, bp_eid = _metric_val_unit("battery_power")
         grid_v_raw, _, _ = _metric_val_unit("grid_voltage")
         today_pv_raw, today_pv_unit, _ = _metric_val_unit("today_pv")
         today_load_raw, today_load_unit, _ = _metric_val_unit("today_load")
@@ -801,23 +1161,116 @@ class HomeStateModel:
             else None
         )
 
-        # Rolling SOC change rate (%/hour) when ≥2 samples cover ≥5 minutes
+        def _is_energy_metric_fresh(eid: str | None) -> bool:
+            if not eid or eid not in states or not ha_connected or is_stale_snapshot:
+                return False
+            sobj = states.get(eid) or {}
+            st_val = str(sobj.get("state") or "").strip().lower()
+            if st_val in ("unavailable", "unknown", ""):
+                return False
+            if eid in offline_entity_ids or eid in stale_entity_ids:
+                return False
+            # Never trust freshness if /api/template refresh failed, expired, or left this sensor unchecked in partial mode
+            if stale_check_status in ("failed", "expired"):
+                return False
+            if stale_check_status == "partial" and eid in unchecked_telemetry:
+                return False
+            if eid in effective_lr:
+                lr_dt = _parse_iso_utc(effective_lr.get(eid))
+                if lr_dt is None or ((now_utc - lr_dt).total_seconds() / 60.0) > 15.0:
+                    return False
+                return True
+            # Fallback when /api/template has not run yet (not_run): verify state timestamp if present, else fresh sync
+            raw_ts = sobj.get("last_reported") or sobj.get("last_updated") or sobj.get("last_changed")
+            if raw_ts:
+                st_dt = _parse_iso_utc(raw_ts)
+                if st_dt is None or ((now_utc - st_dt).total_seconds() / 60.0) > 15.0:
+                    return False
+                return True
+            return last_sync_ts > 0 and not is_stale_snapshot
+
+        soc_fresh = _is_energy_metric_fresh(soc_eid)
+        bp_fresh = _is_energy_metric_fresh(bp_eid)
+
+        # Rolling SOC change rate (%/hour): only when SOC is fresh, valid [0..100], span >= 5 min, latest sample recent
         soc_rate_per_hour: float | None = None
-        if soc_history and len(soc_history) >= 2:
-            valid_samples = sorted((float(ts), float(v)) for ts, v in soc_history if ts <= now_epoch + 5.0)
+        if soc_fresh and soc_history and len(soc_history) >= 2:
+            valid_samples = sorted(
+                (float(ts), float(v))
+                for ts, v in soc_history
+                if (now_epoch - 7200.0) <= float(ts) <= (now_epoch + 5.0) and 0.0 <= float(v) <= 100.0
+            )
             if len(valid_samples) >= 2:
                 t0, s0 = valid_samples[0]
                 t1, s1 = valid_samples[-1]
                 dt_hours = (t1 - t0) / 3600.0
-                if dt_hours >= (5.0 / 60.0):
+                if dt_hours >= (5.0 / 60.0) and (now_epoch - t1) <= 1200.0:
                     soc_rate_per_hour = round((s1 - s0) / dt_hours, 2)
 
+        # Rolling average discharge power (W) over current contiguous discharge run in recent 15-min window
+        avg_discharge_power_w: float | None = None
+        if bp_fresh and battery_power_history:
+            recent_bp = sorted(
+                (float(ts), float(w))
+                for ts, w in battery_power_history
+                if (now_epoch - 900.0) <= float(ts) <= (now_epoch + 5.0)
+            )
+            contiguous_dis: list[tuple[float, float]] = []
+            for ts_val, w_val in reversed(recent_bp):
+                if w_val > 50.0:
+                    contiguous_dis.append((ts_val, w_val))
+                else:
+                    break
+            contiguous_dis.reverse()
+            if (
+                len(contiguous_dis) >= 2
+                and (contiguous_dis[-1][0] - contiguous_dis[0][0]) >= 120.0
+                and (now_epoch - contiguous_dis[-1][0]) <= 300.0
+            ):
+                avg_discharge_power_w = round(sum(w for _, w in contiguous_dis) / len(contiguous_dis), 1)
+
+        # Energy Prediction with strict freshness, bounds, reserve, and average-discharge handling
         bat_kwh = _safe_float(energy_cfg.get("battery_kwh")) or 0.0
         reserve_soc = _safe_float(elim.get("critical_soc_pct")) or 15.0
         estimated_hours_to_reserve: float | None = None
-        if bat_kwh > 0 and soc_raw is not None and bp_w is not None and bp_w > 50.0:
-            usable_kwh = bat_kwh * max(0.0, soc_raw - reserve_soc) / 100.0
-            estimated_hours_to_reserve = round(usable_kwh / (bp_w / 1000.0), 2)
+        pred_reliable = False
+        pred_status = "unreliable"
+        pred_reason: str | None = None
+        discharge_used_w: float | None = None
+        power_source: str | None = None
+
+        if not ha_connected or is_stale_snapshot:
+            pred_reason = "ha_disconnected_or_stale_snapshot"
+        elif bat_kwh <= 0:
+            pred_reason = "missing_battery_capacity_kwh"
+        elif soc_raw is None or bp_w is None:
+            pred_reason = "missing_soc_or_battery_power"
+        elif not (0.0 <= soc_raw <= 100.0):
+            pred_reason = "invalid_soc_out_of_range"
+        elif not soc_fresh or not bp_fresh:
+            pred_reason = "stale_or_unverified_energy_telemetry"
+        elif bp_w <= 50.0:
+            pred_status = "not_discharging"
+            pred_reliable = True
+            pred_reason = "battery_charging_or_idle"
+        elif soc_raw <= reserve_soc:
+            pred_status = "at_or_below_reserve"
+            pred_reliable = True
+            estimated_hours_to_reserve = 0.0
+            discharge_used_w = avg_discharge_power_w if avg_discharge_power_w is not None else bp_w
+            power_source = "rolling_avg" if avg_discharge_power_w is not None else "instantaneous"
+            pred_reason = f"soc_at_or_below_reserve_{reserve_soc:g}pct"
+        else:
+            discharge_used_w = avg_discharge_power_w if avg_discharge_power_w is not None else bp_w
+            power_source = "rolling_avg" if avg_discharge_power_w is not None else "instantaneous"
+            if discharge_used_w > 50.0:
+                usable_kwh = bat_kwh * (soc_raw - reserve_soc) / 100.0
+                estimated_hours_to_reserve = round(usable_kwh / (discharge_used_w / 1000.0), 2)
+                pred_reliable = True
+                pred_status = "ok"
+            else:
+                pred_status = "not_discharging"
+                pred_reliable = True
 
         heavy_loads_active: list[dict[str, Any]] = [
             {
@@ -849,7 +1302,7 @@ class HomeStateModel:
             "pv_power_kw": round(pv_w / 1000.0, 2) if pv_w is not None else None,
             "load_power_w": load_w,
             "load_power_kw": round(load_w / 1000.0, 2) if load_w is not None else None,
-            "battery_soc_pct": round(soc_raw, 1) if soc_raw is not None else None,
+            "battery_soc_pct": round(soc_raw, 1) if (soc_raw is not None and 0.0 <= soc_raw <= 100.0) else None,
             "battery_power_w": bp_w,
             "battery_power_kw": round(bp_w / 1000.0, 2) if bp_w is not None else None,
             "battery_flow": battery_flow,
@@ -862,82 +1315,19 @@ class HomeStateModel:
             "pv_peak_w": _safe_float(energy_cfg.get("pv_peak_w")) or 0.0,
             "soc_rate_pct_per_hour": soc_rate_per_hour,
             "estimated_hours_to_reserve": estimated_hours_to_reserve,
+            "prediction": {
+                "reliable": pred_reliable,
+                "status": pred_status,
+                "reason": pred_reason,
+                "estimated_hours_to_reserve": estimated_hours_to_reserve,
+                "reserve_soc_pct": reserve_soc,
+                "discharge_power_used_w": discharge_used_w,
+                "avg_discharge_power_w": avg_discharge_power_w,
+                "power_source": power_source,
+                "soc_fresh": soc_fresh,
+                "battery_power_fresh": bp_fresh,
+            },
             "heavy_loads_active": heavy_loads_active,
-        }
-
-        # 7. Device health: offline (unavailable/unknown >= offline_threshold_min) & stale (via /api/template ONLY!)
-        offline_entities: list[dict[str, Any]] = []
-        critical_offline: list[dict[str, Any]] = []
-        stale_entities: list[dict[str, Any]] = []
-
-        for eid, obj in sorted(states.items()):
-            domain = eid.split(".", 1)[0].lower()
-            st_val = str(obj.get("state") or "").strip().lower()
-            eid_l = eid.lower()
-
-            # 7a. Offline check
-            if domain not in _STATELESS_OFFLINE_EXEMPT_DOMAINS and st_val in ("unavailable", "unknown"):
-                lc_dt = _parse_iso_utc(obj.get("last_changed"))
-                if lc_dt is not None:
-                    offline_min = max(0.0, (now_utc - lc_dt).total_seconds() / 60.0)
-                elif eid in offline_seen:
-                    offline_min = max(0.0, (now_epoch - float(offline_seen[eid])) / 60.0)
-                else:
-                    offline_min = 0.0
-
-                if offline_min >= float(offline_threshold_min):
-                    is_crit = any(k in eid_l for k in _CRITICAL_OFFLINE_KEYWORDS) or eid in energy_keys.values()
-                    rec = {
-                        "entity_id": eid,
-                        "name": _display_name(eid),
-                        "state": st_val,
-                        "offline_minutes": int(round(offline_min)),
-                        "critical": is_crit,
-                    }
-                    offline_entities.append(rec)
-                    if is_crit:
-                        critical_offline.append(rec)
-                continue
-
-            # 7b. Stale telemetry check — ONLY evaluated when live_last_reported from POST /api/template is present
-            #     (avoids false positives from home-assistant/core#181392 on REST /api/states!).
-            if eid not in live_lr:
-                continue
-            group, thresh_min = _classify_sensor_staleness_group(eid, obj, energy_keys)
-            if group is None or thresh_min is None:
-                continue
-
-            # Nighttime PV = 0 W exemption (18:00–06:00)
-            if is_night_pv_window and _is_pv_power_entity(eid, energy_keys):
-                pv_num = _safe_float(obj.get("state"))
-                if pv_num is not None and abs(pv_num) <= 5.0:
-                    continue
-
-            lr_dt = _parse_iso_utc(live_lr.get(eid))
-            if lr_dt is None:
-                continue
-            age_min = max(0.0, (now_utc - lr_dt).total_seconds() / 60.0)
-            if age_min > float(thresh_min):
-                stale_entities.append(
-                    {
-                        "entity_id": eid,
-                        "name": _display_name(eid),
-                        "sensor_group": group,
-                        "stale_minutes": int(round(age_min)),
-                        "threshold_minutes": thresh_min,
-                        "last_reported": live_lr.get(eid),
-                        "state": obj.get("state"),
-                    }
-                )
-
-        device_health = {
-            "offline_count": len(offline_entities),
-            "critical_offline_count": len(critical_offline),
-            "offline_entities": offline_entities,
-            "critical_offline_entities": critical_offline,
-            "stale_count": len(stale_entities),
-            "stale_entities": stale_entities,
-            "stale_check_active": len(live_lr) > 0,
         }
 
         return {
@@ -989,8 +1379,11 @@ class HomeStateModel:
                 "people_away": [p.get("name") for p in (pres.get("people_away") or [])],
                 "occupied_rooms": [r.get("name") for r in (pres.get("occupied_rooms") or [])],
                 "empty_rooms": [r.get("name") for r in (pres.get("empty_rooms") or [])],
+                "unknown_occupancy_rooms": [r.get("name") for r in (pres.get("unknown_occupancy_rooms") or [])],
             },
             "exact_counts": {
+                "scope_by_domain": dc.get("scope_by_domain") or {},
+                "excluded_groups": dc.get("excluded_groups") or [],
                 "total_active_devices": dc.get("total_active_devices", 0),
                 "lights_on": (dc.get("lights") or {}).get("on", 0),
                 "lights_total": (dc.get("lights") or {}).get("total", 0),
@@ -1018,6 +1411,8 @@ class HomeStateModel:
                 "offline_entities": (dh.get("offline_entities") or [])[:15],
                 "stale_count": dh.get("stale_count", 0),
                 "stale_entities": dh.get("stale_entities") or [],
-                "stale_check_active": dh.get("stale_check_active", False),
+                "stale_check_status": dh.get("stale_check_status", "not_run"),
+                "unchecked_telemetry_entities": dh.get("unchecked_telemetry_entities") or [],
+                "telemetry_health_conclusion": dh.get("telemetry_health_conclusion", "unknown"),
             },
         }
