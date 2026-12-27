@@ -34,12 +34,13 @@ Sau khi bật Add-on và mở mục **Quản gia AI** trên thanh sidebar → ch
   - **Sổ bảo trì định kỳ** (lưu bền trong SQLite, không cần tạo `input_button` trên HA trước).
 - Các tiện ích nâng cao dựng sẵn tự động lọc theo thiết bị thực có của nhà bạn và cho phép bấm **Sửa giờ** trực tiếp trên giao diện, gồm cả **Giờ ngủ trưa yên tĩnh (`nap_quiet_tts`, mặc định `12:00–14:00`, tắt loa chỉ gửi Zalo)** và **Tự tắt đèn & quạt khu vực trống bằng Camera (`camera_occupancy_auto_off`, xác minh AI Vision 2 lớp)**.
 
-## 6. Chế độ vận hành (`mode`) & An toàn khẩn cấp
-- `readonly`: Chỉ đọc trạng thái, phân tích & cảnh báo (không điều khiển thiết bị) — khuyến nghị khi mới thiết lập.
-- `stage2_basic`: Cho phép điều khiển đèn, quạt, rèm, robot hút bụi và gửi thông báo.
-- `full_auto`: Cho phép tối ưu điều hòa 2 chiều (`23–30°C`), quạt, đèn, rèm, robot, loa TTS và gửi thông báo (vẫn khóa cứng bất biến `IMMUTABLE_SAFETY_INVARIANTS` cấm Modbus, khóa cửa, tự động an toàn, inverter/SOC).
+## 6. Chế độ tự chủ (`OBSERVE` / `SUGGEST` / `AUTO`), Hàng đợi duyệt & An toàn khẩn cấp
+- **Quan sát (`readonly` / `OBSERVE`)**: Chỉ đọc trạng thái, phân tích & cảnh báo (không điều khiển thiết bị) — khuyến nghị khi mới thiết lập.
+- **Đề xuất (`stage2_basic` / `SUGGEST`)**: Quy tắc cài sẵn an toàn (đèn răn đe an ninh đêm, tắt điện phòng/nhà đi vắng, rèm/robot theo lịch) & thao tác nút bấm UI chạy ngay; mọi đề xuất do AI tự sinh hoặc lệnh AI trích xuất trong Chat đều vào **Hàng đợi chờ duyệt (`ApprovalQueue`)** có TTL hết hạn.
+- **Tự động (`full_auto` / `AUTO`)**: Tự động thực thi lệnh an toàn/tiện nghi, vẫn bắt buộc hỏi duyệt với hành động nhạy cảm (`SENSITIVE_CONFIRM`) và khóa cứng bất biến `IMMUTABLE_SAFETY_INVARIANTS` (cấm Modbus, khóa cửa, tự động an toàn, inverter/SOC).
+- **Duyệt đề xuất an toàn**: khi bấm **Duyệt** trên thẻ **Đề xuất chờ duyệt** ở Web UI (hoặc `POST /approvals/{id}/approve`), hệ thống luôn kiểm tra lại **TTL**, **Kill Switch** và **PolicyEngine** trên trạng thái thực tế ngay lúc đó trước khi chạy.
 - **Dừng khẩn cấp (Kill Switch)**: bấm nút đỏ **Kill Switch** trên thanh Topbar Web UI (hoặc gọi `POST /safety/kill-switch`) để đóng băng ngay lập tức 100% lệnh điều khiển ở cả `PolicyEngine` và `HARestClient.call_service` (vẫn giữ thông báo Zalo/TTS). Trạng thái Kill Switch được **lưu bền trong SQLite** và tự phục hồi ngay khi Add-on khởi động lại.
-- **Hạn mức tốc độ tách nhóm**: hệ thống tách riêng 4 nhóm hạn mức (`ai`, `security`, `user`, `preset_rule`) và giữ suất nguyên tử ngay lúc kiểm tra, đảm bảo AI không bao giờ tranh suất của đèn răn đe an ninh, lệnh người dùng hay quy tắc tắt điện cài sẵn.
+- **Hạn mức tốc độ tách nhóm**: hệ thống tách riêng 4 nhóm hạn mức (`ai` gồm cả `security_manager` LLM, `security` chỉ dành cho đèn răn đe tất định, `user`, `preset_rule`) và giữ suất nguyên tử ngay lúc kiểm tra.
 
 ## 7. Mở giao diện trên điện thoại & Bảo mật mạng (`api_secret_token`)
 - Bật **Show in sidebar** trên trang thông tin Add-on → mục **Quản gia AI** sẽ xuất hiện trực tiếp trong menu trái của Home Assistant (truy cập qua HA Ingress an toàn mà không cần mở cổng `8765`).

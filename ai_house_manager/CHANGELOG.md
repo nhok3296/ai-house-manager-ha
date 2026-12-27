@@ -1,5 +1,25 @@
 # Changelog
 
+## 3.0.0 — Nâng cấp Quản gia AI Toàn diện (HomeStateModel, Bộ nhớ 5 tầng FTS5, Suy luận ReAct, Tự chủ 3 cấp, Lập kế hoạch, Chủ động & Học hỏi)
+- **Nhận thức ngữ cảnh tất định (`HomeStateModel` + `/api/template` + `GET /home-state`)**:
+  - Đếm chính xác 100% thiết bị theo phạm vi quản lý (tự loại bỏ group entity & LED chẩn đoán, không cắt ngọn `[:25]`), tách biệt trạng thái thành viên ở nhà (`person.*`) với hiện diện cấp phòng (`occupied` / `empty` / `unknown`, hỗ trợ sẵn ESP32/BLE room tracking).
+  - Chuẩn hóa toàn bộ năng lượng (`W`/`kW`, `Wh`/`kWh`, chiều sạc/xả, trung bình công suất xả trượt, kiểm tra freshness trước khi dự báo), phát hiện điều hòa phòng trống & điều hòa chạy lâu kém mát kèm cửa mở.
+  - Kiểm tra cảm biến `stale` bằng `POST /api/template` (né lỗi HA REST `#181392`), phân tách rõ trạng thái `ok` / `partial` / `failed` / `expired` / `not_run` và xóa cache cũ ngay khi refresh thất bại.
+- **Bộ nhớ 5 tầng (`MemoryEngine` + SQLite FTS5 có fallback `LIKE`)**:
+  - Short-term (TTL RAM), Conversation (lưu bền lịch sử Chat qua F5/restart, `GET/DELETE /ai/chat/history`), Episodic, Semantic (chống trùng theo key, cập nhật & hết hạn), Procedural, cùng bảng `rollback_snapshots` bền qua restart và tìm kiếm hợp nhất `GET /memory/search`.
+- **Công cụ có kiểm soát, Đa mô hình & Suy luận ReAct**:
+  - `HARestClient.get_history()` + `ToolRegistry` (7 tool chỉ đọc/chẩn đoán chuẩn schema, chặn tuyệt đối gọi API tùy ý).
+  - `ModelRouter` định tuyến 3 tầng `fast` (ưu tiên Ollama) / `reasoning` (AI Proxy `auto-smart` / 9Router) / `vision` kèm thống kê token, độ trễ & chi phí (`GET /ai/router/stats`).
+  - `ReasoningEngine` (vòng ReAct ≤ 3 bước + fallback chẩn đoán cục bộ khi LLM offline, `POST /ai/reason`), cùng `execute_plan_paced()` cho lệnh "tắt hết" nhiều thiết bị trong Chat và câu trả lời Chat trung thực khi lệnh bị chặn/lỗi.
+- **Tự chủ 3 cấp (`OBSERVE` / `SUGGEST` / `AUTO`) & Hàng đợi duyệt (`ApprovalQueue`)**:
+  - Ma trận đầy đủ **3 chế độ × 4 cấp rủi ro × 4 nguồn lệnh `command_origin` do code Python server gắn cứng** (gồm cả hàng A3 `user_preset_rule × SENSITIVE_CONFIRM`), tách `security_manager` (LLM) về bucket `ai` để đèn răn đe tất định không bao giờ bị tranh suất.
+  - `ApprovalQueue` bền SQLite có TTL hết hạn (30p/60p), **bắt buộc kiểm tra lại `Kill Switch` & `PolicyEngine` trên trạng thái live** ngay khi người dùng bấm Duyệt, đi kèm thẻ **Đề xuất chờ duyệt** trên Web UI và API `/approvals`.
+- **Lập kế hoạch, Quản lý Chủ động & Học hỏi chống nhớ nhầm**:
+  - `PlanningEngine` lập kế hoạch nhiều bước (tối ưu điện ngày mưa tôn trọng phòng có người) + rollback theo `plan_id` (`GET /plans`, `POST /plans/optimize-energy`, `POST /plans/{plan_id}/rollback`).
+  - `ProactiveEngine` phát hiện 6 nhóm bất thường bằng Python 0-LLM, chấm điểm + chống spam + **báo thẳng Zalo kể cả khi LLM chết** (`GET /proactive/status`, `POST /proactive/scan`).
+  - `LearningEngine` học từ duyệt/từ chối và thói quen lặp lại đa ngày (`≥ 3 lần` qua `≥ 2 ngày` lịch, tuyệt đối không biến 1 lần chỉnh tay thành quy tắc cố định — `GET /learning/summary`).
+- **Kiểm chứng**: Pass **76/76 tests** (gồm trọn bộ **Benchmark 12 kịch bản thực tế** chạy lặp `N=3`).
+
 ## 2.6.3 — Củng cố Rate Limit, Vòng lặp Utilities & Kiểm thử Thực thi Thật (Pre-Stage 3 Hardening)
 - **Tách biệt hạn mức Rate Limit theo nhóm nguồn lệnh (`ai` / `security` / `user` / `preset_rule`)**:
   - Lệnh an ninh (`security_vision_deterrent`, `security_manager`), lệnh trực tiếp từ người dùng (`api_gateway`, `butler_chat`, `user_direct_ui`) và lệnh tắt theo quy tắc cài sẵn (`butler_away`, `butler_room_away`, `butler_camera_occupancy`, `butler_curtain`, `butler_robot`, `butler_custom`) dùng **hạn mức riêng**, tuyệt đối không bị vòng lặp AI chiếm hết suất.
