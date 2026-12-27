@@ -124,8 +124,17 @@ class ActionGateway:
         self._recent_ai_targets.pop(entity_id, None)
 
     async def rollback_entity(self, entity_id: str, mode: str) -> ActionExecutionResult | None:
-        """Safely roll back an entity to its pre-action state (still gated by PolicyEngine)."""
+        """Safely roll back an entity to its pre-action state (supports SQLite persistence across restarts)."""
         info = self._recent_ai_targets.get(entity_id)
+        if (not info or not info.get("before")) and self._memory is not None and hasattr(self._memory, "get_rollback_snapshot"):
+            persisted = await self._memory.get_rollback_snapshot(entity_id)
+            if persisted and persisted.get("before_state"):
+                info = {
+                    "before": persisted.get("before_state"),
+                    "after": persisted.get("after_state"),
+                    "domain": persisted.get("domain"),
+                    "ts": persisted.get("ts"),
+                }
         if not info or not info.get("before"):
             return None
         domain = info["domain"]
@@ -177,7 +186,24 @@ class ActionGateway:
         self._policy.clear_cooldown(entity_id)
         results = await self.execute_plan([action], mode=mode)
         self._recent_ai_targets.pop(entity_id, None)
+        if self._memory is not None and hasattr(self._memory, "delete_rollback_snapshot"):
+            await self._memory.delete_rollback_snapshot(entity_id)
         return results[0] if results else None
+
+    async def rollback_plan(self, plan_id: str, mode: str) -> list[ActionExecutionResult]:
+        """Roll back all entities executed under a given multi-step plan_id."""
+        if self._memory is None or not hasattr(self._memory, "get_plan_rollback_snapshots"):
+            return []
+        snaps = await self._memory.get_plan_rollback_snapshots(plan_id)
+        results: list[ActionExecutionResult] = []
+        for snap in snaps:
+            eid = snap.get("entity_id")
+            if not eid:
+                continue
+            res = await self.rollback_entity(str(eid), mode=mode)
+            if res is not None:
+                results.append(res)
+        return results
 
     async def execute_plan(
         self,
@@ -185,6 +211,7 @@ class ActionGateway:
         mode: str,
         context_overrides: dict[str, Any] | None = None,
         ai_meta: dict[str, Any] | None = None,
+        plan_id: str | None = None,
     ) -> list[ActionExecutionResult]:
         results: list[ActionExecutionResult] = []
         meta = ai_meta if isinstance(ai_meta, dict) else {}
@@ -259,6 +286,7 @@ class ActionGateway:
                     decision_reason,
                     before_obj=before_obj,
                     rate_limit_already_reserved=rate_limit_reserved,
+                    plan_id=plan_id,
                 )
                 res.ai_provider = ai_prov
                 res.ai_model = ai_mod
@@ -332,6 +360,7 @@ class ActionGateway:
         policy_reason: str,
         before_obj: dict[str, Any] | None = None,
         rate_limit_already_reserved: bool = False,
+        plan_id: str | None = None,
     ) -> ActionExecutionResult:
         service_data = dict(action.data)
         if action.entity_id:
@@ -434,6 +463,20 @@ class ActionGateway:
                 "in_flight": False,
                 "verified": verified,
             }
+            if (
+                before_state
+                and action.manager != "rollback"
+                and self._memory is not None
+                and hasattr(self._memory, "save_rollback_snapshot")
+            ):
+                await self._memory.save_rollback_snapshot(
+                    entity_id=action.entity_id,
+                    domain=action.domain,
+                    service=action.full_service,
+                    before_state=before_state,
+                    after_state=after_state if verified else (action.expected_state or after_state),
+                    plan_id=plan_id,
+                )
 
         logger.info(
             "Action executed [%s -> %s] | before=%s after=%s verified=%s",

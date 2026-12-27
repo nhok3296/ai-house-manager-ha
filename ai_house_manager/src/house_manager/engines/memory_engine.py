@@ -1,23 +1,43 @@
-"""Memory Engine: SQLite-backed persistent storage for events, decisions, actions, and anomalies."""
+"""Memory Engine: 5-layer SQLite + FTS5 (with fallback) operational & long-term memory."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
 
+logger = logging.getLogger(__name__)
+
+_FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
 
 class MemoryEngine:
-    """Persistent operational memory using SQLite (upgradeable to PostgreSQL)."""
+    """5-layer persistent memory using SQLite + FTS5 (graceful LIKE fallback if FTS5 unavailable):
+    1. Short-term memory (in-memory TTL ring buffer)
+    2. Conversation memory (`chat_messages`)
+    3. Episodic memory (`episodic_memories`, `decisions`, `action_results`, `anomalies`)
+    4. Semantic memory (`semantic_memories` — deduplicated facts/preferences with expiry)
+    5. Procedural memory (`procedural_memories` — multi-day validated playbooks)
+    Plus persistent `rollback_snapshots` surviving Add-on restarts.
+    """
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         self._conn: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
+        self._fts5_enabled: bool = False
+        self._short_term: deque[dict[str, Any]] = deque(maxlen=80)
+
+    @property
+    def fts5_enabled(self) -> bool:
+        return self._fts5_enabled
 
     async def initialize(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,31 +118,870 @@ class MemoryEngine:
                 description TEXT NOT NULL,
                 details_json TEXT NOT NULL
             );
+
+            -- Layer 2: Persistent Conversation Memory
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL DEFAULT 'default',
+                ts REAL NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                actions_json TEXT,
+                metadata_json TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_session_ts ON chat_messages(session_id, ts);
+
+            -- Layer 3: Episodic Memory
+            CREATE TABLE IF NOT EXISTS episodic_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                event_type TEXT NOT NULL,
+                entity_id TEXT,
+                room_id TEXT,
+                summary TEXT NOT NULL,
+                outcome TEXT,
+                details_json TEXT NOT NULL,
+                importance REAL NOT NULL DEFAULT 0.5
+            );
+            CREATE INDEX IF NOT EXISTS idx_episodic_ts ON episodic_memories(ts);
+
+            -- Layer 4: Semantic Memory (deduplicated by key, supports confidence & expiry)
+            CREATE TABLE IF NOT EXISTS semantic_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mem_key TEXT UNIQUE NOT NULL,
+                category TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                content TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.8,
+                source TEXT NOT NULL DEFAULT 'system',
+                updated_at REAL NOT NULL,
+                expires_at REAL,
+                active INTEGER NOT NULL DEFAULT 1,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_semantic_cat_active ON semantic_memories(category, active);
+
+            -- Layer 5: Procedural Memory (validated recurring habits/playbooks)
+            CREATE TABLE IF NOT EXISTS procedural_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pattern_key TEXT UNIQUE NOT NULL,
+                trigger_condition TEXT NOT NULL,
+                recommended_action TEXT NOT NULL,
+                success_count INTEGER NOT NULL DEFAULT 0,
+                reject_count INTEGER NOT NULL DEFAULT 0,
+                confidence REAL NOT NULL DEFAULT 0.5,
+                last_used_at REAL NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            -- Persistent Rollback Snapshots (survives Add-on restarts)
+            CREATE TABLE IF NOT EXISTS rollback_snapshots (
+                entity_id TEXT PRIMARY KEY,
+                domain TEXT NOT NULL,
+                service TEXT NOT NULL,
+                before_state TEXT,
+                after_state TEXT,
+                plan_id TEXT,
+                ts REAL NOT NULL
+            );
             """
         )
         await self._conn.commit()
+
         # Safe backwards-compatible schema migrations for existing HA Add-on SQLite DBs
         async with self._conn.execute("PRAGMA table_info(action_results)") as cur:
             cols = {row["name"] for row in await cur.fetchall()}
         migrated = False
-        if "data_json" not in cols:
-            await self._conn.execute("ALTER TABLE action_results ADD COLUMN data_json TEXT")
-            migrated = True
-        if "reason" not in cols:
-            await self._conn.execute("ALTER TABLE action_results ADD COLUMN reason TEXT")
-            migrated = True
-        if "ai_provider" not in cols:
-            await self._conn.execute("ALTER TABLE action_results ADD COLUMN ai_provider TEXT")
-            migrated = True
-        if "ai_model" not in cols:
-            await self._conn.execute("ALTER TABLE action_results ADD COLUMN ai_model TEXT")
-            migrated = True
-        if "ai_used_fallback" not in cols:
-            await self._conn.execute("ALTER TABLE action_results ADD COLUMN ai_used_fallback INTEGER")
-            migrated = True
+        for col_name, col_type in (
+            ("data_json", "TEXT"),
+            ("reason", "TEXT"),
+            ("ai_provider", "TEXT"),
+            ("ai_model", "TEXT"),
+            ("ai_used_fallback", "INTEGER"),
+        ):
+            if col_name not in cols:
+                await self._conn.execute(f"ALTER TABLE action_results ADD COLUMN {col_name} {col_type}")
+                migrated = True
         if migrated:
             await self._conn.commit()
 
+        # Optional FTS5 unified full-text index (graceful fallback if SQLite compiled without FTS5)
+        try:
+            await self._conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+                    memory_ref UNINDEXED,
+                    layer,
+                    entity_id,
+                    room_id,
+                    ts UNINDEXED,
+                    text,
+                    tokenize='unicode61'
+                )
+                """
+            )
+            await self._conn.commit()
+            self._fts5_enabled = True
+        except Exception as exc:
+            self._fts5_enabled = False
+            logger.info("SQLite FTS5 unavailable (%s); using LIKE fallback for memory search.", exc)
+
+    async def _index_fts_locked(
+        self,
+        memory_ref: str,
+        layer: str,
+        text: str,
+        *,
+        entity_id: str | None = None,
+        room_id: str | None = None,
+        ts: float | None = None,
+    ) -> None:
+        if not self._fts5_enabled or self._conn is None or not text.strip():
+            return
+        try:
+            await self._conn.execute("DELETE FROM memory_fts WHERE memory_ref = ?", (memory_ref,))
+            await self._conn.execute(
+                "INSERT INTO memory_fts (memory_ref, layer, entity_id, room_id, ts, text) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    memory_ref,
+                    layer,
+                    str(entity_id or ""),
+                    str(room_id or ""),
+                    float(ts if ts is not None else time.time()),
+                    text.strip(),
+                ),
+            )
+        except Exception as exc:
+            logger.debug("FTS5 index update skipped for %s: %s", memory_ref, exc)
+
+    async def _delete_fts_locked(self, memory_ref: str) -> None:
+        if not self._fts5_enabled or self._conn is None:
+            return
+        try:
+            await self._conn.execute("DELETE FROM memory_fts WHERE memory_ref = ?", (memory_ref,))
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Layer 1: Short-term working memory (in-memory TTL ring buffer)
+    # ------------------------------------------------------------------
+    def record_short_term(
+        self,
+        kind: str,
+        summary: str,
+        *,
+        data: dict[str, Any] | None = None,
+        entity_id: str | None = None,
+        room_id: str | None = None,
+        ttl_sec: float = 1800.0,
+    ) -> dict[str, Any]:
+        now = time.time()
+        entry = {
+            "kind": str(kind),
+            "summary": str(summary),
+            "entity_id": entity_id,
+            "room_id": room_id,
+            "data": dict(data or {}),
+            "ts": now,
+            "expires_at": now + max(10.0, float(ttl_sec)),
+        }
+        self._short_term.append(entry)
+        return entry
+
+    def get_short_term(self, limit: int = 20, kind: str | None = None) -> list[dict[str, Any]]:
+        now = time.time()
+        valid = [e for e in self._short_term if float(e.get("expires_at", 0.0)) >= now]
+        if kind:
+            valid = [e for e in valid if e.get("kind") == kind]
+        return list(reversed(valid))[: max(1, limit)]
+
+    # ------------------------------------------------------------------
+    # Layer 2: Persistent Conversation Memory
+    # ------------------------------------------------------------------
+    async def log_chat_message(
+        self,
+        role: str,
+        content: str,
+        *,
+        session_id: str = "default",
+        actions: list[dict[str, Any]] | None = None,
+        metadata: dict[str, Any] | None = None,
+        ts: float | None = None,
+    ) -> int | None:
+        msg_ts = float(ts) if ts is not None else time.time()
+        async with self._write_lock:
+            if self._conn is None:
+                return None
+            cur = await self._conn.execute(
+                """
+                INSERT INTO chat_messages (session_id, ts, role, content, actions_json, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id or "default",
+                    msg_ts,
+                    role,
+                    content,
+                    json.dumps(actions, ensure_ascii=False) if actions else None,
+                    json.dumps(metadata, ensure_ascii=False) if metadata else None,
+                ),
+            )
+            row_id = cur.lastrowid
+            await self._index_fts_locked(
+                f"chat:{row_id}",
+                "conversation",
+                f"{role}: {content}",
+                ts=msg_ts,
+            )
+            await self._conn.commit()
+            return int(row_id) if row_id is not None else None
+
+    async def get_chat_history(self, session_id: str = "default", limit: int = 30) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        async with self._conn.execute(
+            "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+            (session_id or "default", max(1, limit)),
+        ) as cur:
+            rows = await cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for r in reversed(rows):
+            item = dict(r)
+            try:
+                item["actions"] = json.loads(item["actions_json"]) if item.get("actions_json") else []
+            except (TypeError, ValueError):
+                item["actions"] = []
+            try:
+                item["metadata"] = json.loads(item["metadata_json"]) if item.get("metadata_json") else {}
+            except (TypeError, ValueError):
+                item["metadata"] = {}
+            out.append(item)
+        return out
+
+    async def clear_chat_history(self, session_id: str = "default") -> int:
+        async with self._write_lock:
+            if self._conn is None:
+                return 0
+            async with self._conn.execute(
+                "SELECT id FROM chat_messages WHERE session_id = ?", (session_id or "default",)
+            ) as cur:
+                ids = [r["id"] for r in await cur.fetchall()]
+            for rid in ids:
+                await self._delete_fts_locked(f"chat:{rid}")
+            cur = await self._conn.execute(
+                "DELETE FROM chat_messages WHERE session_id = ?", (session_id or "default",)
+            )
+            await self._conn.commit()
+            return max(0, cur.rowcount or 0)
+
+    # ------------------------------------------------------------------
+    # Layer 3: Episodic Memory (with anti-duplicate guard)
+    # ------------------------------------------------------------------
+    async def log_episode(
+        self,
+        event_type: str,
+        summary: str,
+        *,
+        entity_id: str | None = None,
+        room_id: str | None = None,
+        outcome: str | None = None,
+        details: dict[str, Any] | None = None,
+        importance: float = 0.5,
+        ts: float | None = None,
+        dedup_window_sec: float = 60.0,
+    ) -> int | None:
+        ep_ts = float(ts) if ts is not None else time.time()
+        async with self._write_lock:
+            if self._conn is None:
+                return None
+            if dedup_window_sec > 0:
+                async with self._conn.execute(
+                    """
+                    SELECT id FROM episodic_memories
+                    WHERE event_type = ? AND COALESCE(entity_id, '') = ? AND summary = ?
+                      AND ts >= ? AND ts <= ?
+                    LIMIT 1
+                    """,
+                    (event_type, str(entity_id or ""), summary, ep_ts - dedup_window_sec, ep_ts + dedup_window_sec),
+                ) as cur:
+                    existing = await cur.fetchone()
+                if existing is not None:
+                    return int(existing["id"])
+
+            cur = await self._conn.execute(
+                """
+                INSERT INTO episodic_memories (ts, event_type, entity_id, room_id, summary, outcome, details_json, importance)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ep_ts,
+                    event_type,
+                    entity_id,
+                    room_id,
+                    summary,
+                    outcome,
+                    json.dumps(details or {}, ensure_ascii=False),
+                    max(0.0, min(1.0, float(importance))),
+                ),
+            )
+            row_id = cur.lastrowid
+            fts_text = " ".join(p for p in (event_type, entity_id or "", room_id or "", summary, outcome or "") if p)
+            await self._index_fts_locked(
+                f"episodic:{row_id}",
+                "episodic",
+                fts_text,
+                entity_id=entity_id,
+                room_id=room_id,
+                ts=ep_ts,
+            )
+            await self._conn.commit()
+            return int(row_id) if row_id is not None else None
+
+    async def get_recent_episodes(
+        self,
+        *,
+        limit: int = 30,
+        event_type: str | None = None,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if event_type:
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        if start_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(float(start_ts))
+        if end_ts is not None:
+            clauses.append("ts <= ?")
+            params.append(float(end_ts))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, limit))
+        async with self._conn.execute(
+            f"SELECT * FROM episodic_memories {where} ORDER BY ts DESC, id DESC LIMIT ?",
+            tuple(params),
+        ) as cur:
+            rows = await cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["details"] = json.loads(item.get("details_json") or "{}")
+            except (TypeError, ValueError):
+                item["details"] = {}
+            out.append(item)
+        return out
+
+    # ------------------------------------------------------------------
+    # Layer 4: Semantic Memory (deduplicated preferences, house rules & facts)
+    # ------------------------------------------------------------------
+    async def upsert_semantic(
+        self,
+        key: str,
+        category: str,
+        subject: str,
+        content: str,
+        *,
+        confidence: float = 0.85,
+        source: str = "explicit_user",
+        expires_at: float | None = None,
+        metadata: dict[str, Any] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        ts = float(now_ts) if now_ts is not None else time.time()
+        clean_key = str(key).strip().lower()
+        conf = max(0.0, min(1.0, float(confidence)))
+        async with self._write_lock:
+            if self._conn is None:
+                return {}
+            await self._conn.execute(
+                """
+                INSERT INTO semantic_memories (
+                    mem_key, category, subject, content, confidence, source, updated_at, expires_at, active, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                ON CONFLICT(mem_key) DO UPDATE SET
+                    category=excluded.category,
+                    subject=excluded.subject,
+                    content=excluded.content,
+                    confidence=excluded.confidence,
+                    source=excluded.source,
+                    updated_at=excluded.updated_at,
+                    expires_at=excluded.expires_at,
+                    active=1,
+                    metadata_json=excluded.metadata_json
+                """,
+                (
+                    clean_key,
+                    category,
+                    subject,
+                    content,
+                    conf,
+                    source,
+                    ts,
+                    expires_at,
+                    json.dumps(metadata or {}, ensure_ascii=False),
+                ),
+            )
+            await self._index_fts_locked(
+                f"semantic:{clean_key}",
+                "semantic",
+                f"{category} {subject} {content}",
+                entity_id=subject if "." in subject else None,
+                ts=ts,
+            )
+            await self._conn.commit()
+        return {
+            "mem_key": clean_key,
+            "category": category,
+            "subject": subject,
+            "content": content,
+            "confidence": conf,
+            "source": source,
+            "updated_at": ts,
+            "expires_at": expires_at,
+            "active": True,
+        }
+
+    async def forget_semantic(self, key: str) -> bool:
+        clean_key = str(key).strip().lower()
+        async with self._write_lock:
+            if self._conn is None:
+                return False
+            cur = await self._conn.execute(
+                "UPDATE semantic_memories SET active = 0 WHERE mem_key = ?", (clean_key,)
+            )
+            await self._delete_fts_locked(f"semantic:{clean_key}")
+            await self._conn.commit()
+            return (cur.rowcount or 0) > 0
+
+    async def get_semantic_memories(
+        self,
+        *,
+        category: str | None = None,
+        subject: str | None = None,
+        active_only: bool = True,
+        limit: int = 50,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        now = float(now_ts) if now_ts is not None else time.time()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if active_only:
+            clauses.append("active = 1")
+            clauses.append("(expires_at IS NULL OR expires_at >= ?)")
+            params.append(now)
+        if category:
+            clauses.append("category = ?")
+            params.append(category)
+        if subject:
+            clauses.append("subject = ?")
+            params.append(subject)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, limit))
+        async with self._conn.execute(
+            f"SELECT * FROM semantic_memories {where} ORDER BY confidence DESC, updated_at DESC LIMIT ?",
+            tuple(params),
+        ) as cur:
+            rows = await cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["active"] = bool(item.get("active"))
+            try:
+                item["metadata"] = json.loads(item.get("metadata_json") or "{}")
+            except (TypeError, ValueError):
+                item["metadata"] = {}
+            out.append(item)
+        return out
+
+    # ------------------------------------------------------------------
+    # Layer 5: Procedural Memory (validated routines/playbooks)
+    # ------------------------------------------------------------------
+    async def upsert_procedural(
+        self,
+        pattern_key: str,
+        trigger_condition: str,
+        recommended_action: str,
+        *,
+        success_delta: int = 0,
+        reject_delta: int = 0,
+        confidence: float | None = None,
+        metadata: dict[str, Any] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        ts = float(now_ts) if now_ts is not None else time.time()
+        clean_key = str(pattern_key).strip().lower()
+        async with self._write_lock:
+            if self._conn is None:
+                return {}
+            async with self._conn.execute(
+                "SELECT success_count, reject_count, confidence FROM procedural_memories WHERE pattern_key = ?",
+                (clean_key,),
+            ) as cur:
+                row = await cur.fetchone()
+            prev_s = int(row["success_count"]) if row else 0
+            prev_r = int(row["reject_count"]) if row else 0
+            new_s = max(0, prev_s + int(success_delta))
+            new_r = max(0, prev_r + int(reject_delta))
+            total = new_s + new_r
+            calc_conf = (
+                max(0.0, min(1.0, float(confidence)))
+                if confidence is not None
+                else (round(new_s / total, 3) if total > 0 else 0.5)
+            )
+            is_active = 0 if (new_r >= 3 and new_r > new_s) else 1
+            await self._conn.execute(
+                """
+                INSERT INTO procedural_memories (
+                    pattern_key, trigger_condition, recommended_action, success_count,
+                    reject_count, confidence, last_used_at, active, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pattern_key) DO UPDATE SET
+                    trigger_condition=excluded.trigger_condition,
+                    recommended_action=excluded.recommended_action,
+                    success_count=excluded.success_count,
+                    reject_count=excluded.reject_count,
+                    confidence=excluded.confidence,
+                    last_used_at=excluded.last_used_at,
+                    active=excluded.active,
+                    metadata_json=excluded.metadata_json
+                """,
+                (
+                    clean_key,
+                    trigger_condition,
+                    recommended_action,
+                    new_s,
+                    new_r,
+                    calc_conf,
+                    ts,
+                    is_active,
+                    json.dumps(metadata or {}, ensure_ascii=False),
+                ),
+            )
+            if is_active:
+                await self._index_fts_locked(
+                    f"procedural:{clean_key}",
+                    "procedural",
+                    f"{trigger_condition} -> {recommended_action}",
+                    ts=ts,
+                )
+            else:
+                await self._delete_fts_locked(f"procedural:{clean_key}")
+            await self._conn.commit()
+        return {
+            "pattern_key": clean_key,
+            "trigger_condition": trigger_condition,
+            "recommended_action": recommended_action,
+            "success_count": new_s,
+            "reject_count": new_r,
+            "confidence": calc_conf,
+            "active": bool(is_active),
+            "last_used_at": ts,
+        }
+
+    async def get_procedural_memories(self, *, active_only: bool = True, limit: int = 30) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        where = "WHERE active = 1" if active_only else ""
+        async with self._conn.execute(
+            f"SELECT * FROM procedural_memories {where} ORDER BY confidence DESC, success_count DESC LIMIT ?",
+            (max(1, limit),),
+        ) as cur:
+            rows = await cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["active"] = bool(item.get("active"))
+            try:
+                item["metadata"] = json.loads(item.get("metadata_json") or "{}")
+            except (TypeError, ValueError):
+                item["metadata"] = {}
+            out.append(item)
+        return out
+
+    # ------------------------------------------------------------------
+    # Persistent Rollback Snapshots (survive Add-on restarts)
+    # ------------------------------------------------------------------
+    async def save_rollback_snapshot(
+        self,
+        entity_id: str,
+        domain: str,
+        service: str,
+        before_state: str | None,
+        after_state: str | None,
+        *,
+        plan_id: str | None = None,
+        ts: float | None = None,
+    ) -> None:
+        snap_ts = float(ts) if ts is not None else time.time()
+        async with self._write_lock:
+            if self._conn is None:
+                return
+            await self._conn.execute(
+                """
+                INSERT INTO rollback_snapshots (entity_id, domain, service, before_state, after_state, plan_id, ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(entity_id) DO UPDATE SET
+                    domain=excluded.domain,
+                    service=excluded.service,
+                    before_state=excluded.before_state,
+                    after_state=excluded.after_state,
+                    plan_id=excluded.plan_id,
+                    ts=excluded.ts
+                """,
+                (entity_id, domain, service, before_state, after_state, plan_id, snap_ts),
+            )
+            await self._conn.commit()
+
+    async def get_rollback_snapshot(
+        self,
+        entity_id: str,
+        *,
+        max_age_sec: float = 3600.0,
+    ) -> dict[str, Any] | None:
+        if self._conn is None:
+            return None
+        async with self._conn.execute(
+            "SELECT * FROM rollback_snapshots WHERE entity_id = ?", (entity_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        if max_age_sec > 0 and (time.time() - float(item.get("ts") or 0.0)) > max_age_sec:
+            return None
+        return item
+
+    async def get_plan_rollback_snapshots(self, plan_id: str) -> list[dict[str, Any]]:
+        if self._conn is None:
+            return []
+        async with self._conn.execute(
+            "SELECT * FROM rollback_snapshots WHERE plan_id = ? ORDER BY ts DESC", (plan_id,)
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def delete_rollback_snapshot(self, entity_id: str) -> None:
+        async with self._write_lock:
+            if self._conn is None:
+                return
+            await self._conn.execute("DELETE FROM rollback_snapshots WHERE entity_id = ?", (entity_id,))
+            await self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # Unified Search across all memory layers (FTS5 + graceful LIKE fallback)
+    # ------------------------------------------------------------------
+    async def search_memories(
+        self,
+        query: str = "",
+        *,
+        layers: list[str] | None = None,
+        entity_id: str | None = None,
+        room_id: str | None = None,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        days_back: float | None = None,
+        limit: int = 12,
+        force_like_fallback: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Search memory by semantic/keyword text, time window, entity, room, and layer."""
+        if self._conn is None:
+            return []
+        now = time.time()
+        eff_start = start_ts
+        if eff_start is None and days_back is not None:
+            eff_start = now - (max(0.01, float(days_back)) * 86400.0)
+        eff_end = end_ts
+        target_layers = {str(l).strip().lower() for l in (layers or []) if str(l).strip()}
+        tokens = [t.lower() for t in _FTS_TOKEN_RE.findall(query or "") if len(t) >= 2]
+
+        hits: list[dict[str, Any]] = []
+        seen_refs: set[str] = set()
+
+        def _add_hit(ref: str, layer: str, ts_val: float, text: str, *, eid: str | None = None, rid: str | None = None, base_score: float = 1.0, details: dict[str, Any] | None = None) -> None:
+            if ref in seen_refs:
+                return
+            if target_layers and layer not in target_layers:
+                return
+            if entity_id and str(eid or "").lower() != entity_id.lower() and entity_id.lower() not in text.lower():
+                return
+            if room_id and str(rid or "").lower() != room_id.lower() and room_id.lower() not in text.lower():
+                return
+            if eff_start is not None and ts_val < eff_start:
+                return
+            if eff_end is not None and ts_val > eff_end:
+                return
+            age_days = max(0.0, (now - ts_val) / 86400.0)
+            recency_boost = 1.0 / (1.0 + (age_days * 0.15))
+            seen_refs.add(ref)
+            hits.append(
+                {
+                    "ref": ref,
+                    "layer": layer,
+                    "ts": ts_val,
+                    "entity_id": eid or None,
+                    "room_id": rid or None,
+                    "summary": text,
+                    "score": round(base_score * (0.65 + 0.35 * recency_boost), 4),
+                    "details": details or {},
+                }
+            )
+
+        # 1. FTS5 fast path when query tokens exist and FTS5 is available
+        if self._fts5_enabled and tokens and not force_like_fallback:
+            fts_q = " OR ".join(f'"{t}"*' for t in tokens[:8])
+            try:
+                async with self._conn.execute(
+                    "SELECT memory_ref, layer, entity_id, room_id, ts, text, bm25(memory_fts) AS rank "
+                    "FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rank LIMIT ?",
+                    (fts_q, max(limit * 4, 40)),
+                ) as cur:
+                    rows = await cur.fetchall()
+                for r in rows:
+                    text_l = str(r["text"] or "").lower()
+                    matched = sum(1 for t in tokens if t in text_l)
+                    coverage = matched / max(1, len(tokens))
+                    _add_hit(
+                        str(r["memory_ref"]),
+                        str(r["layer"]),
+                        float(r["ts"] or 0.0),
+                        str(r["text"]),
+                        eid=str(r["entity_id"] or "") or None,
+                        rid=str(r["room_id"] or "") or None,
+                        base_score=1.0 + coverage,
+                    )
+            except Exception as exc:
+                logger.debug("FTS5 search fell back to LIKE: %s", exc)
+
+        # 2. Structured table scan (handles LIKE fallback, time-only queries, & legacy decisions/actions/anomalies)
+        def _matches_tokens(text: str) -> tuple[bool, float]:
+            if not tokens:
+                return True, 1.0
+            tl = text.lower()
+            matched = sum(1 for t in tokens if t in tl)
+            if matched == 0:
+                return False, 0.0
+            return True, 0.8 + (matched / len(tokens))
+
+        if not target_layers or "semantic" in target_layers:
+            for item in await self.get_semantic_memories(active_only=True, limit=100, now_ts=now):
+                txt = f"[{item['category']}] {item['subject']}: {item['content']}"
+                ok, sc = _matches_tokens(txt)
+                if ok:
+                    _add_hit(
+                        f"semantic:{item['mem_key']}",
+                        "semantic",
+                        float(item["updated_at"]),
+                        txt,
+                        eid=item["subject"] if "." in str(item["subject"]) else None,
+                        base_score=sc * (0.8 + 0.4 * float(item.get("confidence", 0.8))),
+                        details=item,
+                    )
+
+        if not target_layers or "procedural" in target_layers:
+            for item in await self.get_procedural_memories(active_only=True, limit=60):
+                txt = f"Khi {item['trigger_condition']} -> {item['recommended_action']}"
+                ok, sc = _matches_tokens(txt)
+                if ok:
+                    _add_hit(
+                        f"procedural:{item['pattern_key']}",
+                        "procedural",
+                        float(item["last_used_at"]),
+                        txt,
+                        base_score=sc * (0.8 + 0.4 * float(item.get("confidence", 0.5))),
+                        details=item,
+                    )
+
+        if not target_layers or "episodic" in target_layers:
+            for item in await self.get_recent_episodes(limit=150, start_ts=eff_start, end_ts=eff_end):
+                txt = f"[{item['event_type']}] {item['summary']}" + (f" ({item['outcome']})" if item.get("outcome") else "")
+                ok, sc = _matches_tokens(txt)
+                if ok:
+                    _add_hit(
+                        f"episodic:{item['id']}",
+                        "episodic",
+                        float(item["ts"]),
+                        txt,
+                        eid=item.get("entity_id"),
+                        rid=item.get("room_id"),
+                        base_score=sc * (0.7 + 0.5 * float(item.get("importance", 0.5))),
+                        details=item,
+                    )
+            # Also scan decisions & anomalies so historical operational records are always recallable!
+            dec_clauses: list[str] = []
+            dec_params: list[Any] = []
+            if eff_start is not None:
+                dec_clauses.append("ts >= ?")
+                dec_params.append(eff_start)
+            if eff_end is not None:
+                dec_clauses.append("ts <= ?")
+                dec_params.append(eff_end)
+            dec_where = f"WHERE {' AND '.join(dec_clauses)}" if dec_clauses else ""
+            async with self._conn.execute(
+                f"SELECT id, ts, manager, summary, risk_level, plan_json FROM decisions {dec_where} ORDER BY ts DESC LIMIT 120",
+                tuple(dec_params),
+            ) as cur:
+                for r in await cur.fetchall():
+                    txt = f"[decision:{r['manager']}] {r['summary']}"
+                    ok, sc = _matches_tokens(txt + " " + str(r["plan_json"] or ""))
+                    if ok:
+                        _add_hit(
+                            f"decision:{r['id']}",
+                            "episodic",
+                            float(r["ts"]),
+                            txt,
+                            base_score=sc,
+                            details={"manager": r["manager"], "risk_level": r["risk_level"]},
+                        )
+            async with self._conn.execute(
+                f"SELECT id, ts, source, severity, description, details_json FROM anomalies {dec_where} ORDER BY ts DESC LIMIT 120",
+                tuple(dec_params),
+            ) as cur:
+                for r in await cur.fetchall():
+                    txt = f"[anomaly:{r['source']}/{r['severity']}] {r['description']}"
+                    ok, sc = _matches_tokens(txt + " " + str(r["details_json"] or ""))
+                    if ok:
+                        _add_hit(
+                            f"anomaly:{r['id']}",
+                            "episodic",
+                            float(r["ts"]),
+                            txt,
+                            base_score=sc,
+                            details={"source": r["source"], "severity": r["severity"]},
+                        )
+
+        if not target_layers or "conversation" in target_layers:
+            chat_clauses: list[str] = []
+            chat_params: list[Any] = []
+            if eff_start is not None:
+                chat_clauses.append("ts >= ?")
+                chat_params.append(eff_start)
+            if eff_end is not None:
+                chat_clauses.append("ts <= ?")
+                chat_params.append(eff_end)
+            chat_where = f"WHERE {' AND '.join(chat_clauses)}" if chat_clauses else ""
+            async with self._conn.execute(
+                f"SELECT id, ts, role, content FROM chat_messages {chat_where} ORDER BY ts DESC LIMIT 80",
+                tuple(chat_params),
+            ) as cur:
+                for r in await cur.fetchall():
+                    txt = f"{r['role']}: {r['content']}"
+                    ok, sc = _matches_tokens(txt)
+                    if ok:
+                        _add_hit(f"chat:{r['id']}", "conversation", float(r["ts"]), txt, base_score=sc * 0.9)
+
+        hits.sort(key=lambda h: (h["score"], h["ts"]), reverse=True)
+        return hits[: max(1, limit)]
+
+    # ------------------------------------------------------------------
+    # Existing operational logging & queries (100% backward compatible)
+    # ------------------------------------------------------------------
     async def log_event(self, event: dict[str, Any]) -> None:
         async with self._write_lock:
             if self._conn is None:
@@ -145,17 +1004,18 @@ class MemoryEngine:
             )
             await self._conn.commit()
 
-    async def log_decision(self, plan_dict: dict[str, Any]) -> None:
+    async def log_decision(self, plan_dict: dict[str, Any], *, ts: float | None = None) -> None:
+        dec_ts = float(ts) if ts is not None else time.time()
         async with self._write_lock:
             if self._conn is None:
                 return
-            await self._conn.execute(
+            cur = await self._conn.execute(
                 """
                 INSERT INTO decisions (ts, manager, summary, risk_level, no_action_needed, plan_json)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    time.time(),
+                    dec_ts,
                     plan_dict.get("manager", "unknown"),
                     plan_dict.get("summary", ""),
                     plan_dict.get("risk_level", "low"),
@@ -163,6 +1023,15 @@ class MemoryEngine:
                     json.dumps(plan_dict, ensure_ascii=False),
                 ),
             )
+            row_id = cur.lastrowid
+            summary = str(plan_dict.get("summary") or "").strip()
+            if summary:
+                await self._index_fts_locked(
+                    f"decision:{row_id}",
+                    "episodic",
+                    f"[decision:{plan_dict.get('manager', 'unknown')}] {summary}",
+                    ts=dec_ts,
+                )
             await self._conn.commit()
 
     async def log_action(self, rec: dict[str, Any]) -> None:
@@ -206,20 +1075,45 @@ class MemoryEngine:
             )
             await self._conn.commit()
 
-    async def log_anomaly(self, source: str, severity: str, description: str, details: dict[str, Any] | None = None) -> None:
+    async def log_anomaly(
+        self,
+        source: str,
+        severity: str,
+        description: str,
+        details: dict[str, Any] | None = None,
+        *,
+        ts: float | None = None,
+    ) -> None:
+        anom_ts = float(ts) if ts is not None else time.time()
         async with self._write_lock:
             if self._conn is None:
                 return
-            await self._conn.execute(
+            cur = await self._conn.execute(
                 """
                 INSERT INTO anomalies (ts, source, severity, description, details_json)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (time.time(), source, severity, description, json.dumps(details or {}, ensure_ascii=False)),
+                (anom_ts, source, severity, description, json.dumps(details or {}, ensure_ascii=False)),
+            )
+            row_id = cur.lastrowid
+            await self._index_fts_locked(
+                f"anomaly:{row_id}",
+                "episodic",
+                f"[anomaly:{source}/{severity}] {description}",
+                ts=anom_ts,
             )
             await self._conn.commit()
 
-    async def log_user_override(self, entity_id: str, ai_state: str | None, user_state: str | None, note: str = "") -> None:
+    async def log_user_override(
+        self,
+        entity_id: str,
+        ai_state: str | None,
+        user_state: str | None,
+        note: str = "",
+        *,
+        ts: float | None = None,
+    ) -> None:
+        ov_ts = float(ts) if ts is not None else time.time()
         async with self._write_lock:
             if self._conn is None:
                 return
@@ -228,7 +1122,7 @@ class MemoryEngine:
                 INSERT INTO user_overrides (ts, entity_id, ai_state, user_state, note)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (time.time(), entity_id, ai_state, user_state, note),
+                (ov_ts, entity_id, ai_state, user_state, note),
             )
             await self._conn.commit()
 
@@ -237,9 +1131,10 @@ class MemoryEngine:
         async with self._write_lock:
             if self._conn is None:
                 return 0
-            cutoff = time.time() - (max(1, keep_days) * 86400.0)
+            now = time.time()
+            cutoff = now - (max(1, keep_days) * 86400.0)
             deleted = 0
-            for table in ("events", "decisions", "action_results", "user_overrides", "anomalies"):
+            for table in ("events", "decisions", "action_results", "user_overrides", "anomalies", "episodic_memories", "chat_messages"):
                 cur = await self._conn.execute(f"DELETE FROM {table} WHERE ts < ?", (cutoff,))
                 deleted += max(0, cur.rowcount or 0)
                 cur2 = await self._conn.execute(
@@ -247,6 +1142,15 @@ class MemoryEngine:
                     (max(100, max_rows),),
                 )
                 deleted += max(0, cur2.rowcount or 0)
+            # Expire stale semantic memories
+            cur_exp = await self._conn.execute(
+                "UPDATE semantic_memories SET active = 0 WHERE active = 1 AND expires_at IS NOT NULL AND expires_at < ?",
+                (now,),
+            )
+            deleted += max(0, cur_exp.rowcount or 0)
+            # Clean old rollback snapshots (> 24h)
+            cur_rb = await self._conn.execute("DELETE FROM rollback_snapshots WHERE ts < ?", (now - 86400.0,))
+            deleted += max(0, cur_rb.rowcount or 0)
             if deleted > 0:
                 await self._conn.commit()
             return deleted
@@ -286,7 +1190,6 @@ class MemoryEngine:
                                 }
                             )
                         elif isinstance(a, str) and a.strip():
-                            # Legacy butler_chat rows stored plain entity_id strings
                             actions_parsed.append(
                                 {
                                     "domain": a.split(".", 1)[0] if "." in a else "",
@@ -399,7 +1302,7 @@ class MemoryEngine:
         return [dict(r) for r in rows]
 
     async def get_learned_preferences(self, days: int = 30, limit: int = 12) -> list[dict[str, Any]]:
-        """Distill recurring manual user adjustments (climate/fan/etc.) into learned household habits."""
+        """Distill recurring manual user adjustments + explicit semantic preferences into household habits."""
         if self._conn is None:
             return []
         import datetime

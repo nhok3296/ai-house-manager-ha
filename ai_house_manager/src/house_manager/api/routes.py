@@ -642,6 +642,46 @@ async def get_home_state(request: Request) -> dict[str, Any]:
     return sup.get_home_state()
 
 
+@router.get("/ai/chat/history")
+async def get_chat_history(request: Request, session_id: str = "default", limit: int = 30) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    msgs = await sup.memory_engine.get_chat_history(session_id=session_id, limit=max(1, min(limit, 100)))
+    return {"session_id": session_id, "messages": msgs}
+
+
+@router.delete("/ai/chat/history")
+async def clear_chat_history(request: Request, session_id: str = "default") -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    deleted = await sup.memory_engine.clear_chat_history(session_id=session_id)
+    return {"session_id": session_id, "deleted": deleted}
+
+
+@router.get("/memory/search")
+async def search_memory(
+    request: Request,
+    q: str = "",
+    layer: str | None = None,
+    entity_id: str | None = None,
+    days_back: float | None = None,
+    limit: int = 12,
+) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    layers = [layer] if layer else None
+    hits = await sup.memory_engine.search_memories(
+        q,
+        layers=layers,
+        entity_id=entity_id,
+        days_back=days_back,
+        limit=max(1, min(limit, 50)),
+    )
+    return {
+        "query": q,
+        "fts5_enabled": sup.memory_engine.fts5_enabled,
+        "count": len(hits),
+        "results": hits,
+    }
+
+
 @router.post("/sync")
 async def sync_states(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor

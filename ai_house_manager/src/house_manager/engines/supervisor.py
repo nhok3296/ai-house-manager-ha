@@ -1074,15 +1074,83 @@ class Supervisor:
             "execution": exec_dicts,
         }
 
+    async def _capture_explicit_chat_preference(self, msg_clean: str) -> dict[str, Any] | None:
+        """Persist explicit user preference/rule statements from chat into semantic_memories."""
+        if not hasattr(self.memory_engine, "upsert_semantic"):
+            return None
+        import re
+
+        low = msg_clean.lower()
+        pref_markers = (
+            "nhớ ",
+            "ghi nhớ",
+            "sở thích",
+            "thói quen",
+            "từ nay",
+            "luôn đặt",
+            "luôn để",
+            "buổi tối đặt",
+            "ban đêm đặt",
+            "buổi sáng đặt",
+            "nhé",
+            "nha",
+        )
+        has_marker = any(m in low for m in pref_markers)
+        # Skip pure questions ("nhớ hôm kia...", "có nhớ...")
+        if "?" in msg_clean or low.startswith(("có ", "hôm ", "lúc ", "bao nhiêu", "mấy ", "tại sao")):
+            return None
+        if not has_marker:
+            return None
+
+        # Check temperature preference mention (e.g. "Buổi tối đặt điều hòa phòng Nguyễn 27°C nhé")
+        temp_m = re.search(r"(\d{2}(?:\.\d)?)\s*(?:°\s*c|độ|c\b)", low)
+        if temp_m or any(k in low for k in ("ghi nhớ", "sở thích", "quy tắc", "từ nay")):
+            rooms_cfg = (self.config.house_profile.get("rooms") or {}) if isinstance(self.config.house_profile, dict) else {}
+            subject = "house"
+            for rid, rcfg in rooms_cfg.items():
+                rname = str((rcfg or {}).get("name") or rid).lower()
+                short = rid.replace("phong_ngu_", "").replace("phong_", "").replace("_", " ")
+                if rname in low or (short and short in low):
+                    subject = rid
+                    break
+            period = "evening" if any(k in low for k in ("tối", "đêm", "ngủ")) else ("morning" if "sáng" in low else "general")
+            mem_key = f"pref:{subject}:{period}:{'climate_temp' if temp_m else 'rule'}"
+            return await self.memory_engine.upsert_semantic(
+                key=mem_key,
+                category="user_preference",
+                subject=subject,
+                content=msg_clean.strip(),
+                confidence=0.95,
+                source="explicit_user_chat",
+                metadata={"temperature_c": float(temp_m.group(1)) if temp_m else None, "period": period},
+            )
+        return None
+
     async def chat_with_butler(
         self,
         message: str,
         history: list[dict[str, str]] | None = None,
+        *,
+        session_id: str = "default",
     ) -> dict[str, Any]:
-        """Handle interactive 2-way Vietnamese chat with live house context, Vision check & policy-gated control."""
+        """Handle interactive 2-way Vietnamese chat with live HomeState, 5-layer Memory, Vision & policy-gated control."""
         msg_clean = (message or "").strip()
         if not msg_clean:
             raise ValueError("Tin nhắn không được để trống")
+
+        # Load persisted conversation history across restarts if caller didn't supply one
+        effective_history = history
+        if effective_history is None and hasattr(self.memory_engine, "get_chat_history"):
+            try:
+                persisted_msgs = await self.memory_engine.get_chat_history(session_id=session_id, limit=8)
+                effective_history = [{"role": m["role"], "content": m["content"]} for m in persisted_msgs]
+            except Exception:
+                effective_history = []
+
+        # Persist user turn and capture explicit preference statements into semantic memory
+        if hasattr(self.memory_engine, "log_chat_message"):
+            await self.memory_engine.log_chat_message("user", msg_clean, session_id=session_id)
+        captured_pref = await self._capture_explicit_chat_preference(msg_clean)
 
         snap = self.context_engine.build_snapshot()
         home_state = self.get_home_state()
@@ -1090,6 +1158,16 @@ class Supervisor:
         learned = (
             await self.memory_engine.get_learned_preferences()
             if hasattr(self.memory_engine, "get_learned_preferences")
+            else []
+        )
+        semantic_mems = (
+            await self.memory_engine.get_semantic_memories(active_only=True, limit=12)
+            if hasattr(self.memory_engine, "get_semantic_memories")
+            else []
+        )
+        recalled_mems = (
+            await self.memory_engine.search_memories(msg_clean, limit=6)
+            if hasattr(self.memory_engine, "search_memories")
             else []
         )
         es = snap.get("energy_summary") or {}
@@ -1160,9 +1238,17 @@ class Supervisor:
             "cameras": cameras_ctx,
             "maintenance_due": [m["name"] for m in (util_st.get("maintenance") or []) if m.get("is_due")],
             "learned_preferences": learned[:6],
+            "semantic_memories": [
+                {"key": s["mem_key"], "subject": s["subject"], "content": s["content"], "source": s["source"]}
+                for s in semantic_mems[:8]
+            ],
+            "recalled_memories": [
+                {"layer": r["layer"], "summary": r["summary"], "ts": r["ts"]}
+                for r in recalled_mems[:6]
+            ],
         }
 
-        res = await self.ai_brain.chat_butler(msg_clean, house_ctx, history=history)
+        res = await self.ai_brain.chat_butler(msg_clean, house_ctx, history=effective_history)
         reply = str(res.get("reply") or "")
         # Extra kinship safety check so chat never misgenders configured family members
         member_records = [
@@ -1226,10 +1312,24 @@ class Supervisor:
             except Exception as exc:
                 logger.debug("Chat Vision check failed for %s: %s", v_cam, exc)
 
+        if hasattr(self.memory_engine, "log_chat_message"):
+            await self.memory_engine.log_chat_message(
+                "assistant",
+                reply,
+                session_id=session_id,
+                actions=exec_dicts,
+                metadata={
+                    "provider_used": res.get("provider_used"),
+                    "model_used": res.get("model_used"),
+                    "captured_preference": captured_pref["mem_key"] if captured_pref else None,
+                },
+            )
+
         return {
             "reply": reply,
             "actions": exec_dicts,
             "vision": vision_out,
+            "captured_preference": captured_pref,
             "provider_used": res.get("provider_used"),
             "model_used": res.get("model_used"),
             "latency_ms": res.get("latency_ms", 0),
