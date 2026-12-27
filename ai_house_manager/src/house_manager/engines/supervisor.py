@@ -16,6 +16,7 @@ from house_manager.engines.butler_voice import ButlerVoiceEngine
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.event_engine import EventEngine, NormalizedEvent
 from house_manager.engines.home_state_model import HomeStateModel, select_telemetry_entities_for_template
+from house_manager.engines.incident_manager import IncidentManager
 from house_manager.engines.learning_engine import LearningEngine
 from house_manager.engines.memory_engine import MemoryEngine
 from house_manager.engines.model_router import ModelRouter
@@ -127,6 +128,11 @@ class Supervisor:
         self.learning_engine = LearningEngine(self.memory_engine, min_occurrences=3, min_distinct_days=2)
         self.approval_queue.on_resolution(self.learning_engine.record_approval_feedback)
         self.planning_engine = PlanningEngine(self)
+        self.incident_manager = IncidentManager(
+            self.memory_engine,
+            notifier=self.notifier,
+            base_config=config.settings.get("monitoring"),
+        )
         self.proactive_engine = ProactiveEngine(self)
 
     @property
@@ -319,6 +325,7 @@ class Supervisor:
 
         self.voice_engine.reload_config(self.config.settings.get("butler_voice"))
         self.utilities.reload_config(self.config.settings.get("butler_utilities"))
+        self.incident_manager.reload_base_config(self.config.settings.get("monitoring"))
         await self.utilities.load_persisted_state(
             restore_feature_toggles=not sync_feature_toggles_from_settings
         )
@@ -362,6 +369,7 @@ class Supervisor:
             await self.approval_queue.recover_interrupted()
         await self.learning_engine.initialize()
         await self.planning_engine.initialize()
+        await self.incident_manager.initialize()
         if hasattr(self.memory_engine, "prune_old_records"):
             await self.memory_engine.prune_old_records()
         if self.config.house_profile:
@@ -560,6 +568,7 @@ class Supervisor:
         eids = select_telemetry_entities_for_template(
             self.context_engine.get_all_states(),
             self.config.house_profile,
+            monitoring_config=self.incident_manager.config,
         )
         if not hasattr(self.ha_rest, "fetch_last_reported"):
             return self.context_engine.record_telemetry_refresh(
@@ -576,11 +585,26 @@ class Supervisor:
             )
         try:
             mapping = await self.ha_rest.fetch_last_reported(eids)
-            return self.context_engine.record_telemetry_refresh(
+            res = self.context_engine.record_telemetry_refresh(
                 requested_entities=eids,
                 live_last_reported=mapping,
                 ok=True,
             )
+            # Optionally enrich integration/area metadata only for entities not yet cached (avoids redundant HA template calls)
+            if hasattr(self.ha_rest, "fetch_entity_monitoring_metadata"):
+                all_st = self.context_engine.get_all_states()
+                cached_meta = self.context_engine._entity_metadata
+                meta_targets = [eid for eid in eids if eid not in cached_meta] + [
+                    eid
+                    for eid, obj in all_st.items()
+                    if str(obj.get("state") or "").strip().lower() in ("unavailable", "unknown")
+                    and eid not in cached_meta
+                ]
+                if meta_targets:
+                    meta_map = await self.ha_rest.fetch_entity_monitoring_metadata(meta_targets[:80])
+                    if meta_map:
+                        self.context_engine.update_entity_metadata(meta_map)
+            return res
         except Exception as exc:
             logger.debug("Telemetry last_reported template refresh failed: %s", exc)
             return self.context_engine.record_telemetry_refresh(
@@ -597,7 +621,40 @@ class Supervisor:
             room_guests=getattr(self.utilities, "_room_guests", None),
             ha_connected=ha_connected,
             energy_limits=self.config.settings.get("energy_limits"),
+            monitoring_config=self.incident_manager.config,
         )
+
+    async def get_monitoring_overview(self) -> dict[str, Any]:
+        """Return full monitoring dashboard payload: open incidents, recovery history, exclusions, and rules."""
+        hs = self.get_home_state()
+        dh = hs.get("device_health") or {}
+        open_inc = await self.incident_manager.list_incidents(status="open", limit=100)
+        resolved_inc = await self.incident_manager.list_incidents(status="resolved", limit=60)
+        by_sev = {"critical": 0, "warning": 0, "informational": 0}
+        for inc in open_inc:
+            sev = str(inc.get("severity") or "warning").lower()
+            if sev in by_sev:
+                by_sev[sev] += 1
+        return {
+            "open_incidents": open_inc,
+            "recovery_history": resolved_inc,
+            "open_counts": {**by_sev, "total": len(open_inc)},
+            "offline_entities": dh.get("offline_entities") or [],
+            "stale_entities": dh.get("stale_entities") or [],
+            "unknown_entities": dh.get("unknown_entities") or [],
+            "nonexistent_entities": dh.get("nonexistent_entities") or [],
+            "excluded_entities": (dh.get("excluded_entities") or [])[:200],
+            "excluded_total": int(dh.get("excluded_count") or 0),
+            "telemetry_health": {
+                "conclusion": dh.get("telemetry_health_conclusion"),
+                "stale_check_status": dh.get("stale_check_status"),
+                "stale_checked_at": dh.get("stale_checked_at"),
+                "stale_check_error": dh.get("stale_check_error"),
+                "unchecked_entities": dh.get("unchecked_telemetry_entities") or [],
+            },
+            "config": self.incident_manager.config,
+            "stats": self.incident_manager.get_stats(),
+        }
 
     def _extract_camera_keys_from_batch(self, batch: list[NormalizedEvent]) -> tuple[list[str], bool]:
         """Identify camera keys triggered by person detection and whether non-camera security events exist.

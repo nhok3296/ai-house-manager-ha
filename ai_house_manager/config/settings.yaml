@@ -1,6 +1,6 @@
 app:
   name: "AI House Manager"
-  version: "3.0.1"
+  version: "3.1.0"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"
@@ -74,6 +74,30 @@ supervisor:
   climate_user_override_respect_sec: 1800
   security_deterrent_auto_off_sec: 300
   manager_min_interval_sec: 180
+
+monitoring:
+  default_cooldown_sec: 21600
+  escalation_after_sec: 21600
+  max_escalations: 3
+  offline_threshold_min: 15
+  telemetry_thresholds_min:
+    periodic_telemetry: 15
+    environment: 120
+    load_dependent: null
+    event_driven: null
+  domain_severity:
+    lock: "critical"
+    alarm_control_panel: "critical"
+    camera: "warning"
+    binary_sensor: "warning"
+    sensor: "warning"
+    climate: "warning"
+    light: "informational"
+    fan: "informational"
+    switch: "warning"
+    cover: "informational"
+    media_player: "informational"
+    weather: "informational"
 
 notifications:
   enabled: true

@@ -1184,6 +1184,7 @@ class MemoryEngine:
             for tbl, col, extra_where in (
                 ("pending_approvals", "created_at", "AND status NOT IN ('pending', 'processing')"),
                 ("execution_plans", "created_at", ""),
+                ("monitoring_incidents", "resolved_at", "AND status = 'resolved' AND resolved_at IS NOT NULL"),
             ):
                 async with self._conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name = ?", (tbl,)

@@ -264,6 +264,60 @@ class HARestClient:
             for eid in clean_eids
         }
 
+    async def fetch_entity_monitoring_metadata(self, entity_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Optionally fetch HA integration/config_entry, device_id, and area_name via POST /api/template.
+
+        Used to group simultaneous entity outages by integration/area and distinguish healthy integrations
+        with an `unknown` sensor from genuinely disconnected integrations. Gracefully returns `{}` if
+        template helpers are unavailable on an older HA version.
+        """
+        clean_eids: list[str] = []
+        seen: set[str] = set()
+        for raw in entity_ids:
+            eid = str(raw or "").strip().lower()
+            if eid and eid not in seen and _SAFE_ENTITY_ID_RE.match(eid):
+                seen.add(eid)
+                clean_eids.append(eid)
+            if len(clean_eids) >= 80:
+                break
+        if not clean_eids:
+            return {}
+
+        eids_json = json.dumps(clean_eids, ensure_ascii=True)
+        template = (
+            f"{{%- set eids = {eids_json} -%}}"
+            "{%- set ns = namespace(items=[]) -%}"
+            "{%- for eid in eids -%}"
+            "{%- set cid = config_entry_id(eid) if config_entry_id is defined else none -%}"
+            "{%- set dom = config_entry_attr(cid, 'domain') if (cid and config_entry_attr is defined) else none -%}"
+            "{%- set did = device_id(eid) if device_id is defined else none -%}"
+            "{%- set area = area_name(eid) if area_name is defined else none -%}"
+            "{%- set ns.items = ns.items + [(eid, {'config_entry_id': cid, 'integration': dom, 'device_id': did, 'area': area})] -%}"
+            "{%- endfor -%}"
+            "{{ dict(ns.items) | tojson }}"
+        )
+        try:
+            raw_text = (await self.render_template(template)).strip()
+            if not raw_text:
+                return {}
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                return {}
+            out: dict[str, dict[str, Any]] = {}
+            for eid in clean_eids:
+                meta = parsed.get(eid)
+                if isinstance(meta, dict):
+                    out[eid] = {
+                        "config_entry_id": str(meta["config_entry_id"]).strip() if meta.get("config_entry_id") else None,
+                        "integration": str(meta["integration"]).strip().lower() if meta.get("integration") else None,
+                        "device_id": str(meta["device_id"]).strip() if meta.get("device_id") else None,
+                        "area": str(meta["area"]).strip() if meta.get("area") else None,
+                    }
+            return out
+        except Exception as exc:
+            logger.debug("Optional HA entity monitoring metadata template skipped: %s", exc)
+            return {}
+
     async def get_history(
         self,
         entity_ids: list[str],

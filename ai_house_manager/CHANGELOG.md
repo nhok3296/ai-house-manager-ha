@@ -1,5 +1,25 @@
 # Changelog
 
+## 3.1.0 — Refactor Monitoring & Alert Management (Chống spam `unknown` & `stale`, Vòng đời Sự cố bền SQLite, Gộp theo Integration & Phục hồi)
+- **Phân loại trạng thái thiết bị chính xác (`HomeStateModel`) — triệt tiêu gốc rễ spam `unknown` & `stale`**:
+  - Tách biệt rõ ràng: `healthy`, `unknown`, `never_had_data`, `unavailable`, `integration_disconnected`, `stale_telemetry`, `disabled`, `nonexistent`.
+  - **Không còn coi `unknown` là mất kết nối**: cảm biến `unknown` hoặc `never_had_data` trên integration còn khỏe được phân loại **Informational** (chỉ ghi nhận giao diện, tuyệt đối không bắn cảnh báo Zalo).
+  - Loại trừ tự động entity bị `disabled`, `diagnostic`/`config`, domain `stateless` kèm danh sách lý do minh bạch.
+- **Phân loại hồ sơ Telemetry theo đặc thù cảm biến (bỏ ngưỡng 15 phút cào bằng)**:
+  - `periodic_telemetry` (mặc định `15` phút): chỉ áp cho telemetry định kỳ cốt lõi (inverter PV/tải/pin/lưới được cấu hình).
+  - `environment` (mặc định `120` phút): nhiệt độ, độ ẩm, chất lượng không khí, thời tiết.
+  - `load_dependent` (mặc định không báo stale): cảm biến điện của thiết bị phụ thuộc tải (bình nước nóng, ổ cắm, máy giặt… đứng ở `0 W` khi tắt).
+  - `event_driven` (không báo stale): cửa, khóa, công tắc, cảm biến tích lũy `total_increasing`, `last_event`, `fault`…
+  - Kiểm tra đồng thời `last_reported`, `last_updated` và `last_changed` (dùng mốc mới nhất) — không bao giờ kết luận mất kết nối chỉ vì giá trị đứng yên.
+- **Quản lý Vòng đời Sự cố bền SQLite (`IncidentManager` — bảng `monitoring_incidents` tự migrate an toàn)**:
+  - **Chỉ gửi cảnh báo khi chuyển trạng thái**, chống spam lặp trên nhiều chu kỳ quét và **bền qua restart Home Assistant / Add-on** (không tạo lại hàng loạt sự cố cũ sau khi khởi động lại).
+  - **Cooldown & Escalation mặc định 6 giờ** (`21600s`): chỉ nhắc lại khi sự cố kéo dài vượt ngưỡng escalation (tối đa 3 lần) hoặc tăng mức độ nghiêm trọng (`warning → critical`).
+  - **Gộp cảnh báo thông minh**: nhiều entity cùng integration/khu vực đồng loạt `unavailable` hoặc `stale` được gộp thành **1 sự cố duy nhất** (`integration_disconnected`) và **1 tin nhắn Zalo duy nhất**.
+  - **Theo dõi phục hồi**: khi thiết bị hoạt động trở lại, tự động đóng sự cố, lưu thời điểm bắt đầu/phục hồi/tổng thời gian lỗi và gửi **duy nhất 1 thông báo phục hồi**.
+- **Giao diện Quản trị & API `/monitoring/*`**:
+  - Bổ sung `GET /monitoring/overview`, `POST/DELETE /monitoring/entity`, `POST /monitoring/config`, `POST /monitoring/scan`.
+  - Bổ sung trên tab **Lịch sử & Giám sát** của Web UI: bảng **Sự cố đang mở** (mức độ, trạng thái xác minh, thời lượng, nút tắt giám sát nhanh), **Cấu hình theo Entity & Domain** (tắt giám sát, đổi ngưỡng stale, đổi mức độ, đổi hồ sơ), **Lịch sử phục hồi** và bảng **Entity bị loại khỏi giám sát & Lý do**.
+
 ## 3.0.1 — Hardening Toàn diện (ApprovalQueue Atomic Lock, GitHub Actions CI, Bảo mật & An toàn Nhà thật, Vận hành 24/7)
 - **Khóa nguyên tử & Phục hồi sau Restart cho `ApprovalQueue` (P1)**:
   - Chuyển đổi trạng thái `pending → processing` bằng câu lệnh SQLite nguyên tử `UPDATE ... WHERE id=? AND status='pending' AND expires_at>=?` kèm kiểm tra `rowcount == 1`, đảm bảo kể cả 12+ yêu cầu `Approve` gửi song song thì chỉ có **duy nhất 1 yêu cầu** được thực thi lệnh xuống Home Assistant.

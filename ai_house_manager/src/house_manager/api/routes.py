@@ -746,6 +746,71 @@ async def reject_pending_action(approval_id: str, body: ApprovalRejectRequest, r
     return await sup.approval_queue.reject(approval_id, reason=body.reason, resolved_by="web_ui")
 
 
+class MonitoringEntityOverrideRequest(BaseModel):
+    entity_id: str
+    muted: bool | None = None
+    mute_reason: str | None = None
+    stale_threshold_min: int | None = None
+    clear_stale_threshold: bool = False
+    severity: str | None = None
+    sensor_profile: str | None = None
+
+
+class MonitoringConfigUpdateRequest(BaseModel):
+    default_cooldown_sec: int | None = None
+    escalation_after_sec: int | None = None
+    max_escalations: int | None = None
+    offline_threshold_min: int | None = None
+    telemetry_thresholds_min: dict[str, int | None] | None = None
+    domain_severity: dict[str, str] | None = None
+
+
+@router.get("/monitoring/overview")
+async def get_monitoring_overview(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return await sup.get_monitoring_overview()
+
+
+@router.post("/monitoring/entity")
+async def update_monitoring_entity(body: MonitoringEntityOverrideRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        cfg = await sup.incident_manager.set_entity_override(
+            body.entity_id,
+            muted=body.muted,
+            mute_reason=body.mute_reason,
+            stale_threshold_min=body.stale_threshold_min,
+            clear_stale_threshold=body.clear_stale_threshold,
+            severity=body.severity,
+            sensor_profile=body.sensor_profile,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"config": cfg, "overview": await sup.get_monitoring_overview()}
+
+
+@router.delete("/monitoring/entity/{entity_id:path}")
+async def reset_monitoring_entity(entity_id: str, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    cfg = await sup.incident_manager.delete_entity_override(entity_id)
+    return {"config": cfg, "overview": await sup.get_monitoring_overview()}
+
+
+@router.post("/monitoring/config")
+async def update_monitoring_config(body: MonitoringConfigUpdateRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    updates = body.model_dump(exclude_none=True)
+    cfg = await sup.incident_manager.update_config(updates)
+    return {"config": cfg, "overview": await sup.get_monitoring_overview()}
+
+
+@router.post("/monitoring/scan")
+async def trigger_monitoring_scan(request: Request, allow_llm: bool = False) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    scan = await sup.proactive_engine.scan_and_act(allow_llm_reasoning=allow_llm)
+    return {"scan": scan, "overview": await sup.get_monitoring_overview()}
+
+
 @router.get("/proactive/status")
 async def get_proactive_status(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor

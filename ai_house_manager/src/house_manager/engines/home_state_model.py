@@ -67,6 +67,30 @@ _ENVIRONMENT_DEVICE_CLASSES: frozenset[str] = frozenset(
     {"temperature", "humidity", "aqi", "pm25", "pm10", "atmospheric_pressure", "co2", "volatile_organic_compounds"}
 )
 
+_EVENT_SENSOR_DEVICE_CLASSES: frozenset[str] = frozenset(
+    {"enum", "timestamp", "date", "duration", "monetary", "data_size"}
+)
+
+_EVENT_SENSOR_NAME_TOKENS: tuple[str, ...] = (
+    "last_event",
+    "last_seen",
+    "last_boot",
+    "last_restart",
+    "fault",
+    "error",
+    "alarm_code",
+    "today_",
+    "daily_",
+    "monthly_",
+    "yearly_",
+    "total_energy",
+    "firmware",
+    "rssi",
+    "linkquality",
+    "ip_address",
+    "uptime",
+)
+
 _CONTINUOUS_ENERGY_KEYS: frozenset[str] = frozenset(
     {
         "pv_total_power",
@@ -85,14 +109,7 @@ _CONTINUOUS_ENERGY_KEYS: frozenset[str] = frozenset(
 
 _ACTIVE_HVAC_MODES: frozenset[str] = frozenset({"cool", "dry", "heat_cool", "heat", "fan_only", "auto"})
 
-_CRITICAL_OFFLINE_KEYWORDS: tuple[str, ...] = (
-    "inverter",
-    "battery",
-    "pv",
-    "grid",
-    "camera_server",
-    "lock",
-)
+_SECURITY_DOMAINS: frozenset[str] = frozenset({"lock", "alarm_control_panel"})
 
 _NON_MANAGED_ENTITY_CATEGORIES: frozenset[str] = frozenset({"diagnostic", "config"})
 
@@ -161,46 +178,170 @@ def _is_pv_power_entity(eid: str, energy_key_map: dict[str, str]) -> bool:
     return eid_l.startswith("sensor.") and ("pv" in eid_l or "solar" in eid_l) and "power" in eid_l
 
 
-def _classify_sensor_staleness_group(
+def _is_entity_disabled(state_obj: dict[str, Any], meta: dict[str, Any] | None = None) -> bool:
+    attrs = state_obj.get("attributes") or {}
+    if bool(attrs.get("disabled")) or bool(attrs.get("disabled_by")):
+        return True
+    if meta and (bool(meta.get("disabled")) or bool(meta.get("disabled_by"))):
+        return True
+    return False
+
+
+def _infer_integration_group(
     eid: str,
     state_obj: dict[str, Any],
     energy_key_map: dict[str, str],
-) -> tuple[str | None, int | None]:
-    """Return (group_name, stale_threshold_minutes) or (None, None) if sensor must NEVER be flagged stale."""
+    meta: dict[str, Any] | None = None,
+    room_id: str | None = None,
+) -> tuple[str, str]:
+    """Return (group_key, group_label) for integration/area grouping without hardcoding any specific house."""
+    m = meta or {}
+    attrs = state_obj.get("attributes") or {}
+
+    cid = str(m.get("config_entry_id") or attrs.get("config_entry_id") or "").strip()
+    integ = str(m.get("integration") or attrs.get("integration") or "").strip().lower()
+    dev_id = str(m.get("device_id") or attrs.get("device_id") or "").strip()
+    area = str(m.get("area") or attrs.get("area_name") or "").strip()
+
+    if integ and cid:
+        return f"integration:{integ}:{cid}", f"Integration {integ}"
+    if integ:
+        return f"integration:{integ}", f"Integration {integ}"
+    if cid:
+        return f"config_entry:{cid}", f"Integration ({cid[:8]})"
+    if dev_id:
+        return f"device:{dev_id}", f"Thiết bị ({dev_id[:8]})"
+    if eid in energy_key_map.values():
+        return "integration:energy_system", "Hệ thống năng lượng"
+    # Generic prefix heuristic: share first token of object_id if structured (e.g. zigbee_*, solarman_*, frigate_*)
+    obj_id = eid.split(".", 1)[-1].lower()
+    parts = [p for p in obj_id.split("_") if p]
+    if len(parts) >= 2 and len(parts[0]) >= 3:
+        return f"prefix:{parts[0]}", f"Nhóm {parts[0]}"
+    if area:
+        return f"area:{area.lower()}", f"Khu vực {area}"
+    if room_id:
+        return f"room:{room_id}", f"Phòng {room_id}"
+    return f"entity:{eid}", eid
+
+
+def _classify_sensor_profile(
+    eid: str,
+    state_obj: dict[str, Any],
+    energy_key_map: dict[str, str],
+    monitoring_config: dict[str, Any] | None = None,
+) -> tuple[str | None, int | None, str | None]:
+    """Classify sensor telemetry profile into:
+    - `periodic_telemetry` (default 15m): configured continuous core telemetry (e.g. inverter PV/load/SOC/grid)
+    - `environment` (default 120m): weather & environmental sensors (temperature/humidity/CO2/AQI)
+    - `load_dependent` (default None = NO stale alarm): appliance power/current/voltage that stays 0W/steady when idle
+    - `event_driven` (default None = NO stale alarm): binary_sensor, locks, switches, total_increasing, fault/event sensors
+    Returns `(profile, stale_threshold_min, exclusion_reason_if_no_stale)`.
+    """
+    mcfg = monitoring_config or {}
+    thresholds = mcfg.get("telemetry_thresholds_min") or {}
+    overrides = mcfg.get("entity_overrides") or {}
+    muted = mcfg.get("muted_entities") or {}
+
+    eid_l = eid.lower()
+    if eid_l in muted:
+        return None, None, f"Người dùng tắt giám sát: {muted[eid_l]}"
+    if _is_non_managed_diagnostic(state_obj):
+        return None, None, "Entity chẩn đoán/cấu hình (diagnostic/config)"
+
+    ov = overrides.get(eid_l) if isinstance(overrides.get(eid_l), dict) else {}
+    if ov.get("muted"):
+        return None, None, f"Người dùng tắt giám sát: {ov.get('mute_reason') or 'Đã tắt'}"
+
+    def _thresh_for(prof: str, fallback: int | None) -> int | None:
+        if "stale_threshold_min" in ov:
+            val = ov["stale_threshold_min"]
+            return None if (val is None or int(val) <= 0) else int(val)
+        if prof in thresholds:
+            val = thresholds[prof]
+            return None if (val is None or int(val) <= 0) else int(val)
+        return fallback
+
+    # Respect explicit user-configured sensor_profile override first
+    if ov.get("sensor_profile"):
+        prof = str(ov["sensor_profile"]).strip().lower()
+        defaults = {"periodic_telemetry": 15, "environment": 120, "load_dependent": None, "event_driven": None}
+        th = _thresh_for(prof, defaults.get(prof))
+        reason = None if th is not None else f"Hồ sơ cảm biến '{prof}' không áp ngưỡng stale"
+        return prof, th, reason
+
     domain = eid.split(".", 1)[0].lower()
     if domain in _EVENT_ONLY_DOMAINS:
-        return None, None
+        return "event_driven", None, "Domain sự kiện (chỉ cập nhật khi có sự kiện/thao tác)"
 
     attrs = state_obj.get("attributes") or {}
     dc = str(attrs.get("device_class") or "").strip().lower()
+    sc = str(attrs.get("state_class") or "").strip().lower()
 
     if domain == "weather":
-        return "environment", 120
+        th = _thresh_for("environment", 120)
+        return "environment", th, (None if th is not None else "Đã tắt ngưỡng stale cho nhóm môi trường")
 
     if domain != "sensor":
-        return None, None
+        return "event_driven", None, "Domain không phải cảm biến telemetry định kỳ"
+
+    # Event-driven or cumulative energy/diagnostic sensors -> NEVER stale!
+    if (
+        dc in _EVENT_SENSOR_DEVICE_CLASSES
+        or sc in ("total", "total_increasing")
+        or any(tok in eid_l for tok in _EVENT_SENSOR_NAME_TOKENS)
+    ):
+        return "event_driven", None, "Cảm biến sự kiện / tích lũy (không áp ngưỡng stale)"
 
     continuous_eids = {
         str(energy_key_map.get(k) or "").strip().lower()
         for k in _CONTINUOUS_ENERGY_KEYS
         if energy_key_map.get(k)
     }
-    eid_l = eid.lower()
-    if eid_l in continuous_eids or dc in _CONTINUOUS_TELEMETRY_DEVICE_CLASSES:
-        return "continuous_telemetry", 15
+    if eid_l in continuous_eids:
+        th = _thresh_for("periodic_telemetry", 15)
+        return "periodic_telemetry", th, (None if th is not None else "Đã tắt ngưỡng stale cho telemetry định kỳ")
 
     if dc in _ENVIRONMENT_DEVICE_CLASSES:
-        return "environment", 120
+        th = _thresh_for("environment", 120)
+        return "environment", th, (None if th is not None else "Đã tắt ngưỡng stale cho nhóm môi trường")
 
-    return None, None
+    # Electrical sensors NOT in core continuous energy_system keys (e.g. smart plugs, water heater power,
+    # washing machine power, appliance current/voltage) are load-dependent: they legitimately sit at 0W or constant!
+    if dc in _CONTINUOUS_TELEMETRY_DEVICE_CLASSES:
+        th = _thresh_for("load_dependent", None)
+        reason = None if th is not None else "Cảm biến phụ thuộc tải (chỉ đổi khi tải thay đổi — không báo stale khi đứng 0W/ổn định)"
+        return "load_dependent", th, reason
+
+    # Explicit user stale threshold on any other sensor still works
+    if "stale_threshold_min" in ov and ov["stale_threshold_min"] is not None:
+        th = _thresh_for("periodic_telemetry", 15)
+        if th is not None:
+            return "periodic_telemetry", th, None
+
+    return "event_driven", None, "Cảm biến không định kỳ / cập nhật theo sự kiện"
+
+
+def _classify_sensor_staleness_group(
+    eid: str,
+    state_obj: dict[str, Any],
+    energy_key_map: dict[str, str],
+    monitoring_config: dict[str, Any] | None = None,
+) -> tuple[str | None, int | None]:
+    """Backwards-compatible wrapper returning (profile_name, stale_threshold_minutes) or (None, None)."""
+    prof, th, _ = _classify_sensor_profile(eid, state_obj, energy_key_map, monitoring_config)
+    if th is None:
+        return None, None
+    return prof, th
 
 
 def select_telemetry_entities_for_template(
     states: dict[str, dict[str, Any]],
     house_profile: dict[str, Any] | None = None,
     max_entities: int = 25,
+    monitoring_config: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Select the small set of continuous telemetry & environment entities to query via POST /api/template."""
+    """Select ONLY periodic telemetry & environment entities eligible for stale verification via POST /api/template."""
     hp = house_profile or {}
     house = hp.get("house") or {}
     energy_keys = (house.get("energy_system") or {}).get("key_entities") or {}
@@ -211,8 +352,8 @@ def select_telemetry_entities_for_template(
 
     def _add(eid: str) -> None:
         if eid and eid in states and eid not in seen and len(ordered) < max_entities:
-            grp, _ = _classify_sensor_staleness_group(eid, states[eid], energy_keys)
-            if grp is not None:
+            grp, th = _classify_sensor_staleness_group(eid, states[eid], energy_keys, monitoring_config)
+            if grp is not None and th is not None:
                 seen.add(eid)
                 ordered.append(eid)
 
@@ -224,7 +365,7 @@ def select_telemetry_entities_for_template(
     # 2. Primary weather entity
     _add(weather_eid)
 
-    # 3. Remaining continuous telemetry & environment sensors present in HA
+    # 3. Remaining eligible periodic / environment / user-overridden sensors present in HA
     for eid in sorted(states.keys()):
         if len(ordered) >= max_entities:
             break
@@ -305,10 +446,13 @@ class HomeStateModel:
         ha_connected: bool = True,
         last_sync_ts: float = 0.0,
         offline_first_seen: dict[str, float] | None = None,
+        ever_valid_entities: set[str] | None = None,
+        entity_metadata: dict[str, dict[str, Any]] | None = None,
+        monitoring_config: dict[str, Any] | None = None,
         energy_limits: dict[str, Any] | None = None,
         now_dt: datetime.datetime | None = None,
         now_ts: float | None = None,
-        offline_threshold_min: int = 15,
+        offline_threshold_min: int | None = None,
         max_telemetry_check_age_sec: float = 600.0,
         ineffective_ac_min_runtime: int = 30,
         ineffective_ac_delta_c: float = 3.0,
@@ -323,7 +467,15 @@ class HomeStateModel:
         routines_cfg = house.get("routines_entities") or {}
         guests = {str(k): bool(v) for k, v in (room_guests or {}).items()}
         offline_seen = offline_first_seen or {}
+        ever_valid = ever_valid_entities or set()
+        ent_meta = entity_metadata or {}
+        mcfg = monitoring_config or {}
         elim = energy_limits or {}
+        eff_offline_thresh = (
+            int(offline_threshold_min)
+            if offline_threshold_min is not None
+            else int(mcfg.get("offline_threshold_min", 15))
+        )
 
         now_local = now_dt or datetime.datetime.now()
         if now_ts is not None:
@@ -373,7 +525,7 @@ class HomeStateModel:
 
         # 1. Telemetry stale-check metadata & HA connection freshness
         #    NEVER reuse old last_reported data when refresh failed or expired!
-        expected_telemetry_eids = select_telemetry_entities_for_template(states, hp)
+        expected_telemetry_eids = select_telemetry_entities_for_template(states, hp, monitoring_config=mcfg)
         raw_tc = dict(telemetry_check) if isinstance(telemetry_check, dict) else None
         raw_lr = dict(live_last_reported or {})
 
@@ -1023,20 +1175,154 @@ class HomeStateModel:
                         }
                     )
 
-        # 6. Device health FIRST (so Energy Prediction can check whether SOC / battery_power are fresh!)
+        # 6. Device health FIRST (accurate state classification: healthy | unknown | never_had_data |
+        #    unavailable | integration_disconnected | stale_telemetry | disabled | nonexistent)
         offline_entities: list[dict[str, Any]] = []
         critical_offline: list[dict[str, Any]] = []
+        unknown_entities: list[dict[str, Any]] = []
         stale_entities: list[dict[str, Any]] = []
+        excluded_monitoring: list[dict[str, Any]] = []
+        nonexistent_entities: list[dict[str, Any]] = []
         stale_entity_ids: set[str] = set()
         offline_entity_ids: set[str] = set()
+
+        muted_map = {str(k).lower(): str(v) for k, v in (mcfg.get("muted_entities") or {}).items()}
+        entity_overrides = {
+            str(k).lower(): v for k, v in (mcfg.get("entity_overrides") or {}).items() if isinstance(v, dict)
+        }
+        domain_sev_cfg = {str(k).lower(): str(v).lower() for k, v in (mcfg.get("domain_severity") or {}).items()}
+
+        # Configured security & core energy entity sets (derived dynamically from house_profile, zero hardcoding!)
+        configured_security_eids: set[str] = set()
+        main_lock_eid = str(doors_cfg.get("main_lock") or "").strip().lower()
+        if main_lock_eid:
+            configured_security_eids.add(main_lock_eid)
+        for d_eid in exterior_doors_map.keys():
+            configured_security_eids.add(d_eid.lower())
+        core_energy_eids: set[str] = {
+            str(energy_keys.get(k) or "").strip().lower()
+            for k in _CONTINUOUS_ENERGY_KEYS
+            if energy_keys.get(k)
+        }
+
+        def _resolve_entity_severity(eid: str, domain: str, fault_kind: str) -> str:
+            ov = entity_overrides.get(eid.lower()) or {}
+            if ov.get("severity") in ("critical", "warning", "informational"):
+                return str(ov["severity"])
+            if fault_kind in ("unknown", "never_had_data", "nonexistent"):
+                return "informational"
+            if fault_kind == "stale_telemetry":
+                return "warning"
+            # True disconnect (`unavailable` / `integration_disconnected`)
+            eid_l = eid.lower()
+            if (
+                domain in _SECURITY_DOMAINS
+                or eid_l in configured_security_eids
+                or ("camera_server" in eid_l and not any(k in eid_l for k in ("occupancy", "motion", "person", "car", "motorcycle", "dog", "cat")))
+                or eid_l in core_energy_eids
+            ):
+                return "critical"
+            dom_sev = domain_sev_cfg.get(domain)
+            if dom_sev in ("critical", "warning", "informational"):
+                return dom_sev
+            return "warning"
+
+        # Pre-pass: compute per-integration health counts so we distinguish:
+        #   (a) single `unknown` sensor inside a healthy integration -> informational (NEVER offline!)
+        #   (b) multiple entities in same integration simultaneously `unavailable` -> `integration_disconnected`!
+        entity_group_map: dict[str, tuple[str, str]] = {}
+        group_counts: dict[str, dict[str, int]] = {}
+        for eid, obj in states.items():
+            rm = entity_room.get(eid)
+            gk, glabel = _infer_integration_group(eid, obj, energy_keys, ent_meta.get(eid), rm[0] if rm else None)
+            entity_group_map[eid] = (gk, glabel)
+            gc = group_counts.setdefault(gk, {"online": 0, "unavailable": 0, "unknown": 0})
+            sv = str(obj.get("state") or "").strip().lower()
+            if sv == "unavailable":
+                gc["unavailable"] += 1
+            elif sv in ("unknown", ""):
+                gc["unknown"] += 1
+            else:
+                gc["online"] += 1
 
         for eid, obj in sorted(states.items()):
             domain = eid.split(".", 1)[0].lower()
             st_val = str(obj.get("state") or "").strip().lower()
             eid_l = eid.lower()
+            meta = ent_meta.get(eid) or {}
+            gk, glabel = entity_group_map.get(eid, (f"entity:{eid}", eid))
+            gc = group_counts.get(gk, {"online": 0, "unavailable": 0, "unknown": 0})
+            ov = entity_overrides.get(eid_l) or {}
 
-            # 6a. Offline check
-            if domain not in _STATELESS_OFFLINE_EXEMPT_DOMAINS and st_val in ("unavailable", "unknown"):
+            # 6.0 Exclusions: muted, disabled on HA, stateless domain, or diagnostic/config category
+            if eid_l in muted_map or ov.get("muted"):
+                excluded_monitoring.append(
+                    {
+                        "entity_id": eid,
+                        "name": _display_name(eid),
+                        "category": "muted",
+                        "reason": muted_map.get(eid_l) or ov.get("mute_reason") or "Người dùng tắt giám sát",
+                    }
+                )
+                continue
+            if _is_entity_disabled(obj, meta):
+                excluded_monitoring.append(
+                    {
+                        "entity_id": eid,
+                        "name": _display_name(eid),
+                        "category": "disabled",
+                        "reason": "Entity đang bị vô hiệu hóa (disabled) trên Home Assistant",
+                    }
+                )
+                continue
+            if domain in _STATELESS_OFFLINE_EXEMPT_DOMAINS:
+                excluded_monitoring.append(
+                    {
+                        "entity_id": eid,
+                        "name": _display_name(eid),
+                        "category": "stateless_domain",
+                        "reason": f"Domain '{domain}' không lưu trạng thái liên tục (stateless)",
+                    }
+                )
+                continue
+            if _is_non_managed_diagnostic(obj):
+                excluded_monitoring.append(
+                    {
+                        "entity_id": eid,
+                        "name": _display_name(eid),
+                        "category": "diagnostic_or_config",
+                        "reason": "Entity chẩn đoán/cấu hình nội bộ (diagnostic/config)",
+                    }
+                )
+                continue
+
+            # 6a. `unknown` / `never_had_data` — NEVER defaulted to offline/disconnected!
+            if st_val in ("unknown", ""):
+                lc_raw = obj.get("last_changed")
+                lu_raw = obj.get("last_updated")
+                has_ever_valid = eid in ever_valid
+                state_class = "unknown" if has_ever_valid else "never_had_data"
+                integ_healthy = gc["online"] > 0
+                sev = _resolve_entity_severity(eid, domain, state_class)
+                unknown_entities.append(
+                    {
+                        "entity_id": eid,
+                        "name": _display_name(eid),
+                        "state": st_val or "unknown",
+                        "state_class": state_class,
+                        "severity": sev,
+                        "group_key": gk,
+                        "group_label": glabel,
+                        "integration_healthy": integ_healthy,
+                        "verification_status": "integration_healthy" if integ_healthy else "unverified",
+                        "last_changed": lc_raw,
+                        "last_updated": lu_raw,
+                    }
+                )
+                continue
+
+            # 6b. `unavailable` — genuine disconnect (single entity vs integration-wide outage)
+            if st_val == "unavailable":
                 lc_dt = _parse_iso_utc(obj.get("last_changed"))
                 if lc_dt is not None:
                     offline_min = max(0.0, (now_utc - lc_dt).total_seconds() / 60.0)
@@ -1045,26 +1331,44 @@ class HomeStateModel:
                 else:
                     offline_min = 0.0
 
-                if offline_min >= float(offline_threshold_min):
-                    is_crit = any(k in eid_l for k in _CRITICAL_OFFLINE_KEYWORDS) or eid in energy_keys.values()
+                if offline_min >= float(eff_offline_thresh):
+                    is_integ_outage = gc["unavailable"] >= 2 and not gk.startswith("entity:")
+                    state_class = "integration_disconnected" if is_integ_outage else "unavailable"
+                    sev = _resolve_entity_severity(eid, domain, state_class)
                     rec = {
                         "entity_id": eid,
                         "name": _display_name(eid),
                         "state": st_val,
+                        "state_class": state_class,
+                        "severity": sev,
                         "offline_minutes": int(round(offline_min)),
-                        "critical": is_crit,
+                        "critical": sev == "critical",
+                        "group_key": gk,
+                        "group_label": glabel,
+                        "area": meta.get("area") or (entity_room[eid][1] if eid in entity_room else None),
+                        "verification_status": "integration_outage" if is_integ_outage else "verified",
                     }
                     offline_entities.append(rec)
                     offline_entity_ids.add(eid)
-                    if is_crit:
+                    if sev == "critical":
                         critical_offline.append(rec)
                 continue
 
-            # 6b. Stale telemetry check — ONLY evaluated when effective_lr from fresh POST /api/template exists!
-            if eid not in effective_lr:
+            # 6c. Telemetry profile & stale check — ONLY for periodic/environment/user-opted sensors!
+            profile, thresh_min, excl_reason = _classify_sensor_profile(eid, obj, energy_keys, mcfg)
+            if thresh_min is None:
+                if domain == "sensor" and excl_reason:
+                    excluded_monitoring.append(
+                        {
+                            "entity_id": eid,
+                            "name": _display_name(eid),
+                            "category": profile or "excluded",
+                            "reason": excl_reason,
+                        }
+                    )
                 continue
-            group, thresh_min = _classify_sensor_staleness_group(eid, obj, energy_keys)
-            if group is None or thresh_min is None:
+
+            if eid not in effective_lr:
                 continue
 
             # Nighttime PV = 0 W exemption (18:00–06:00)
@@ -1073,23 +1377,80 @@ class HomeStateModel:
                 if pv_num is not None and abs(pv_num) <= 5.0:
                     continue
 
-            lr_dt = _parse_iso_utc(effective_lr.get(eid))
-            if lr_dt is None:
+            # Steady 100% full-charge SOC exemption when battery is NOT discharging
+            soc_cfg_eid = str(energy_keys.get("battery_soc") or "").strip().lower()
+            if soc_cfg_eid and eid_l == soc_cfg_eid:
+                soc_num = _safe_float(obj.get("state"))
+                bp_cfg_eid = str(energy_keys.get("battery_power") or "").strip()
+                bp_val = _safe_float((states.get(bp_cfg_eid) or {}).get("state")) if bp_cfg_eid else None
+                if soc_num is not None and soc_num >= 99.5 and (bp_val is None or bp_val <= 10.0):
+                    continue
+
+            # Check ALL available freshness timestamps (`last_reported`, `last_updated`, `last_changed`)
+            # so a sensor whose HA metadata refreshed recently is NEVER falsely flagged stale!
+            ts_candidates = [
+                dt
+                for dt in (
+                    _parse_iso_utc(effective_lr.get(eid)),
+                    _parse_iso_utc(obj.get("last_updated")),
+                    _parse_iso_utc(obj.get("last_changed")),
+                )
+                if dt is not None
+            ]
+            if not ts_candidates:
                 continue
-            age_min = max(0.0, (now_utc - lr_dt).total_seconds() / 60.0)
+            newest_dt = max(ts_candidates)
+            age_min = max(0.0, (now_utc - newest_dt).total_seconds() / 60.0)
             if age_min > float(thresh_min):
+                sev = _resolve_entity_severity(eid, domain, "stale_telemetry")
                 stale_entity_ids.add(eid)
                 stale_entities.append(
                     {
                         "entity_id": eid,
                         "name": _display_name(eid),
-                        "sensor_group": group,
+                        "sensor_group": profile,
+                        "sensor_profile": profile,
+                        "state_class": "stale_telemetry",
+                        "severity": sev,
                         "stale_minutes": int(round(age_min)),
                         "threshold_minutes": thresh_min,
                         "last_reported": effective_lr.get(eid),
+                        "last_updated": obj.get("last_updated"),
+                        "last_changed": obj.get("last_changed"),
                         "state": obj.get("state"),
+                        "group_key": gk,
+                        "group_label": glabel,
+                        "area": meta.get("area") or (entity_room[eid][1] if eid in entity_room else None),
+                        "verification_status": "verified",
                     }
                 )
+
+        # 6d. Nonexistent configured entities (configured in house_profile / overrides but absent from HA states)
+        if ha_connected and states:
+            configured_check_eids: set[str] = set()
+            for v in energy_keys.values():
+                if v:
+                    configured_check_eids.add(str(v).strip())
+            if main_lock_eid:
+                configured_check_eids.add(str(doors_cfg.get("main_lock")).strip())
+            for rcfg in rooms_cfg.values():
+                if not isinstance(rcfg, dict):
+                    continue
+                for grp in ("climates", "lights", "fans", "presence_sensors"):
+                    for ce in rcfg.get(grp) or []:
+                        if ce:
+                            configured_check_eids.add(str(ce).strip())
+            for ce in sorted(configured_check_eids):
+                if ce not in states and ce.lower() not in muted_map and not (entity_overrides.get(ce.lower()) or {}).get("muted"):
+                    nonexistent_entities.append(
+                        {
+                            "entity_id": ce,
+                            "name": _display_name(ce),
+                            "state_class": "nonexistent",
+                            "severity": _resolve_entity_severity(ce, ce.split(".", 1)[0].lower(), "nonexistent"),
+                            "reason": "Được khai báo trong cấu hình nhưng không tồn tại trên Home Assistant",
+                        }
+                    )
 
         # Honest health conclusion — NEVER claim "healthy" when stale check failed / not_run / partial / expired!
         if critical_offline or stale_entities:
@@ -1106,8 +1467,14 @@ class HomeStateModel:
             "critical_offline_count": len(critical_offline),
             "offline_entities": offline_entities,
             "critical_offline_entities": critical_offline,
+            "unknown_count": len(unknown_entities),
+            "unknown_entities": unknown_entities,
+            "nonexistent_count": len(nonexistent_entities),
+            "nonexistent_entities": nonexistent_entities,
             "stale_count": len(stale_entities),
             "stale_entities": stale_entities,
+            "excluded_count": len(excluded_monitoring),
+            "excluded_entities": excluded_monitoring,
             "stale_check_active": stale_check_status in ("ok", "partial"),
             "stale_check_status": stale_check_status,
             "stale_check_error": stale_check_error,

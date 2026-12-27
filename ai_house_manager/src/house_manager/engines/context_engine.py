@@ -32,6 +32,11 @@ class ContextEngine:
         self._soc_history: deque[tuple[float, float]] = deque(maxlen=120)
         self._battery_power_history: deque[tuple[float, float]] = deque(maxlen=120)
         self._offline_first_seen: dict[str, float] = {}
+        # Track entities that have EVER reported a valid non-unknown/non-unavailable value
+        # so we can distinguish `never_had_data` from `unknown` accurately!
+        self._ever_valid_entities: set[str] = set()
+        # Optional HA registry/integration metadata fetched via /api/template (config_entry_id, integration, device_id, area)
+        self._entity_metadata: dict[str, dict[str, Any]] = {}
 
     def _invalidate_snapshot_cache(self) -> None:
         self._snapshot_cache = None
@@ -91,6 +96,18 @@ class ContextEngine:
             self._offline_first_seen.setdefault(entity_id, now_ts)
         else:
             self._offline_first_seen.pop(entity_id, None)
+            if st_val not in ("", "none"):
+                self._ever_valid_entities.add(entity_id)
+
+    def update_entity_metadata(self, mapping: dict[str, dict[str, Any]]) -> None:
+        if isinstance(mapping, dict):
+            self._entity_metadata.update(mapping)
+
+    def get_entity_metadata(self) -> dict[str, dict[str, Any]]:
+        return dict(self._entity_metadata)
+
+    def get_ever_valid_entities(self) -> set[str]:
+        return set(self._ever_valid_entities)
 
     def load_all_states(self, states: list[dict[str, Any]]) -> None:
         """Replace internal state cache from HA /api/states."""
@@ -220,6 +237,7 @@ class ContextEngine:
         room_guests: dict[str, bool] | None = None,
         ha_connected: bool = True,
         energy_limits: dict[str, Any] | None = None,
+        monitoring_config: dict[str, Any] | None = None,
         now_dt: datetime.datetime | None = None,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
@@ -235,6 +253,9 @@ class ContextEngine:
             ha_connected=ha_connected,
             last_sync_ts=self._last_full_sync,
             offline_first_seen=self._offline_first_seen,
+            ever_valid_entities=self._ever_valid_entities,
+            entity_metadata=self._entity_metadata,
+            monitoring_config=monitoring_config,
             energy_limits=energy_limits,
             now_dt=now_dt,
             now_ts=now_ts,

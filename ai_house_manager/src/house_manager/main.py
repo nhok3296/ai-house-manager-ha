@@ -226,7 +226,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="AI House Manager",
-        version=str(config.settings.get("app", {}).get("version", "3.0.1")),
+        version=str(config.settings.get("app", {}).get("version", "3.1.0")),
         lifespan=lifespan,
     )
     app.state.api_rate_limiter = _APIRateLimiter(

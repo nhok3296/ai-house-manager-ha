@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from house_manager.engines.incident_manager import DetectedFault, SEVERITY_RANK
 from house_manager.engines.policy_engine import ProposedAction
 
 logger = logging.getLogger(__name__)
@@ -43,10 +44,17 @@ class ProactiveIncident:
 
 
 class ProactiveEngine:
-    """Detects 6 anomaly classes deterministically (0 LLM), filters spam, alerts Zalo directly on critical faults,
-    and escalates complex multi-factor incidents to ReasoningEngine & PlanningEngine."""
+    """Detects household anomalies deterministically (0 LLM), routes all alerts & health faults
+    through SQLite-backed IncidentManager (6h default cooldown, grouping by integration/area,
+    state-transition-only alerting, escalation, and one-shot recovery notices)."""
 
-    def __init__(self, supervisor: Any, *, advisory_cooldown_sec: float = 3600.0, critical_cooldown_sec: float = 1800.0) -> None:
+    def __init__(
+        self,
+        supervisor: Any,
+        *,
+        advisory_cooldown_sec: float = 21600.0,
+        critical_cooldown_sec: float = 21600.0,
+    ) -> None:
         self._sup = supervisor
         self._advisory_cooldown = advisory_cooldown_sec
         self._critical_cooldown = critical_cooldown_sec
@@ -170,44 +178,144 @@ class ProactiveEngine:
                 )
             )
 
-        # 4. Critical devices offline (>= 15 min) or telemetry stale (via /api/template)
-        for off in dh.get("critical_offline_entities") or []:
-            eid = off["entity_id"]
-            incidents.append(
-                ProactiveIncident(
-                    topic_key="proactive_critical_offline",
-                    entity_id=eid,
-                    severity="critical",
-                    score=92,
-                    title="⚠️ Thiết bị trọng yếu mất kết nối",
-                    summary=(
-                        f"{off.get('name')} ({eid}) đang ở trạng thái '{off.get('state')}' "
-                        f"đã {off.get('offline_minutes')} phút — vui lòng kiểm tra kết nối trên Home Assistant."
-                    ),
-                    needs_reasoning=False,
-                    direct_zalo_alert=True,
-                    metadata=dict(off),
-                )
-            )
+        # 4. Offline devices (grouped by integration when >= 2 share the same integration) & verified stale telemetry
+        #    NOTE: `unknown` / `never_had_data` are NEVER emitted as critical offline alerts!
+        offline_by_group: dict[str, list[dict[str, Any]]] = {}
+        for off in dh.get("offline_entities") or []:
+            sev = str(off.get("severity") or ("critical" if off.get("critical") else "warning")).lower()
+            if sev == "informational":
+                continue
+            gk = str(off.get("group_key") or f"entity:{off['entity_id']}")
+            offline_by_group.setdefault(gk, []).append(off)
 
-        for st in dh.get("stale_entities") or []:
-            eid = st["entity_id"]
-            incidents.append(
-                ProactiveIncident(
-                    topic_key="proactive_telemetry_stale",
-                    entity_id=eid,
-                    severity="high",
-                    score=70,
-                    title="📡 Cảm biến telemetry đứng số bất thường",
-                    summary=(
-                        f"{st.get('name')} chưa cập nhật số liệu mới đã {st.get('stale_minutes')} phút "
-                        f"(ngưỡng {st.get('threshold_minutes')} phút)."
-                    ),
-                    needs_reasoning=False,
-                    direct_zalo_alert=True,
-                    metadata=dict(st),
+        for gk, items in offline_by_group.items():
+            top_sev = max((str(x.get("severity") or "warning").lower() for x in items), key=lambda s: SEVERITY_RANK.get(s, 1))
+            if len(items) >= 2 and not gk.startswith("entity:"):
+                names = [str(x.get("name") or x["entity_id"]) for x in items]
+                glabel = str(items[0].get("group_label") or gk)
+                max_min = max(int(x.get("offline_minutes") or 0) for x in items)
+                preview = ", ".join(names[:5]) + (f" (+{len(names) - 5} entity khác)" if len(names) > 5 else "")
+                incidents.append(
+                    ProactiveIncident(
+                        topic_key="proactive_integration_offline",
+                        entity_id=gk,
+                        severity=top_sev,
+                        score=94 if top_sev == "critical" else 76,
+                        title=f"⚠️ {glabel} mất kết nối ({len(items)} thiết bị)",
+                        summary=(
+                            f"Phát hiện {len(items)} entity cùng thuộc {glabel} đồng loạt 'unavailable' "
+                            f"(lâu nhất {max_min} phút): {preview} — vui lòng kiểm tra integration trên Home Assistant."
+                        ),
+                        needs_reasoning=False,
+                        direct_zalo_alert=(top_sev in ("critical", "warning")),
+                        metadata={
+                            "group_key": gk,
+                            "group_label": glabel,
+                            "incident_type": "integration_disconnected",
+                            "verification_status": "integration_outage",
+                            "entity_ids": [x["entity_id"] for x in items],
+                            "entity_names": names,
+                            "offline_minutes": max_min,
+                        },
+                    )
                 )
-            )
+            else:
+                for off in items:
+                    eid = off["entity_id"]
+                    sev = str(off.get("severity") or ("critical" if off.get("critical") else "warning")).lower()
+                    is_crit = sev == "critical"
+                    incidents.append(
+                        ProactiveIncident(
+                            topic_key="proactive_critical_offline" if is_crit else "proactive_device_offline",
+                            entity_id=eid,
+                            severity=sev,
+                            score=92 if is_crit else 72,
+                            title="⚠️ Thiết bị trọng yếu mất kết nối" if is_crit else "⚠️ Thiết bị mất kết nối",
+                            summary=(
+                                f"{off.get('name')} ({eid}) đang ở trạng thái 'unavailable' "
+                                f"đã {off.get('offline_minutes')} phút — vui lòng kiểm tra kết nối trên Home Assistant."
+                            ),
+                            needs_reasoning=False,
+                            direct_zalo_alert=(sev in ("critical", "warning")),
+                            metadata={
+                                **dict(off),
+                                "incident_type": "unavailable",
+                                "group_key": gk,
+                                "verification_status": off.get("verification_status") or "verified",
+                                "entity_ids": [eid],
+                                "entity_names": [str(off.get("name") or eid)],
+                            },
+                        )
+                    )
+
+        # Group stale telemetry by integration/area when >= 2 share the same group
+        stale_by_group: dict[str, list[dict[str, Any]]] = {}
+        for st in dh.get("stale_entities") or []:
+            sev = str(st.get("severity") or "warning").lower()
+            if sev == "informational":
+                continue
+            gk = str(st.get("group_key") or f"entity:{st['entity_id']}")
+            stale_by_group.setdefault(gk, []).append(st)
+
+        for gk, items in stale_by_group.items():
+            top_sev = max((str(x.get("severity") or "warning").lower() for x in items), key=lambda s: SEVERITY_RANK.get(s, 1))
+            if len(items) >= 2 and not gk.startswith("entity:"):
+                names = [str(x.get("name") or x["entity_id"]) for x in items]
+                glabel = str(items[0].get("group_label") or gk)
+                max_stale = max(int(x.get("stale_minutes") or 0) for x in items)
+                preview = ", ".join(names[:5]) + (f" (+{len(names) - 5} cảm biến khác)" if len(names) > 5 else "")
+                incidents.append(
+                    ProactiveIncident(
+                        topic_key="proactive_telemetry_stale",
+                        entity_id=gk,
+                        severity=top_sev,
+                        score=72 if top_sev == "warning" else 88,
+                        title=f"📡 {glabel}: {len(items)} cảm biến đứng số telemetry",
+                        summary=(
+                            f"{len(items)} cảm biến định kỳ thuộc {glabel} chưa cập nhật dữ liệu mới "
+                            f"(lâu nhất {max_stale} phút): {preview}."
+                        ),
+                        needs_reasoning=False,
+                        direct_zalo_alert=(top_sev in ("critical", "warning")),
+                        metadata={
+                            "group_key": gk,
+                            "group_label": glabel,
+                            "incident_type": "stale_telemetry",
+                            "verification_status": "verified",
+                            "entity_ids": [x["entity_id"] for x in items],
+                            "entity_names": names,
+                            "stale_minutes": max_stale,
+                        },
+                    )
+                )
+            else:
+                for st in items:
+                    eid = st["entity_id"]
+                    sev = str(st.get("severity") or "warning").lower()
+                    incidents.append(
+                        ProactiveIncident(
+                            topic_key="proactive_telemetry_stale",
+                            entity_id=eid,
+                            severity=sev,
+                            score=70 if sev == "warning" else 86,
+                            title="📡 Cảm biến telemetry không cập nhật",
+                            summary=(
+                                f"{st.get('name')} ({st.get('sensor_profile') or st.get('sensor_group')}) "
+                                f"chưa cập nhật số liệu mới đã {st.get('stale_minutes')} phút "
+                                f"(ngưỡng {st.get('threshold_minutes')} phút)."
+                            ),
+                            needs_reasoning=False,
+                            direct_zalo_alert=(sev in ("critical", "warning")),
+                            metadata={
+                                **dict(st),
+                                "incident_type": "stale_telemetry",
+                                "group_key": gk,
+                                "verification_status": "verified",
+                                "entity_ids": [eid],
+                                "entity_names": [str(st.get("name") or eid)],
+                            },
+                        )
+                    )
 
         # 5. AC ineffective cooling (especially with open door/window in same room!)
         for item in anom.get("ac_ineffective_cooling") or []:
@@ -280,6 +388,92 @@ class ProactiveEngine:
         cd = self._critical_cooldown if inc.severity in ("high", "critical") else self._advisory_cooldown
         return last is not None and (now_ts - last) < cd
 
+    @staticmethod
+    def _incident_to_fault(inc: ProactiveIncident) -> DetectedFault:
+        sev_map = {
+            "critical": "critical",
+            "high": "warning",
+            "warning": "warning",
+            "advisory": "informational",
+            "info": "informational",
+            "informational": "informational",
+        }
+        norm_sev = sev_map.get(str(inc.severity or "warning").lower(), "warning")
+        meta = inc.metadata or {}
+        inc_type = str(meta.get("incident_type") or inc.topic_key)
+        gkey = str(meta.get("group_key") or f"entity:{inc.entity_id or inc.topic_key}")
+        eids = list(meta.get("entity_ids") or ([inc.entity_id] if inc.entity_id else []))
+        enames = list(meta.get("entity_names") or eids)
+        ver_status = str(meta.get("verification_status") or "verified")
+        fp = f"{inc.topic_key}:{gkey if inc_type in ('integration_disconnected',) else (inc.entity_id or gkey)}"
+        return DetectedFault(
+            fingerprint=fp,
+            incident_type=inc_type,
+            group_key=gkey,
+            entity_ids=eids,
+            entity_names=enames,
+            severity=norm_sev,
+            verification_status=ver_status,
+            title=inc.title,
+            summary=inc.summary,
+            notify_allowed=bool(inc.direct_zalo_alert),
+            metadata=dict(meta),
+        )
+
+    @staticmethod
+    def _build_informational_health_faults(home_state: dict[str, Any]) -> list[DetectedFault]:
+        """Track `unknown` / `never_had_data` / `nonexistent` as informational incidents in UI/SQLite ONLY (0 Zalo spam)."""
+        dh = home_state.get("device_health") or {}
+        faults: list[DetectedFault] = []
+        # Group unknown entities per integration so UI stays clean instead of 50 noisy rows
+        unk_by_group: dict[str, list[dict[str, Any]]] = {}
+        for u in dh.get("unknown_entities") or []:
+            gk = str(u.get("group_key") or f"entity:{u['entity_id']}")
+            unk_by_group.setdefault(gk, []).append(u)
+        for gk, items in unk_by_group.items():
+            top_sev = max((str(x.get("severity") or "informational").lower() for x in items), key=lambda s: SEVERITY_RANK.get(s, 1))
+            names = [str(x.get("name") or x["entity_id"]) for x in items]
+            eids = [str(x["entity_id"]) for x in items]
+            cls_set = {str(x.get("state_class") or "unknown") for x in items}
+            inc_type = "never_had_data" if cls_set == {"never_had_data"} else "unknown"
+            integ_ok = any(bool(x.get("integration_healthy")) for x in items)
+            if len(items) == 1:
+                x = items[0]
+                label = "chưa từng có dữ liệu" if inc_type == "never_had_data" else "trạng thái unknown"
+                note = " (integration vẫn hoạt động bình thường)" if integ_ok else ""
+                faults.append(
+                    DetectedFault(
+                        fingerprint=f"health_unknown:{eids[0]}",
+                        incident_type=inc_type,
+                        group_key=gk,
+                        entity_ids=eids,
+                        entity_names=names,
+                        severity=top_sev,
+                        verification_status="integration_healthy" if integ_ok else "unverified",
+                        title=f"ℹ️ {names[0]} ({label})",
+                        summary=f"{names[0]} ({eids[0]}) đang ở trạng thái '{inc_type}'{note}.",
+                        metadata=dict(x),
+                    )
+                )
+            else:
+                glabel = str(items[0].get("group_label") or gk)
+                preview = ", ".join(names[:5]) + (f" (+{len(names) - 5} khác)" if len(names) > 5 else "")
+                faults.append(
+                    DetectedFault(
+                        fingerprint=f"health_unknown_group:{gk}",
+                        incident_type=inc_type,
+                        group_key=gk,
+                        entity_ids=eids,
+                        entity_names=names,
+                        severity=top_sev,
+                        verification_status="integration_healthy" if integ_ok else "unverified",
+                        title=f"ℹ️ {glabel}: {len(items)} sensor chưa có dữ liệu / unknown",
+                        summary=f"{len(items)} entity thuộc {glabel} đang ở trạng thái '{inc_type}': {preview}.",
+                        metadata={"group_key": gk, "group_label": glabel, "count": len(items)},
+                    )
+                )
+        return faults
+
     async def scan_and_act(
         self,
         *,
@@ -287,20 +481,23 @@ class ProactiveEngine:
         now_ts: float | None = None,
         allow_llm_reasoning: bool = True,
     ) -> dict[str, Any]:
-        """Run 0-LLM detection, suppress spam/rejected suggestions, alert Zalo directly on critical faults,
-        and invoke ReasoningEngine/PlanningEngine when multi-factor optimization is needed."""
+        """Run 0-LLM detection, reconcile with persistent SQLite IncidentManager (preventing repeat spam
+        across cycles & HA restarts, grouping by integration/area, sending recovery notices),
+        and escalate complex multi-factor incidents to ReasoningEngine & PlanningEngine."""
         now = float(now_ts) if now_ts is not None else time.time()
         hs = home_state if home_state is not None else self._sup.get_home_state()
+        ha_connected = bool((hs.get("data_freshness") or {}).get("ha_connected", True))
         detected = self.detect_anomalies(hs)
 
-        handled: list[dict[str, Any]] = []
-        suppressed: list[dict[str, Any]] = []
+        inc_mgr = getattr(self._sup, "incident_manager", None)
         learning = getattr(self._sup, "learning_engine", None)
 
+        # Build fault list for IncidentManager reconciliation (preserving suppression by LearningEngine)
+        active_incidents_map: dict[str, ProactiveIncident] = {}
+        faults_for_mgr: list[DetectedFault] = []
+        suppressed: list[dict[str, Any]] = []
+
         for inc in detected:
-            if self._is_in_cooldown(inc, now):
-                suppressed.append({"topic_key": inc.topic_key, "entity_id": inc.entity_id, "reason": "cooldown"})
-                continue
             if (
                 learning is not None
                 and inc.severity not in ("critical",)
@@ -308,14 +505,58 @@ class ProactiveEngine:
             ):
                 suppressed.append({"topic_key": inc.topic_key, "entity_id": inc.entity_id, "reason": "user_rejected_history"})
                 continue
+            fault = self._incident_to_fault(inc)
+            active_incidents_map[fault.fingerprint] = inc
+            faults_for_mgr.append(fault)
+
+        # Also track informational unknown/never_had_data in SQLite/UI without notifying Zalo
+        faults_for_mgr.extend(self._build_informational_health_faults(hs))
+
+        reconcile_res: dict[str, Any] = {"opened": [], "escalated": [], "resolved": [], "suppressed": [], "notifications_sent": 0}
+        if inc_mgr is not None:
+            dh = hs.get("device_health") or {}
+            stale_status = str(dh.get("stale_check_status") or "").strip().lower()
+            stale_verified = stale_status in ("ok", "partial")
+            unchecked_telemetry = set(dh.get("unchecked_telemetry_entities") or [])
+            reconcile_res = await inc_mgr.reconcile(
+                faults_for_mgr,
+                ha_connected=ha_connected,
+                stale_check_verified=stale_verified,
+                unchecked_telemetry_entities=unchecked_telemetry,
+                now_ts=now,
+                send_notifications=True,
+            )
+            actionable_fps = {
+                x["fingerprint"] for x in (reconcile_res.get("opened") or [])
+            } | {
+                x["fingerprint"] for x in (reconcile_res.get("escalated") or [])
+            }
+            for sup_item in reconcile_res.get("suppressed") or []:
+                fp = sup_item.get("fingerprint")
+                if fp in active_incidents_map:
+                    inc = active_incidents_map[fp]
+                    suppressed.append({"topic_key": inc.topic_key, "entity_id": inc.entity_id, "reason": "incident_already_open"})
+        else:
+            actionable_fps = set(active_incidents_map.keys())
+
+        handled: list[dict[str, Any]] = []
+        for fp, inc in active_incidents_map.items():
+            if fp not in actionable_fps:
+                continue
+            if inc_mgr is None and self._is_in_cooldown(inc, now):
+                suppressed.append({"topic_key": inc.topic_key, "entity_id": inc.entity_id, "reason": "cooldown"})
+                continue
 
             self._last_emitted[(inc.topic_key, str(inc.entity_id or ""))] = now
             entry: dict[str, Any] = inc.to_dict()
-            entry["zalo_sent"] = False
+            entry["zalo_sent"] = any(
+                x.get("fingerprint") == fp and x.get("notified")
+                for x in (*(reconcile_res.get("opened") or []), *(reconcile_res.get("escalated") or []))
+            )
             entry["plan"] = None
             entry["reasoning"] = None
 
-            # Log episodic memory & anomaly table
+            # Log episodic memory & anomaly table ONLY on state transition / escalation (not every 5-min poll!)
             await self._sup.memory_engine.log_anomaly(inc.topic_key, inc.severity, inc.summary, inc.metadata)
             if hasattr(self._sup.memory_engine, "log_episode"):
                 await self._sup.memory_engine.log_episode(
@@ -327,7 +568,7 @@ class ProactiveEngine:
                     ts=now,
                 )
 
-            # Optional deep reasoning + multi-step planning for multi-factor incidents (energy drain, etc.)
+            # Optional deep reasoning + multi-step planning for multi-factor incidents
             if inc.needs_reasoning and allow_llm_reasoning and hasattr(self._sup, "reasoning_engine"):
                 try:
                     rr = await self._sup.reasoning_engine.analyze(
@@ -358,18 +599,15 @@ class ProactiveEngine:
                 entry["execution"] = [r.to_dict() for r in dispatch_out["exec_results"]]
                 entry["pending_approval"] = dispatch_out["pending_approval"]
 
-            # Direct ProactiveEngine -> ZaloNotifier fast path (works 100% even when LLM is dead/offline!)
-            if inc.direct_zalo_alert and self._sup.notifier is not None:
-                reasoning_note = ""
-                if isinstance(entry.get("reasoning"), dict) and entry["reasoning"].get("root_cause"):
-                    reasoning_note = f"\n• Phân tích: {entry['reasoning']['root_cause']}"
+            # Fallback direct Zalo path ONLY if IncidentManager wasn't attached
+            if inc_mgr is None and inc.direct_zalo_alert and self._sup.notifier is not None:
                 sent = await self._sup.notifier.send(
                     title=inc.title,
-                    message=f"{inc.summary}{reasoning_note}",
+                    message=inc.summary,
                     scenario=inc.topic_key,
-                    skip_ai_voice=True,  # Guaranteed 0-LLM delivery even when LLM is completely dead!
+                    skip_ai_voice=True,
                     topic_key=f"{inc.topic_key}:{inc.entity_id or ''}",
-                    dedup_sec=self._critical_cooldown if inc.severity in ("high", "critical") else self._advisory_cooldown,
+                    dedup_sec=self._critical_cooldown,
                 )
                 entry["zalo_sent"] = bool(sent)
 
@@ -380,7 +618,10 @@ class ProactiveEngine:
             "detected_count": len(detected),
             "handled_count": len(handled),
             "suppressed_count": len(suppressed),
+            "resolved_count": len(reconcile_res.get("resolved") or []),
+            "notifications_sent": int(reconcile_res.get("notifications_sent") or 0),
             "incidents": handled,
+            "resolved": reconcile_res.get("resolved") or [],
             "suppressed": suppressed,
         }
         return self._last_scan_result
