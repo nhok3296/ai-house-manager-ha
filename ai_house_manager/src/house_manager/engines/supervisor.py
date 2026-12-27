@@ -656,6 +656,11 @@ class Supervisor:
                         )
                     ],
                     mode=self._runtime_mode,
+                    ai_meta={
+                        "provider": res.provider_used,
+                        "model": res.model_used,
+                        "used_fallback": res.used_fallback,
+                    },
                 )
                 actions_executed = [r.to_dict() for r in exec_res]
                 vision_actions_log.append(
@@ -746,6 +751,9 @@ class Supervisor:
                 "no_action_needed": not should_alert,
                 "actions": vision_actions_log,
                 "execution": actions_executed,
+                "provider_used": res.provider_used,
+                "model_used": res.model_used,
+                "used_fallback": res.used_fallback,
                 "vision": res.to_dict(),
             }
         )
@@ -953,6 +961,11 @@ class Supervisor:
                 "climate_user_override_protected": snapshot["climate_user_override_protected"],
                 "fan_user_override_protected": snapshot["fan_user_override_protected"],
             },
+            ai_meta={
+                "provider": plan.provider_used,
+                "model": plan.model_used,
+                "used_fallback": plan.used_fallback,
+            },
         )
         exec_dicts = [r.to_dict() for r in results]
         plan_dict["execution"] = exec_dicts
@@ -1077,7 +1090,16 @@ class Supervisor:
         exec_dicts: list[dict[str, Any]] = []
         actions = res.get("actions") or []
         if actions:
-            exec_res = await self.action_gateway.execute_plan(actions, mode=self._runtime_mode)
+            chat_ai_meta = {
+                "provider": str(res.get("provider_used") or ""),
+                "model": str(res.get("model_used") or ""),
+                "used_fallback": bool(res.get("used_fallback", False)),
+            }
+            exec_res = await self.action_gateway.execute_plan(
+                actions,
+                mode=self._runtime_mode,
+                ai_meta=chat_ai_meta,
+            )
             exec_dicts = [r.to_dict() for r in exec_res]
             await self.memory_engine.log_decision(
                 {
@@ -1085,6 +1107,9 @@ class Supervisor:
                     "summary": f"Chat: {msg_clean[:80]} → {reply[:120]}",
                     "risk_level": "low",
                     "no_action_needed": False,
+                    "provider_used": chat_ai_meta["provider"],
+                    "model_used": chat_ai_meta["model"],
+                    "used_fallback": chat_ai_meta["used_fallback"],
                     "actions": [
                         {
                             "domain": a.domain,

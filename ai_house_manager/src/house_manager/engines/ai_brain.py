@@ -1336,6 +1336,7 @@ class AIBrain:
                     "description": desc or ("Phát hiện có người trong khu vực" if has_p else "Khu vực trống, không thấy người"),
                     "provider_used": prov,
                     "model_used": model_used,
+                    "used_fallback": (prov != self.provider),
                     "error": None,
                 }
             except Exception as exc:
@@ -1663,6 +1664,7 @@ class AIBrain:
                     "verify_camera": verify_cam,
                     "provider_used": prov,
                     "model_used": model_used,
+                    "used_fallback": (prov != self.provider),
                     "latency_ms": lat_ms,
                     "error": None,
                 }

@@ -386,6 +386,41 @@ def _describe_action_vi(
     return srv
 
 
+def _format_ai_source(
+    provider: str | None,
+    model: str | None,
+    used_fallback: bool | None,
+    manager: str | None = None,
+) -> dict[str, Any]:
+    prov = str(provider or "").strip()
+    mod = str(model or "").strip()
+    mgr = str(manager or "").strip().lower()
+    if prov or mod or used_fallback is not None:
+        is_fb = bool(used_fallback)
+        return {
+            "ai_tier": "backup" if is_fb else "primary",
+            "ai_tier_label": "AI Dự phòng" if is_fb else "AI Chính",
+            "ai_provider": prov,
+            "ai_model": mod,
+            "ai_used_fallback": is_fb,
+        }
+    if mgr in ("api_gateway", "rollback"):
+        return {
+            "ai_tier": "manual",
+            "ai_tier_label": "Thủ công",
+            "ai_provider": "",
+            "ai_model": "",
+            "ai_used_fallback": None,
+        }
+    return {
+        "ai_tier": "rule",
+        "ai_tier_label": "Quy tắc",
+        "ai_provider": "",
+        "ai_model": "",
+        "ai_used_fallback": None,
+    }
+
+
 @router.get("/decisions")
 async def get_decisions(request: Request, limit: int = 30) -> dict[str, Any]:
     sup = request.app.state.supervisor
@@ -395,6 +430,14 @@ async def get_decisions(request: Request, limit: int = 30) -> dict[str, Any]:
     recent_acts = await sup.memory_engine.get_recent_actions(limit=max(clamped * 3, 60))
 
     for d in decisions:
+        d.update(
+            _format_ai_source(
+                d.get("ai_provider"),
+                d.get("ai_model"),
+                d.get("ai_used_fallback"),
+                d.get("manager"),
+            )
+        )
         acts = list(d.get("actions") or [])
         execs = list(d.get("execution") or [])
         d_ts = float(d.get("ts") or 0.0)
@@ -454,8 +497,53 @@ async def get_decisions(request: Request, limit: int = 30) -> dict[str, Any]:
 @router.get("/actions")
 async def get_actions(request: Request, limit: int = 30) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    actions = await sup.memory_engine.get_recent_actions(limit=max(1, min(limit, 500)))
+    clamped = max(1, min(limit, 500))
+    actions = await sup.memory_engine.get_recent_actions(limit=clamped)
+    # Fetch recent decisions once to backfill AI primary/backup source on legacy action_results rows
+    needs_backfill = any(not a.get("ai_provider") and a.get("ai_used_fallback") is None for a in actions)
+    recent_decs = (
+        await sup.memory_engine.get_recent_decisions(limit=max(clamped * 2, 60))
+        if needs_backfill
+        else []
+    )
+    ai_managers = {
+        "energy_manager",
+        "home_manager",
+        "environment_manager",
+        "security_manager",
+        "security_vision",
+        "security_vision_deterrent",
+        "butler_chat",
+        "butler_camera_occupancy",
+    }
     for a in actions:
+        prov = a.get("ai_provider")
+        mod = a.get("ai_model")
+        ufb = a.get("ai_used_fallback")
+        a_mgr = str(a.get("manager") or "")
+        if not prov and ufb is None and recent_decs and a_mgr in ai_managers:
+            a_ts = float(a.get("ts") or 0.0)
+            a_eid = a.get("entity_id")
+            for dec in recent_decs:
+                if not dec.get("ai_provider") and dec.get("ai_used_fallback") is None:
+                    continue
+                d_ts = float(dec.get("ts") or 0.0)
+                if abs(a_ts - d_ts) > 15.0:
+                    continue
+                d_mgr = str(dec.get("manager") or "")
+                mgr_match = (a_mgr == d_mgr) or (
+                    a_mgr == "security_vision_deterrent" and d_mgr == "security_vision"
+                )
+                eid_match = not dec.get("actions") or any(
+                    isinstance(x, dict) and x.get("entity_id") == a_eid
+                    for x in (dec.get("actions") or [])
+                )
+                if mgr_match and eid_match:
+                    prov = dec.get("ai_provider")
+                    mod = dec.get("ai_model")
+                    ufb = dec.get("ai_used_fallback")
+                    break
+        a.update(_format_ai_source(prov, mod, ufb, a.get("manager")))
         a["device_name"] = _resolve_device_name_for_api(sup, a.get("entity_id"))
         a["action_label"] = _describe_action_vi(
             str(a.get("service") or ""),

@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.6.0"
+    assert addon_cfg["version"] == "2.6.1"
     assert "ai_proxy_base_url" in addon_cfg["options"]
     assert "ai_proxy_api_key" in addon_cfg["options"]
     assert "ai_proxy_model" in addon_cfg["options"]
@@ -2522,6 +2522,116 @@ async def test_v260_camera_occupancy_auto_off_living_room_and_garage(tmp_path: P
         assert up["zone"]["target_entities"] == ["light.den_downlight"]
         await delete_camera_occupancy_zone("bep_test", fake_req)  # type: ignore[arg-type]
         assert all(z["id"] != "bep_test" for z in sup.utilities.get_camera_occupancy_zones()[0])
+    finally:
+        await sup.stop()
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_v261_ai_primary_vs_backup_source_in_decisions_and_actions(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from house_manager.api.routes import get_actions, get_decisions
+    from house_manager.engines.policy_engine import ProposedAction
+
+    cfg_dir = tmp_path / "cfg_v261"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+
+    cfg = AppConfig(base_dir=tmp_path)
+
+    class _DummyHA:
+        async def call_service(self, domain, service, data=None):
+            return []
+
+        async def get_state(self, entity_id):
+            return {"entity_id": entity_id, "state": "off", "attributes": {}}
+
+        async def close(self):
+            pass
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self):
+            pass
+
+    ha = _DummyHA()
+    ctx = ContextEngine(house_profile=cfg.house_profile)
+    ctx.load_all_states(
+        [
+            {"entity_id": "light.den_downlight", "state": "on", "attributes": {"friendly_name": "Đèn trần phòng khách"}},
+            {"entity_id": "fan.livingroom_fan", "state": "on", "attributes": {"friendly_name": "Quạt phòng khách"}},
+        ]
+    )
+    gw = ActionGateway(ha, PolicyEngine(cfg.policies), ctx, verify_timeout_sec=0.5, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
+    mem = MemoryEngine(tmp_path / "v261.db")
+    await mem.initialize()
+    gw.attach_memory(mem)
+    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem)  # type: ignore[arg-type]
+    fake_req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(supervisor=sup)))
+
+    try:
+        # 1. Primary AI decision + executed action
+        await gw.execute_plan(
+            [ProposedAction(domain="light", service="turn_off", entity_id="light.den_downlight", reason="Tắt thử primary", manager="home_manager")],
+            mode="full_auto",
+            ai_meta={"provider": "ai_proxy_router", "model": "auto-ai", "used_fallback": False},
+        )
+        await mem.log_decision(
+            {
+                "manager": "home_manager",
+                "summary": "Quyết định từ AI chính",
+                "risk_level": "low",
+                "no_action_needed": False,
+                "provider_used": "ai_proxy_router",
+                "model_used": "auto-ai",
+                "used_fallback": False,
+                "actions": [{"domain": "light", "service": "light.turn_off", "entity_id": "light.den_downlight"}],
+            }
+        )
+
+        # 2. Backup AI decision + executed action
+        await gw.execute_plan(
+            [ProposedAction(domain="fan", service="turn_off", entity_id="fan.livingroom_fan", reason="Tắt thử backup", manager="energy_manager")],
+            mode="full_auto",
+            ai_meta={"provider": "ollama", "model": "qwen2.5:7b", "used_fallback": True},
+        )
+        await mem.log_decision(
+            {
+                "manager": "energy_manager",
+                "summary": "Quyết định từ AI dự phòng",
+                "risk_level": "low",
+                "no_action_needed": False,
+                "provider_used": "ollama",
+                "model_used": "qwen2.5:7b",
+                "used_fallback": True,
+                "actions": [{"domain": "fan", "service": "fan.turn_off", "entity_id": "fan.livingroom_fan"}],
+            }
+        )
+
+        # 3. Rule-based action (no AI)
+        await gw.execute_plan(
+            [ProposedAction(domain="light", service="turn_off", entity_id="light.den_downlight", reason="Tắt theo lịch", manager="butler_away")],
+            mode="full_auto",
+        )
+
+        decs = (await get_decisions(fake_req, limit=10))["decisions"]  # type: ignore[arg-type]
+        assert decs[0]["ai_tier"] == "backup" and decs[0]["ai_tier_label"] == "AI Dự phòng"
+        assert decs[0]["ai_provider"] == "ollama" and decs[0]["ai_model"] == "qwen2.5:7b"
+        assert decs[1]["ai_tier"] == "primary" and decs[1]["ai_tier_label"] == "AI Chính"
+        assert decs[1]["ai_provider"] == "ai_proxy_router" and decs[1]["ai_model"] == "auto-ai"
+
+        acts = (await get_actions(fake_req, limit=10))["actions"]  # type: ignore[arg-type]
+        assert acts[0]["ai_tier"] == "rule" and acts[0]["ai_tier_label"] == "Quy tắc"
+        assert acts[1]["ai_tier"] == "backup" and acts[1]["ai_tier_label"] == "AI Dự phòng"
+        assert acts[1]["ai_provider"] == "ollama" and acts[1]["ai_model"] == "qwen2.5:7b"
+        assert acts[2]["ai_tier"] == "primary" and acts[2]["ai_tier_label"] == "AI Chính"
+        assert acts[2]["ai_provider"] == "ai_proxy_router" and acts[2]["ai_model"] == "auto-ai"
     finally:
         await sup.stop()
         await mem.close()

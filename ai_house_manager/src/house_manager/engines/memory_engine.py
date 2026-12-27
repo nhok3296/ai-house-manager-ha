@@ -77,7 +77,10 @@ class MemoryEngine:
                 after_state TEXT,
                 error TEXT,
                 data_json TEXT,
-                reason TEXT
+                reason TEXT,
+                ai_provider TEXT,
+                ai_model TEXT,
+                ai_used_fallback INTEGER
             );
             CREATE TABLE IF NOT EXISTS user_overrides (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -107,6 +110,15 @@ class MemoryEngine:
             migrated = True
         if "reason" not in cols:
             await self._conn.execute("ALTER TABLE action_results ADD COLUMN reason TEXT")
+            migrated = True
+        if "ai_provider" not in cols:
+            await self._conn.execute("ALTER TABLE action_results ADD COLUMN ai_provider TEXT")
+            migrated = True
+        if "ai_model" not in cols:
+            await self._conn.execute("ALTER TABLE action_results ADD COLUMN ai_model TEXT")
+            migrated = True
+        if "ai_used_fallback" not in cols:
+            await self._conn.execute("ALTER TABLE action_results ADD COLUMN ai_used_fallback INTEGER")
             migrated = True
         if migrated:
             await self._conn.commit()
@@ -163,12 +175,15 @@ class MemoryEngine:
                 if isinstance(raw_data, dict) and raw_data
                 else None
             )
+            used_fb_raw = rec.get("ai_used_fallback")
+            used_fb_val = None if used_fb_raw is None else (1 if bool(used_fb_raw) else 0)
             await self._conn.execute(
                 """
                 INSERT INTO action_results (
                     ts, manager, entity_id, service, allowed, executed, verified,
-                    policy_reason, before_state, after_state, error, data_json, reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    policy_reason, before_state, after_state, error, data_json, reason,
+                    ai_provider, ai_model, ai_used_fallback
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec.get("timestamp", time.time()),
@@ -184,6 +199,9 @@ class MemoryEngine:
                     rec.get("error"),
                     data_json,
                     str(rec.get("reason") or "") or None,
+                    str(rec.get("ai_provider") or "") or None,
+                    str(rec.get("ai_model") or "") or None,
+                    used_fb_val,
                 ),
             )
             await self._conn.commit()
@@ -282,6 +300,24 @@ class MemoryEngine:
                 raw_exec = plan_obj.get("execution") or []
                 if isinstance(raw_exec, list):
                     execution_parsed = [e for e in raw_exec if isinstance(e, dict)]
+                vis_obj = plan_obj.get("vision") if isinstance(plan_obj.get("vision"), dict) else {}
+                prov = str(plan_obj.get("provider_used") or vis_obj.get("provider_used") or "").strip()
+                mod = str(plan_obj.get("model_used") or vis_obj.get("model_used") or "").strip()
+                if "used_fallback" in plan_obj and plan_obj.get("used_fallback") is not None:
+                    ufb: bool | None = bool(plan_obj.get("used_fallback"))
+                elif "used_fallback" in vis_obj and vis_obj.get("used_fallback") is not None:
+                    ufb = bool(vis_obj.get("used_fallback"))
+                elif prov:
+                    ufb = False
+                else:
+                    ufb = None
+                item["ai_provider"] = prov
+                item["ai_model"] = mod
+                item["ai_used_fallback"] = ufb
+            else:
+                item["ai_provider"] = ""
+                item["ai_model"] = ""
+                item["ai_used_fallback"] = None
             item["actions"] = actions_parsed
             item["execution"] = execution_parsed
             out.append(item)
@@ -308,6 +344,10 @@ class MemoryEngine:
                     pass
             item["data"] = parsed_data
             item["reason"] = str(item.get("reason") or "")
+            item["ai_provider"] = str(item.get("ai_provider") or "")
+            item["ai_model"] = str(item.get("ai_model") or "")
+            raw_fb = item.get("ai_used_fallback")
+            item["ai_used_fallback"] = None if raw_fb is None else bool(raw_fb)
             out.append(item)
         return out
 

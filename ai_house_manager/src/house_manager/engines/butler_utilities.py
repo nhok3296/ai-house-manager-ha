@@ -1772,7 +1772,9 @@ class ButlerUtilitiesEngine:
             "has_person": bool(res.get("has_person")),
             "confidence": float(res.get("confidence", 0.0)),
             "description": str(res.get("description") or ""),
+            "provider_used": str(res.get("provider_used") or ""),
             "model_used": str(res.get("model_used") or ""),
+            "used_fallback": res.get("used_fallback"),
         }
         return res
 
@@ -1800,6 +1802,7 @@ class ButlerUtilitiesEngine:
                     now_dt=datetime.datetime.now(),
                     mins=0,
                     vision_desc=(vision or {}).get("description", ""),
+                    vision_meta=vision,
                 )
         return {
             "zone_id": zone_id,
@@ -1820,6 +1823,7 @@ class ButlerUtilitiesEngine:
         now_dt: datetime.datetime | None,
         mins: int,
         vision_desc: str = "",
+        vision_meta: dict[str, Any] | None = None,
     ) -> list[str]:
         actions: list[ProposedAction] = []
         reason_txt = (
@@ -1844,11 +1848,26 @@ class ButlerUtilitiesEngine:
         if not actions:
             return []
 
+        vm = vision_meta if isinstance(vision_meta, dict) and vision_meta.get("provider_used") else None
+        ai_meta = (
+            {
+                "provider": str(vm.get("provider_used") or ""),
+                "model": str(vm.get("model_used") or ""),
+                "used_fallback": bool(vm.get("used_fallback", False)),
+            }
+            if vm
+            else None
+        )
+
         turned_off: list[str] = []
         exec_dicts: list[dict[str, Any]] = []
         if self._sup.current_mode in ("stage2_basic", "full_auto"):
             for i in range(0, len(actions), 5):
-                exec_res = await self._sup.action_gateway.execute_plan(actions[i : i + 5], mode=self._sup.current_mode)
+                exec_res = await self._sup.action_gateway.execute_plan(
+                    actions[i : i + 5],
+                    mode=self._sup.current_mode,
+                    ai_meta=ai_meta,
+                )
                 exec_dicts.extend(r.to_dict() for r in exec_res)
                 turned_off.extend(r.entity_id for r in exec_res if r.allowed and r.executed and r.entity_id)
 
@@ -1862,6 +1881,9 @@ class ButlerUtilitiesEngine:
                     + f" → tắt {len(turned_off) or len(actions)} thiết bị.",
                     "risk_level": "low",
                     "no_action_needed": False,
+                    "provider_used": ai_meta["provider"] if ai_meta else "",
+                    "model_used": ai_meta["model"] if ai_meta else "",
+                    "used_fallback": ai_meta["used_fallback"] if ai_meta else None,
                     "actions": [
                         {
                             "domain": a.domain,
@@ -1960,8 +1982,10 @@ class ButlerUtilitiesEngine:
                 continue
 
             vision_desc = ""
+            vision_res: dict[str, Any] | None = None
             if vision_enabled:
                 vis = await self._verify_zone_with_camera_vision(zone)
+                vision_res = vis
                 if vis.get("verified"):
                     if vis.get("has_person"):
                         # Camera sees someone sitting/standing still -> DO NOT turn off; wait recheck_sec before checking again
@@ -1988,6 +2012,7 @@ class ButlerUtilitiesEngine:
                 now_dt=now_dt,
                 mins=mins,
                 vision_desc=vision_desc,
+                vision_meta=vision_res,
             )
             results_by_zone[zid] = turned_off or active_eids
 

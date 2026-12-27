@@ -33,6 +33,9 @@ class ActionExecutionResult:
     timestamp: float
     data: dict[str, Any] = field(default_factory=dict)
     reason: str = ""
+    ai_provider: str = ""
+    ai_model: str = ""
+    ai_used_fallback: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +51,9 @@ class ActionExecutionResult:
             "timestamp": self.timestamp,
             "data": dict(self.data or {}),
             "reason": self.reason,
+            "ai_provider": self.ai_provider,
+            "ai_model": self.ai_model,
+            "ai_used_fallback": self.ai_used_fallback,
         }
 
 
@@ -168,6 +174,7 @@ class ActionGateway:
         actions: list[ProposedAction],
         mode: str,
         context_overrides: dict[str, Any] | None = None,
+        ai_meta: dict[str, Any] | None = None,
     ) -> list[ActionExecutionResult]:
         snapshot = self._context.build_snapshot()
         all_states = self._context.get_all_states()
@@ -177,6 +184,14 @@ class ActionGateway:
             snapshot.update(context_overrides)
         decisions = self._policy.validate_plan(actions, mode=mode, context_snapshot=snapshot)
         results: list[ActionExecutionResult] = []
+        meta = ai_meta if isinstance(ai_meta, dict) else {}
+        ai_prov = str(meta.get("provider") or meta.get("provider_used") or "").strip()
+        ai_mod = str(meta.get("model") or meta.get("model_used") or "").strip()
+        ai_fb: bool | None = (
+            bool(meta["used_fallback"])
+            if "used_fallback" in meta and meta.get("used_fallback") is not None
+            else (False if ai_prov else None)
+        )
 
         for decision in decisions:
             action = decision.action
@@ -203,12 +218,18 @@ class ActionGateway:
                     timestamp=time.time(),
                     data=dict(action.data or {}),
                     reason=action.reason,
+                    ai_provider=ai_prov,
+                    ai_model=ai_mod,
+                    ai_used_fallback=ai_fb,
                 )
                 await self._record_result(action, res)
                 results.append(res)
                 continue
 
             res = await self._execute_single(action, before_state, decision.reason, before_obj=before_obj)
+            res.ai_provider = ai_prov
+            res.ai_model = ai_mod
+            res.ai_used_fallback = ai_fb
             await self._record_result(action, res)
             results.append(res)
 

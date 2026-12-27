@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.1 — Hiển thị nguồn AI Chính / Dự phòng trên cả bảng Quyết định & Lệnh thực thi
+- **Cột `Nguồn AI` mới trong cả 2 bảng Lịch sử** (`Quyết định gần đây của Quản gia` & `Nhật ký Thực thi & Kiểm duyệt Policy`):
+  - Hiển thị rõ huy hiệu **`AI Chính`** (xanh lá) hay **`AI Dự phòng`** (vàng cam) kèm đúng tên nhà cung cấp & model đã chạy (ví dụ `ai_proxy_router / auto-ai`, `9router / kr/claude-haiku-4.5`, hoặc `ollama / qwen2.5:7b`), phân biệt rõ với **`Quy tắc`** (tiện ích tự động không dùng LLM) và **`Thủ công`**.
+  - Lưu bền `ai_provider`, `ai_model`, `ai_used_fallback` trong SQLite `action_results` (tự động migrate bảng cũ an toàn) và tự ghép ngược từ `decisions` cho cả các bản ghi lịch sử cũ đã lưu trước đó.
+  - Ghi đầy đủ nguồn AI Chính/Dự phòng cho cả 4 Manager, **Chat Quản gia**, **AI Vision an ninh** và **Camera khu vực trống**.
+
 ## 2.6.0 — Tự tắt đèn & quạt khu vực trống bằng Camera (AI Vision xác minh 2 lớp)
 - **Tiện ích mới `camera_occupancy_auto_off` (đa nhà, tùy chỉnh từng khu vực)**:
   - Tự động theo dõi các khu vực chung có camera (như **Phòng khách**, **Sân xe** — tự nhận diện thông minh từ `house_profile.rooms` & `camera_map`, đồng thời cho phép tự thêm/sửa/xóa/bật-tắt từng khu vực ngay trên giao diện **Tiện ích**).

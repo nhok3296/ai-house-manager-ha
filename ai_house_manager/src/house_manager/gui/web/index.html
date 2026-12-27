@@ -1968,14 +1968,15 @@
             <div class="table-wrap">
               <table class="audit-table">
                 <colgroup>
-                  <col style="width:128px;" />
-                  <col style="width:112px;" />
-                  <col style="width:92px;" />
-                  <col style="width:108px;" />
+                  <col style="width:118px;" />
+                  <col style="width:104px;" />
+                  <col style="width:134px;" />
+                  <col style="width:76px;" />
+                  <col style="width:98px;" />
                   <col />
                 </colgroup>
                 <thead>
-                  <tr><th>Thời gian</th><th>Bộ phận</th><th>Mức rủi ro</th><th>Hành động</th><th>Nhận định &amp; Chi tiết lệnh</th></tr>
+                  <tr><th>Thời gian</th><th>Bộ phận</th><th>Nguồn AI</th><th>Rủi ro</th><th>Hành động</th><th>Nhận định &amp; Chi tiết lệnh</th></tr>
                 </thead>
                 <tbody id="tbl-decisions"></tbody>
               </table>
@@ -1993,15 +1994,16 @@
             <div class="table-wrap">
               <table class="audit-table">
                 <colgroup>
-                  <col style="width:128px;" />
-                  <col style="width:16%;" />
-                  <col style="width:19%;" />
-                  <col style="width:76px;" />
-                  <col style="width:84px;" />
+                  <col style="width:118px;" />
+                  <col style="width:15%;" />
+                  <col style="width:17%;" />
+                  <col style="width:132px;" />
+                  <col style="width:68px;" />
+                  <col style="width:74px;" />
                   <col />
                 </colgroup>
                 <thead>
-                  <tr><th>Thời gian</th><th>Thiết bị</th><th>Lệnh</th><th>Policy</th><th>Xác minh</th><th>Trạng thái / Lý do</th></tr>
+                  <tr><th>Thời gian</th><th>Thiết bị</th><th>Lệnh</th><th>Nguồn AI</th><th>Policy</th><th>Xác minh</th><th>Trạng thái / Lý do</th></tr>
                 </thead>
                 <tbody id="tbl-actions"></tbody>
               </table>
@@ -3719,6 +3721,14 @@
         renderRooms(ctx);
 
         // Audit tables (with data-label attributes for responsive mobile card view!)
+        const renderAiSourceCell = (item) => {
+          const tier = item.ai_tier || (item.ai_used_fallback === true ? 'backup' : item.ai_provider ? 'primary' : 'rule');
+          const lbl = item.ai_tier_label || (tier === 'backup' ? 'AI Dự phòng' : tier === 'primary' ? 'AI Chính' : tier === 'manual' ? 'Thủ công' : 'Quy tắc');
+          const cls = tier === 'backup' ? 'badge-amber' : tier === 'primary' ? 'badge-green' : tier === 'manual' ? 'badge-sky' : 'badge-muted';
+          const detail = [item.ai_provider, item.ai_model].filter(Boolean).join(' / ');
+          return `<div><span class="badge ${cls}">${esc(lbl)}</span>${detail ? `<div class="mono" style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">${esc(detail)}</div>` : ''}</div>`;
+        };
+
         const decs = decRes.decisions || [];
         $('audit-dec-count').textContent = `${decs.length} mục`;
         $('tbl-decisions').innerHTML = decs.map(d => {
@@ -3779,11 +3789,12 @@
           return `<tr>
             <td data-label="Thời gian" class="mono" style="white-space:nowrap; color:var(--text-secondary);">${fmtTime(d.ts)}</td>
             <td data-label="Bộ phận"><span class="badge badge-sky">${esc(MANAGER_LABELS[d.manager] || d.manager)}</span></td>
+            <td data-label="Nguồn AI">${renderAiSourceCell(d)}</td>
             <td data-label="Rủi ro"><span class="badge ${rc}">${esc(d.risk_level || 'low')}</span></td>
             <td data-label="Hành động">${actBadge}</td>
             <td data-label="Nhận định" style="color:var(--text-primary);"><div>${esc(d.summary)}</div>${cmdHtml}</td>
           </tr>`;
-        }).join('') || '<tr><td colspan="5" style="color:var(--text-muted);">Chưa có quyết định nào.</td></tr>';
+        }).join('') || '<tr><td colspan="6" style="color:var(--text-muted);">Chưa có quyết định nào.</td></tr>';
 
         const acts = actRes.actions || [];
         $('audit-act-count').textContent = `${acts.length} mục`;
@@ -3805,11 +3816,12 @@
             <td data-label="Thời gian" class="mono" style="white-space:nowrap; color:var(--text-secondary);">${fmtTime(a.ts)}</td>
             <td data-label="Thiết bị"><strong>${esc(devName)}</strong>${a.entity_id ? `<div class="mono" style="font-size:10.5px; color:var(--text-muted);">${esc(a.entity_id)}</div>` : ''}</td>
             <td data-label="Lệnh"><div style="color:var(--accent-sky); font-weight:600;">${esc(lbl)}</div><div class="mono" style="font-size:10.5px; color:var(--text-muted);">${esc(a.service)}</div></td>
+            <td data-label="Nguồn AI">${renderAiSourceCell(a)}</td>
             <td data-label="Policy">${a.allowed ? '<span class="badge badge-green">OK</span>' : '<span class="badge badge-amber">CHẶN</span>'}</td>
             <td data-label="Xác minh">${a.verified ? '<span class="badge badge-green">Khớp</span>' : '<span class="badge badge-muted">-</span>'}</td>
             <td data-label="Trạng thái" style="color:var(--text-secondary);">${trans ? trans + (detailParts.length ? ' • ' : '') : ''}${esc(detailParts.join(' • '))}</td>
           </tr>`;
-        }).join('') || '<tr><td colspan="6" style="color:var(--text-muted);">Chưa có hành động nào.</td></tr>';
+        }).join('') || '<tr><td colspan="7" style="color:var(--text-muted);">Chưa có hành động nào.</td></tr>';
       } catch (e) {
         $('sidebar-dot').className = 'pulse-dot err';
         const mDot = $('mobile-dot');
