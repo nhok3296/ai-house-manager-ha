@@ -132,7 +132,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="AI House Manager",
-        version=str(config.settings.get("app", {}).get("version", "2.4.2")),
+        version=str(config.settings.get("app", {}).get("version", "2.5.0")),
         lifespan=lifespan,
     )
     app.include_router(router)

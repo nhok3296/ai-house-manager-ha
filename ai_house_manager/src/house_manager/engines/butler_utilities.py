@@ -57,6 +57,7 @@ ALL_UTILITY_KEYS: tuple[str, ...] = (
     "solar_surplus",
     "google_home_tts",
     "zalo_mirror_tts",
+    "nap_quiet_tts",
 )
 
 
@@ -612,12 +613,40 @@ class ButlerUtilitiesEngine:
         return None
 
     # --- TTS helper ---
+    def get_nap_quiet_window(self) -> tuple[str, str]:
+        nap_cfg = self._cfg.get("nap_quiet_tts") or {}
+        tts_cfg = self._cfg.get("google_home_tts") or {}
+        start_s = str(nap_cfg.get("start_time") or tts_cfg.get("nap_start_time") or "12:00").strip()
+        end_s = str(nap_cfg.get("end_time") or tts_cfg.get("nap_end_time") or "14:00").strip()
+        return start_s, end_s
+
+    def is_nap_quiet_active(self, now_dt: datetime.datetime | None = None) -> bool:
+        """Return True during configured midday nap quiet hours (suppresses speaker TTS, keeps Zalo)."""
+        if not self.is_enabled("nap_quiet_tts", True):
+            return False
+        now_dt = now_dt or datetime.datetime.now()
+        start_s, end_s = self.get_nap_quiet_window()
+        sh, sm = self._parse_hhmm(start_s, (12, 0))
+        eh, em = self._parse_hhmm(end_s, (14, 0))
+        start_m = sh * 60 + sm
+        end_m = eh * 60 + em
+        cur = now_dt.hour * 60 + now_dt.minute
+        if start_m < end_m:
+            return start_m <= cur < end_m
+        if start_m > end_m:
+            return cur >= start_m or cur < end_m
+        return False
+
     def _in_tts_quiet_allowed_hours(self, now_dt: datetime.datetime) -> bool:
         tts_cfg = self._cfg.get("google_home_tts") or {}
         start_h, start_m = self._parse_hhmm(tts_cfg.get("start_time"), (6, 15))
         end_h, end_m = self._parse_hhmm(tts_cfg.get("end_time"), (22, 30))
         cur = now_dt.hour * 60 + now_dt.minute
-        return (start_h * 60 + start_m) <= cur <= (end_h * 60 + end_m)
+        if not ((start_h * 60 + start_m) <= cur <= (end_h * 60 + end_m)):
+            return False
+        if self.is_nap_quiet_active(now_dt):
+            return False
+        return True
 
     async def speak_google_home(
         self,
@@ -1032,13 +1061,22 @@ class ButlerUtilitiesEngine:
             voice = getattr(self._sup, "voice_engine", None)
             default_tts = "Chú ý, nhà vừa mất điện lưới và đang chạy bằng pin lưu trữ. Mọi người vui lòng giảm bớt thiết bị công suất lớn để bảo vệ hệ thống điện ạ."
             tts_msg = voice.pick_local_variant("offgrid_alert_tts", default_tts) if voice else default_tts
-            await self.speak_google_home(
+            spoken = await self.speak_google_home(
                 tts_msg,
                 now_dt=now_dt,
                 priority=True,
                 scenario="offgrid_alert",
                 required_substrings=["mất điện lưới"],
             )
+            if not spoken and self.is_nap_quiet_active(now_dt) and self._sup.notifier is not None:
+                await self._sup.notifier.send(
+                    title="⚡ Cảnh báo mất điện lưới (giờ ngủ trưa — chỉ gửi Zalo)",
+                    message=default_tts,
+                    scenario="offgrid_alert",
+                    required_substrings=["mất điện lưới"],
+                    mirror_tts=False,
+                    now_dt=now_dt,
+                )
             return True
         return False
 
@@ -2066,12 +2104,25 @@ class ButlerUtilitiesEngine:
                 or str((self._sup.context_engine.get_state(person_eid) or {}).get("state", "unknown")).lower() == "home"
             )
             if person_home:
-                await self.speak_google_home(
+                spoken = await self.speak_google_home(
                     tts_msg,
                     now_dt=now_dt,
                     scenario="medicine",
                 )
-                fired.append("medicine_tts")
+                if spoken:
+                    fired.append("medicine_tts")
+                elif self.is_nap_quiet_active(now_dt) and self._sup.notifier is not None:
+                    await self._sup.notifier.send(
+                        title=f"{zalo_title} (giờ ngủ trưa)",
+                        message=zalo_msg,
+                        scenario="medicine",
+                        required_substrings=["uống thuốc"] if "uống thuốc" in zalo_msg.lower() else None,
+                        mirror_tts=False,
+                        now_dt=now_dt,
+                    )
+                    fired.append("medicine_zalo")
+                else:
+                    fired.append("medicine_tts")
             else:
                 if self._sup.notifier is not None:
                     await self._sup.notifier.send(
@@ -2521,6 +2572,16 @@ class ButlerUtilitiesEngine:
                 skip_if_playing=not force_tts,
                 scenario=f"{scenario}_tts",
             )
+            # During midday nap quiet hours, downgrade TTS-only reminders to Zalo so nothing is silently lost
+            if channel == "tts" and not tts_sent and not force_tts and self.is_nap_quiet_active(now_dt):
+                if self._sup.notifier is not None:
+                    zalo_sent = await self._sup.notifier.send(
+                        title=f"{title} (giờ ngủ trưa)",
+                        message=message,
+                        scenario=scenario,
+                        mirror_tts=False,
+                        now_dt=now_dt,
+                    )
         return {"zalo": zalo_sent, "tts": tts_sent}
 
     async def _execute_custom_item(
@@ -2868,6 +2929,15 @@ class ButlerUtilitiesEngine:
                 "schedule": "Tự động theo khung giờ loa",
                 "editable": {},
             },
+            "nap_quiet_tts": {
+                "applicable": has_tts,
+                "hint": "Cần cấu hình TTS & Loa trong Thiết lập Nhà",
+                "schedule": f"Yên tĩnh loa {self.get_nap_quiet_window()[0]}–{self.get_nap_quiet_window()[1]} (chỉ Zalo)",
+                "editable": {
+                    "start_time": self.get_nap_quiet_window()[0],
+                    "end_time": self.get_nap_quiet_window()[1],
+                },
+            },
         }
 
     # --- Dashboard live status ---
@@ -2963,4 +3033,10 @@ class ButlerUtilitiesEngine:
             "daily_briefing_time": str((self._cfg.get("daily_briefing") or {}).get("time", "21:30")),
             "bedtime_check_time": str((self._cfg.get("fridge_and_doors") or {}).get("bedtime_check_time", "22:30")),
             "tts_speaker": str((self._cfg.get("google_home_tts") or {}).get("speaker_entity", "")),
+            "nap_quiet_active": self.is_nap_quiet_active(),
+            "nap_quiet_window": {
+                "enabled": self.is_enabled("nap_quiet_tts", True),
+                "start_time": self.get_nap_quiet_window()[0],
+                "end_time": self.get_nap_quiet_window()[1],
+            },
         }

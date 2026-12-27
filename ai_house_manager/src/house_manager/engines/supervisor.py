@@ -635,27 +635,15 @@ class Supervisor:
         )
         should_alert = res.should_alert(min_confidence=min_conf)
 
-        await self.memory_engine.log_decision(
-            {
-                "manager": "security_vision",
-                "summary": (
-                    f"[{area_name}] {'KHẢ NGHI' if should_alert else 'Bình thường/Chặn báo giả'} "
-                    f"(người={res.has_real_person}, khả_nghi={res.suspicious}, conf={res.confidence:.2f}): "
-                    f"{res.activity or res.reason}"
-                ),
-                "risk_level": "high" if should_alert else "low",
-                "no_action_needed": not should_alert,
-                "vision": res.to_dict(),
-            }
-        )
-
         actions_executed: list[dict[str, Any]] = []
+        vision_actions_log: list[dict[str, Any]] = []
         zalo_sent = False
         if should_alert and trigger_alert:
             self._last_camera_alert_ts[camera_key] = time.time()
             # Turn on deterrent light ONLY at night and auto-off after 5 minutes
             deterrent_turned_on = False
             if is_night and deterrent_light and self._runtime_mode in ("stage2_basic", "full_auto"):
+                det_reason = f"Bật đèn răn đe khu vực {area_name.lower()} (tự tắt sau 5 phút)"
                 exec_res = await self.action_gateway.execute_plan(
                     [
                         ProposedAction(
@@ -670,6 +658,16 @@ class Supervisor:
                     mode=self._runtime_mode,
                 )
                 actions_executed = [r.to_dict() for r in exec_res]
+                vision_actions_log.append(
+                    {
+                        "domain": "light",
+                        "service": "light.turn_on",
+                        "entity_id": deterrent_light,
+                        "data": {},
+                        "reason": det_reason,
+                        "expected_state": "on",
+                    }
+                )
                 auto_off_sec = float(
                     self.config.settings.get("supervisor", {}).get("security_deterrent_auto_off_sec", 300)
                 )
@@ -699,6 +697,32 @@ class Supervisor:
                     existing_photo_path=captured_photo_path,
                     camera_label=area_name,
                 )
+                vision_actions_log.append(
+                    {
+                        "domain": "zalo_bot",
+                        "service": "zalo_bot.send_photo",
+                        "entity_id": cam_entity,
+                        "data": {"title": f"Cảnh báo an ninh — {area_name}"},
+                        "reason": f"Gửi ảnh chụp camera {area_name} qua Zalo",
+                        "expected_state": None,
+                    }
+                )
+                actions_executed.append(
+                    {
+                        "allowed": True,
+                        "executed": bool(zalo_sent),
+                        "verified": bool(zalo_sent),
+                        "policy_reason": "Cảnh báo an ninh AI Vision",
+                        "error": None if zalo_sent else "Không gửi được ảnh Zalo",
+                        "entity_id": cam_entity,
+                        "service": "zalo_bot.send_photo",
+                        "before_state": None,
+                        "after_state": None,
+                        "timestamp": time.time(),
+                        "data": {"title": f"Cảnh báo an ninh — {area_name}"},
+                        "reason": f"Gửi ảnh chụp camera {area_name} qua Zalo",
+                    }
+                )
         else:
             logger.info(
                 "Security Vision [%s]: alert suppressed (verified=%s, person=%s, suspicious=%s, conf=%.2f) | %s",
@@ -709,6 +733,22 @@ class Supervisor:
                 res.confidence,
                 res.reason,
             )
+
+        await self.memory_engine.log_decision(
+            {
+                "manager": "security_vision",
+                "summary": (
+                    f"[{area_name}] {'KHẢ NGHI' if should_alert else 'Bình thường/Chặn báo giả'} "
+                    f"(người={res.has_real_person}, khả_nghi={res.suspicious}, conf={res.confidence:.2f}): "
+                    f"{res.activity or res.reason}"
+                ),
+                "risk_level": "high" if should_alert else "low",
+                "no_action_needed": not should_alert,
+                "actions": vision_actions_log,
+                "execution": actions_executed,
+                "vision": res.to_dict(),
+            }
+        )
 
         return {
             "camera_key": camera_key,
@@ -865,7 +905,9 @@ class Supervisor:
         recent_events = self.event_engine.get_recent_events(limit=30)
         plan = await manager.evaluate(self.ai_brain, snapshot, recent_events)
         plan_dict = plan.to_dict()
-        await self.memory_engine.log_decision(plan_dict)
+        # Keep no_action_needed consistent with actual action list so Audit UI never shows "Có lệnh" with 0 commands
+        if not plan.actions:
+            plan_dict["no_action_needed"] = True
 
         # Log quietly when primary (e.g. 9router) fails over to backup (ollama); never spam Zalo/TTS
         now_fb = self.ai_brain.using_fallback
@@ -880,6 +922,7 @@ class Supervisor:
             self._was_using_fallback = False
 
         if plan.error:
+            await self.memory_engine.log_decision(plan_dict)
             err_msg = f"AI lỗi ở {manager_name}: {plan.error}"
             await self.memory_engine.log_anomaly("ai_brain", "medium", err_msg)
             err_l = str(plan.error).lower()
@@ -899,6 +942,7 @@ class Supervisor:
             )
 
         if plan.no_action_needed or not plan.actions:
+            await self.memory_engine.log_decision(plan_dict)
             return {"plan": plan_dict, "execution": []}
 
         # In readonly mode, PolicyEngine still logs/blocks any action; Gateway will not execute
@@ -910,6 +954,9 @@ class Supervisor:
                 "fan_user_override_protected": snapshot["fan_user_override_protected"],
             },
         )
+        exec_dicts = [r.to_dict() for r in results]
+        plan_dict["execution"] = exec_dicts
+        await self.memory_engine.log_decision(plan_dict)
         # Schedule auto-off for deterrent lights turned ON from off -> on by security_manager
         if manager_name == "security_manager":
             auto_off_sec = float(
@@ -928,7 +975,7 @@ class Supervisor:
                     self._schedule_security_light_auto_off(res.entity_id, delay_sec=auto_off_sec)
         return {
             "plan": plan_dict,
-            "execution": [r.to_dict() for r in results],
+            "execution": exec_dicts,
         }
 
     async def chat_with_butler(
@@ -1038,7 +1085,18 @@ class Supervisor:
                     "summary": f"Chat: {msg_clean[:80]} → {reply[:120]}",
                     "risk_level": "low",
                     "no_action_needed": False,
-                    "actions": [a.entity_id for a in actions],
+                    "actions": [
+                        {
+                            "domain": a.domain,
+                            "service": a.full_service,
+                            "entity_id": a.entity_id,
+                            "data": dict(a.data or {}),
+                            "reason": a.reason,
+                            "expected_state": a.expected_state,
+                        }
+                        for a in actions
+                    ],
+                    "execution": exec_dicts,
                 }
             )
 

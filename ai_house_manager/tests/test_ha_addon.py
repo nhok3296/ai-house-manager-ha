@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.4.2"
+    assert addon_cfg["version"] == "2.5.0"
     assert "ai_proxy_base_url" in addon_cfg["options"]
     assert "ai_proxy_api_key" in addon_cfg["options"]
     assert "ai_proxy_model" in addon_cfg["options"]
@@ -2083,6 +2083,251 @@ async def test_v242_full_audit_9router_pool_cooldown_and_env_sec_guards(tmp_path
         assert sup._should_skip_routine_llm_call("security_manager", snap_off) is True
         snap_night = {**snap_off, "local_hour": 23}
         assert sup._should_skip_routine_llm_call("security_manager", snap_night) is False
+    finally:
+        await sup.stop()
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_v250_audit_history_details_and_nap_quiet_hours(tmp_path: Path, monkeypatch) -> None:
+    import datetime
+    import aiosqlite
+    from types import SimpleNamespace
+    from house_manager.api.routes import get_actions, get_decisions, update_builtin_utility_config, BuiltinUtilityConfigRequest
+    from house_manager.engines.policy_engine import ProposedAction
+
+    cfg_dir = tmp_path / "cfg_v250"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+
+    # 1. Verify safe SQLite migration when an older DB lacks data_json & reason columns
+    db_path = tmp_path / "legacy_v250.db"
+    async with aiosqlite.connect(str(db_path)) as raw_conn:
+        await raw_conn.executescript(
+            """
+            CREATE TABLE action_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                manager TEXT,
+                entity_id TEXT,
+                service TEXT NOT NULL,
+                allowed INTEGER NOT NULL,
+                executed INTEGER NOT NULL,
+                verified INTEGER NOT NULL,
+                policy_reason TEXT NOT NULL,
+                before_state TEXT,
+                after_state TEXT,
+                error TEXT
+            );
+            """
+        )
+        await raw_conn.commit()
+
+    cfg = AppConfig(base_dir=tmp_path)
+    cfg.house_profile["house"]["members"] = {"person.nguyen": "Nguyễn"}
+    cfg.house_profile["house"]["friendly_names"] = {
+        "climate.gssmartac_cdb4": "Điều hòa phòng Nguyễn",
+        "light.den_downlight_bep": "Đèn trần bếp",
+    }
+    cfg.settings["butler_utilities"]["google_home_tts"] = {
+        "enabled": True,
+        "tts_entity": "tts.google_vi_com_vn",
+        "speaker_entity": "media_player.google_home",
+        "start_time": "06:15",
+        "end_time": "22:30",
+    }
+    cfg.settings["butler_utilities"]["zalo_mirror_tts"] = {"enabled": True, "mirror_cooldown_sec": 0}
+    cfg.settings["butler_utilities"]["nap_quiet_tts"] = {
+        "enabled": True,
+        "start_time": "12:00",
+        "end_time": "14:00",
+    }
+
+    class _V250HA:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+            self.ac_temp = 26.0
+
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            payload = dict(data or {})
+            self.calls.append((domain, service, payload))
+            if domain == "climate" and service == "set_temperature" and "temperature" in payload:
+                self.ac_temp = float(payload["temperature"])
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            if entity_id == "climate.gssmartac_cdb4":
+                return {
+                    "entity_id": entity_id,
+                    "state": "cool",
+                    "attributes": {"temperature": self.ac_temp, "current_temperature": 25.0, "friendly_name": "Điều hòa phòng Nguyễn"},
+                }
+            return {"entity_id": entity_id, "state": "off", "attributes": {}}
+
+        async def close(self) -> None:
+            pass
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self) -> None:
+            pass
+
+    ha = _V250HA()
+    ctx = ContextEngine(house_profile=cfg.house_profile)
+    ctx.load_all_states(
+        [
+            {"entity_id": "person.nguyen", "state": "home", "attributes": {"friendly_name": "Nguyễn"}},
+            {"entity_id": "media_player.google_home", "state": "idle", "attributes": {}},
+            {
+                "entity_id": "climate.gssmartac_cdb4",
+                "state": "cool",
+                "attributes": {"temperature": 26.0, "current_temperature": 25.0, "friendly_name": "Điều hòa phòng Nguyễn"},
+            },
+            {"entity_id": "light.den_downlight_bep", "state": "on", "attributes": {"friendly_name": "Đèn trần bếp"}},
+        ]
+    )
+    pe = PolicyEngine(cfg.policies)
+    gw = ActionGateway(ha, pe, ctx, verify_timeout_sec=1.0, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
+    mem = MemoryEngine(db_path)
+    await mem.initialize()
+    notifier = ZaloNotifier(ha, enabled=True, dedup_sec=0.0)  # type: ignore[arg-type]
+    notifier.attach_context(ctx)
+    gw.attach_memory(mem)
+    gw.attach_notifier(notifier)
+    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem, notifier=notifier)  # type: ignore[arg-type]
+    sup.set_mode("full_auto")
+    fake_req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(supervisor=sup)))
+
+    try:
+        # 2. Execute action + log legacy decision (without embedded execution) -> verify /decisions & /actions API
+        act = ProposedAction(
+            domain="climate",
+            service="set_temperature",
+            entity_id="climate.gssmartac_cdb4",
+            data={"temperature": 27},
+            reason="Phòng đang mát nên tăng nhẹ điều hòa lên 27°C cho dễ chịu",
+            manager="home_manager",
+        )
+        res = await gw.execute_plan([act], mode="full_auto")
+        assert len(res) == 1 and res[0].verified is True
+        await mem.log_decision(
+            {
+                "manager": "home_manager",
+                "summary": "Phòng đang mát nên em tăng nhẹ điều hòa cho dễ chịu ạ",
+                "risk_level": "low",
+                "no_action_needed": False,
+                "actions": [
+                    {
+                        "domain": "climate",
+                        "service": "set_temperature",
+                        "entity_id": "climate.gssmartac_cdb4",
+                        "data": {"temperature": 27},
+                        "reason": "Tăng nhẹ nhiệt độ lên 27°C",
+                    }
+                ],
+            }
+        )
+
+        dec_payload = await get_decisions(fake_req, limit=10)  # type: ignore[arg-type]
+        decs = dec_payload["decisions"]
+        assert len(decs) >= 1
+        top_actions = decs[0]["actions"]
+        assert len(top_actions) == 1
+        assert top_actions[0]["device_name"] == "Điều hòa phòng Nguyễn"
+        assert "27°C" in top_actions[0]["action_label"]
+        assert top_actions[0]["allowed"] is True and top_actions[0]["verified"] is True
+        assert top_actions[0]["before_state"] == "26.0°C" and top_actions[0]["after_state"] == "27.0°C"
+
+        act_payload = await get_actions(fake_req, limit=10)  # type: ignore[arg-type]
+        top_act = act_payload["actions"][0]
+        assert top_act["device_name"] == "Điều hòa phòng Nguyễn"
+        assert "27°C" in top_act["action_label"]
+        assert top_act["data"] == {"temperature": 27}
+        assert "27°C" in top_act["reason"]
+
+        # 3. Nap quiet hours (12:00–14:00): silence Google Home speaker, keep Zalo!
+        dt_before_nap = datetime.datetime(2026, 12, 27, 11, 59)
+        dt_nap_start = datetime.datetime(2026, 12, 27, 12, 0)
+        dt_nap_mid = datetime.datetime(2026, 12, 27, 13, 15)
+        dt_nap_end = datetime.datetime(2026, 12, 27, 14, 0)
+
+        assert sup.utilities.is_nap_quiet_active(dt_before_nap) is False
+        assert sup.utilities.is_nap_quiet_active(dt_nap_start) is True
+        assert sup.utilities.is_nap_quiet_active(dt_nap_mid) is True
+        assert sup.utilities.is_nap_quiet_active(dt_nap_end) is False
+
+        # At 12:00 (nap start): Zalo sends normally, speaker mirror does NOT speak!
+        ha.calls.clear()
+        await notifier.send(
+            title="🪟 Quản gia báo cáo",
+            message="Dạ em vừa đóng Rèm phòng Nguyễn rồi ạ.",
+            scenario="action_cover_close_cover",
+            now_dt=dt_nap_start,
+        )
+        assert len([c for c in ha.calls if c[0] == "zalo_bot"]) == 1
+        assert len([c for c in ha.calls if c[0] == "tts"]) == 0
+
+        # At 13:15 (mid-nap): direct speak_google_home suppressed, manual force=True still works
+        ha.calls.clear()
+        assert await sup.utilities.speak_google_home("Cửa tủ lạnh đang mở!", now_dt=dt_nap_mid) is False
+        assert len([c for c in ha.calls if c[0] == "tts"]) == 0
+        assert await sup.utilities.speak_google_home("Thử loa thủ công", force=True, now_dt=dt_nap_mid) is True
+        assert len([c for c in ha.calls if c[0] == "tts"]) == 1
+
+        # Custom TTS-only reminder during nap automatically falls back to Zalo so user isn't left blind
+        ha.calls.clear()
+        c_res = await sup.utilities._send_custom_notify(
+            channel="tts",
+            title="Nhắc uống nước",
+            message="Dạ nhớ uống nước nhé ạ!",
+            scenario="custom_nap_test",
+            now_dt=dt_nap_mid,
+        )
+        assert c_res["tts"] is False and c_res["zalo"] is True
+        assert len([c for c in ha.calls if c[0] == "tts"]) == 0
+        assert len([c for c in ha.calls if c[0] == "zalo_bot"]) == 1
+
+        # At 14:00 (nap ended): speaker resumes normally!
+        ha.calls.clear()
+        sup.utilities._last_tts_ts = 0.0
+        await notifier.send(
+            title="💧 Máy bơm nước đã bật",
+            message="Dạ máy bơm nước tầng tum vừa được bật ạ.",
+            scenario="appliance_on",
+            now_dt=dt_nap_end,
+        )
+        assert len([c for c in ha.calls if c[0] == "zalo_bot"]) == 1
+        assert len([c for c in ha.calls if c[0] == "tts"]) == 1
+
+        # Toggle nap_quiet_tts OFF -> speaks at 12:30 again
+        sup.utilities.set_feature_enabled("nap_quiet_tts", False)
+        assert sup.utilities.is_nap_quiet_active(dt_nap_mid) is False
+        ha.calls.clear()
+        sup.utilities._last_mirror_tts_ts = 0.0
+        await notifier.send(
+            title="💧 Máy bơm",
+            message="Dạ máy bơm vừa bật lúc trưa ạ.",
+            scenario="appliance_on",
+            now_dt=dt_nap_mid,
+        )
+        assert len([c for c in ha.calls if c[0] == "tts"]) == 1
+
+        # Re-enable and edit schedule via /utilities/builtin/config API -> 12:30 to 14:30
+        sup.utilities.set_feature_enabled("nap_quiet_tts", True)
+        st_after = await update_builtin_utility_config(
+            BuiltinUtilityConfigRequest(feature="nap_quiet_tts", updates={"start_time": "12:30", "end_time": "14:30"}),
+            fake_req,  # type: ignore[arg-type]
+        )
+        assert st_after["nap_quiet_window"]["start_time"] == "12:30"
+        assert st_after["nap_quiet_window"]["end_time"] == "14:30"
+        assert sup.utilities.is_nap_quiet_active(datetime.datetime(2026, 12, 27, 12, 15)) is False
+        assert sup.utilities.is_nap_quiet_active(datetime.datetime(2026, 12, 27, 14, 15)) is True
     finally:
         await sup.stop()
         await mem.close()

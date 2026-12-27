@@ -270,16 +270,184 @@ async def get_events(request: Request, limit: int = 50) -> dict[str, Any]:
     return {"events": sup.event_engine.get_recent_events(limit=max(1, min(limit, 500)))}
 
 
+def _resolve_device_name_for_api(sup: Any, entity_id: str | None) -> str:
+    if not entity_id:
+        return "Hệ thống"
+    notifier = getattr(sup, "notifier", None)
+    if notifier is not None and hasattr(notifier, "resolve_device_name"):
+        return str(notifier.resolve_device_name(entity_id))
+    hp = getattr(sup.config, "house_profile", None) or {}
+    fn_map = (hp.get("house") or {}).get("friendly_names") or {}
+    if entity_id in fn_map and fn_map[entity_id]:
+        return str(fn_map[entity_id])
+    st = sup.context_engine.get_state(entity_id)
+    if st and (st.get("attributes") or {}).get("friendly_name"):
+        return str(st["attributes"]["friendly_name"])
+    return entity_id.split(".", 1)[-1].replace("_", " ").strip().capitalize() or entity_id
+
+
+def _describe_action_vi(
+    service: str,
+    data: dict[str, Any] | None = None,
+    before_state: str | None = None,
+    after_state: str | None = None,
+) -> str:
+    """Turn a technical HA service + data payload into clear Vietnamese for the Audit History UI."""
+    srv = (service or "").strip().lower()
+    d = data if isinstance(data, dict) else {}
+    hvac_vi = {
+        "cool": "Làm lạnh",
+        "dry": "Hút ẩm",
+        "fan_only": "Quạt gió",
+        "heat": "Sưởi",
+        "heat_cool": "Tự động",
+        "off": "Tắt",
+    }
+    if srv == "climate.set_temperature":
+        temp = d.get("temperature")
+        if temp is not None:
+            try:
+                t_val = float(temp)
+                t_str = f"{t_val:g}°C"
+            except (TypeError, ValueError):
+                t_str = f"{temp}°C"
+            return f"Chỉnh nhiệt độ → {t_str}"
+        if after_state:
+            return f"Chỉnh nhiệt độ → {after_state}"
+        return "Chỉnh nhiệt độ điều hòa"
+    if srv == "climate.set_hvac_mode":
+        mode = str(d.get("hvac_mode") or after_state or "").lower()
+        return f"Đổi chế độ → {hvac_vi.get(mode, mode or 'mới')}"
+    if srv == "climate.turn_on":
+        return "Bật điều hòa"
+    if srv == "climate.turn_off":
+        return "Tắt điều hòa"
+    if srv == "fan.set_percentage":
+        pct = d.get("percentage")
+        if pct is not None:
+            return f"Chỉnh tốc độ quạt → {pct}%"
+        if after_state:
+            return f"Chỉnh tốc độ quạt → {after_state}"
+        return "Chỉnh tốc độ quạt"
+    if srv == "fan.turn_on":
+        return "Bật quạt"
+    if srv == "fan.turn_off":
+        return "Tắt quạt"
+    if srv == "light.turn_on":
+        br = d.get("brightness_pct")
+        return f"Bật đèn ({br}%)" if br is not None else "Bật đèn"
+    if srv == "light.turn_off":
+        return "Tắt đèn"
+    if srv == "cover.open_cover":
+        return "Mở rèm"
+    if srv == "cover.close_cover":
+        return "Đóng rèm"
+    if srv == "cover.stop_cover":
+        return "Dừng rèm"
+    if srv == "switch.turn_on":
+        return "Bật công tắc"
+    if srv == "switch.turn_off":
+        return "Tắt công tắc"
+    if srv == "vacuum.start":
+        return "Cho robot bắt đầu dọn"
+    if srv == "vacuum.return_to_base":
+        return "Cho robot về dock sạc"
+    if srv == "zalo_bot.send_photo":
+        title = str(d.get("title") or "").strip()
+        return f"Gửi ảnh Zalo: {title[:60]}" if title else "Gửi ảnh cảnh báo Zalo"
+    if srv in ("zalo_bot.send_message", "notify.send_message"):
+        title = str(d.get("title") or d.get("message") or "").strip()
+        return f"Gửi tin Zalo: {title[:60]}" if title else "Gửi thông báo Zalo"
+    if srv == "tts.speak":
+        msg = str(d.get("message") or "").strip()
+        return f"Đọc loa: {msg[:60]}" if msg else "Phát thông báo qua loa"
+    if srv.endswith(".turn_on"):
+        return "Bật thiết bị"
+    if srv.endswith(".turn_off"):
+        return "Tắt thiết bị"
+    if not srv:
+        return "Điều khiển thiết bị"
+    return srv
+
+
 @router.get("/decisions")
 async def get_decisions(request: Request, limit: int = 30) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    return {"decisions": await sup.memory_engine.get_recent_decisions(limit=max(1, min(limit, 500)))}
+    clamped = max(1, min(limit, 500))
+    decisions = await sup.memory_engine.get_recent_decisions(limit=clamped)
+    # Fetch recent actions once to backfill execution outcomes for legacy decision rows
+    recent_acts = await sup.memory_engine.get_recent_actions(limit=max(clamped * 3, 60))
+
+    for d in decisions:
+        acts = list(d.get("actions") or [])
+        execs = list(d.get("execution") or [])
+        d_ts = float(d.get("ts") or 0.0)
+        d_mgr = str(d.get("manager") or "")
+
+        # Legacy fallback: if decision has no embedded execution list, match nearby action_results within ±15s
+        if acts and not execs and d_ts > 0:
+            matched: list[dict[str, Any]] = []
+            for a_row in recent_acts:
+                a_ts = float(a_row.get("ts") or 0.0)
+                if abs(a_ts - d_ts) <= 15.0 and (not d_mgr or str(a_row.get("manager") or "") == d_mgr):
+                    matched.append(a_row)
+            execs = matched
+
+        enriched_actions: list[dict[str, Any]] = []
+        used_exec_idxs: set[int] = set()
+        for a in acts:
+            eid = a.get("entity_id")
+            srv = str(a.get("service") or "")
+            adata = a.get("data") if isinstance(a.get("data"), dict) else {}
+            # Find matching execution record (exact entity_id + service, or entity_id match for legacy chat rows)
+            match_ex: dict[str, Any] | None = None
+            for idx, ex in enumerate(execs):
+                if idx in used_exec_idxs:
+                    continue
+                if ex.get("entity_id") == eid and (not srv or ex.get("service") == srv):
+                    match_ex = ex
+                    used_exec_idxs.add(idx)
+                    break
+            if match_ex is not None and not srv:
+                srv = str(match_ex.get("service") or "")
+            before_st = match_ex.get("before_state") if match_ex else None
+            after_st = match_ex.get("after_state") if match_ex else None
+            eff_data = adata or (match_ex.get("data") if isinstance((match_ex or {}).get("data"), dict) else {})
+            enriched_actions.append(
+                {
+                    "domain": a.get("domain") or (srv.split(".", 1)[0] if "." in srv else ""),
+                    "service": srv,
+                    "entity_id": eid,
+                    "device_name": _resolve_device_name_for_api(sup, eid),
+                    "action_label": _describe_action_vi(srv, eff_data, before_st, after_st),
+                    "data": eff_data,
+                    "reason": str(a.get("reason") or (match_ex.get("reason") if match_ex else "") or ""),
+                    "allowed": bool(match_ex.get("allowed")) if match_ex is not None else None,
+                    "executed": bool(match_ex.get("executed")) if match_ex is not None else None,
+                    "verified": bool(match_ex.get("verified")) if match_ex is not None else None,
+                    "before_state": before_st,
+                    "after_state": after_st,
+                    "policy_reason": str(match_ex.get("policy_reason") or "") if match_ex else "",
+                    "error": match_ex.get("error") if match_ex else None,
+                }
+            )
+        d["actions"] = enriched_actions
+    return {"decisions": decisions}
 
 
 @router.get("/actions")
 async def get_actions(request: Request, limit: int = 30) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    return {"actions": await sup.memory_engine.get_recent_actions(limit=max(1, min(limit, 500)))}
+    actions = await sup.memory_engine.get_recent_actions(limit=max(1, min(limit, 500)))
+    for a in actions:
+        a["device_name"] = _resolve_device_name_for_api(sup, a.get("entity_id"))
+        a["action_label"] = _describe_action_vi(
+            str(a.get("service") or ""),
+            a.get("data") if isinstance(a.get("data"), dict) else {},
+            a.get("before_state"),
+            a.get("after_state"),
+        )
+    return {"actions": actions}
 
 
 @router.get("/anomalies")

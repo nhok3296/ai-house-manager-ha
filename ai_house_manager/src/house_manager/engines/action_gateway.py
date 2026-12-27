@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -31,6 +31,8 @@ class ActionExecutionResult:
     before_state: str | None
     after_state: str | None
     timestamp: float
+    data: dict[str, Any] = field(default_factory=dict)
+    reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,6 +46,8 @@ class ActionExecutionResult:
             "before_state": self.before_state,
             "after_state": self.after_state,
             "timestamp": self.timestamp,
+            "data": dict(self.data or {}),
+            "reason": self.reason,
         }
 
 
@@ -197,6 +201,8 @@ class ActionGateway:
                     before_state=before_state,
                     after_state=before_state,
                     timestamp=time.time(),
+                    data=dict(action.data or {}),
+                    reason=action.reason,
                 )
                 await self._record_result(action, res)
                 results.append(res)
@@ -271,6 +277,8 @@ class ActionGateway:
                         before_state=before_state,
                         after_state=after_after_to,
                         timestamp=time.time(),
+                        data=dict(action.data or {}),
+                        reason=action.reason,
                     )
                 timed_out_but_sent = True
 
@@ -293,6 +301,8 @@ class ActionGateway:
                 before_state=before_state,
                 after_state=before_state,
                 timestamp=time.time(),
+                data=dict(action.data or {}),
+                reason=action.reason,
             )
 
         # Verify state after execution
@@ -332,6 +342,8 @@ class ActionGateway:
             before_state=before_state,
             after_state=after_state,
             timestamp=time.time(),
+            data=dict(action.data or {}),
+            reason=action.reason,
         )
 
     async def _verify_entity_state(
@@ -483,6 +495,8 @@ class ActionGateway:
         rec = res.to_dict()
         rec["manager"] = action.manager
         rec["reason"] = action.reason
+        if not rec.get("data") and action.data:
+            rec["data"] = dict(action.data)
         self._context.record_action(rec)
         if self._memory is not None:
             await self._memory.log_action(rec)

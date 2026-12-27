@@ -932,6 +932,34 @@
     }
     tr:last-child td { border-bottom: none; }
     tr:hover td { background: rgba(148, 163, 184, 0.04); }
+    .audit-cmd-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+      width: 100%;
+    }
+    .audit-cmd-item {
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      font-size: 12px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .audit-cmd-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .audit-cmd-meta {
+      margin-top: 3px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
 
     /* Terminal Logs */
     .log-terminal {
@@ -1828,6 +1856,7 @@
               <span class="card-label">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
                 Thư viện Tiện ích Nâng cao Dựng sẵn
+                <span class="badge badge-purple" id="util-nap-pill" style="display:none; margin-left:6px;">Giờ ngủ trưa • Chỉ Zalo</span>
               </span>
               <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
                 <button class="btn btn-sm btn-sky" id="btn-filter-builtin" title="Ẩn các tiện ích chưa có thiết bị trong nhà bạn">Đang hiện: Phù hợp nhà bạn</button>
@@ -1892,7 +1921,7 @@
                   <col />
                 </colgroup>
                 <thead>
-                  <tr><th>Thời gian</th><th>Bộ phận</th><th>Mức rủi ro</th><th>Hành động</th><th>Nhận định của Quản gia</th></tr>
+                  <tr><th>Thời gian</th><th>Bộ phận</th><th>Mức rủi ro</th><th>Hành động</th><th>Nhận định &amp; Chi tiết lệnh</th></tr>
                 </thead>
                 <tbody id="tbl-decisions"></tbody>
               </table>
@@ -1978,6 +2007,14 @@
               <div>
                 <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Loa phát thông báo (media_player.*)</label>
                 <input id="setup-speaker-entity" class="select mono" style="width:100%;" placeholder="media_player.google_home"/>
+              </div>
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Giờ ngủ trưa bắt đầu (tắt loa, chỉ Zalo)</label>
+                <input id="setup-nap-start" type="time" class="select mono" style="width:100%;" value="12:00"/>
+              </div>
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Giờ ngủ trưa kết thúc (phát loa lại)</label>
+                <input id="setup-nap-end" type="time" class="select mono" style="width:100%;" value="14:00"/>
               </div>
             </div>
             <div style="display:flex; justify-content:flex-end; gap:8px;">
@@ -2130,13 +2167,33 @@
       { key: 'solar_surplus', title: 'Gợi ý tận dụng dư điện mặt trời', desc: 'Khi trời nắng to, pin đã đầy và tải nhà thấp liên tục → nhắn gợi ý chạy thiết bị tận dụng điện sạch' },
       { key: 'google_home_tts', title: 'Phát nhắc giọng nói qua loa thông minh (TTS)', desc: 'Công tắc tổng cho loa thông minh; tự kiểm tra có người ở nhà và tôn trọng khung giờ yên tĩnh ban đêm' },
       { key: 'zalo_mirror_tts', title: 'Phát lại tin nhắn Zalo ra loa khi có người ở nhà', desc: 'Tự đọc tự nhiên các thông báo Zalo lên loa thông minh khi có thành viên ở nhà, né lúc loa đang phát nhạc và chống đọc trùng' },
+      { key: 'nap_quiet_tts', title: 'Giờ ngủ trưa yên tĩnh (tắt loa, chỉ gửi Zalo)', desc: 'Tạm tắt loa thông minh trong khung giờ ngủ trưa để tránh làm ồn; mọi thông báo vẫn gửi đầy đủ qua Zalo (trừ báo động xâm nhập khẩn cấp)' },
     ];
+
+    const BUILTIN_FIELD_LABELS = {
+      start_time: 'Giờ bắt đầu (HH:MM)',
+      end_time: 'Giờ kết thúc (HH:MM)',
+      time: 'Giờ thực hiện (HH:MM)',
+      bedtime_check_time: 'Giờ kiểm tra cửa trước khi ngủ (HH:MM)',
+      fridge_open_sec: 'Thời gian mở cửa tủ lạnh trước khi nhắc (giây)',
+      open_morning: 'Giờ mở rèm buổi sáng (HH:MM)',
+      close_noon: 'Giờ đóng rèm buổi trưa (HH:MM)',
+      open_afternoon: 'Giờ mở rèm buổi chiều (HH:MM)',
+      close_evening: 'Giờ đóng rèm buổi tối (HH:MM)',
+      weather_time: 'Giờ đọc thời tiết sáng (HH:MM)',
+      holiday_time: 'Giờ nhắc ngày lễ (HH:MM)',
+      warn_time: 'Giờ nhắc trước khi robot chạy (HH:MM)',
+      return_idle_time: 'Giờ cho robot về dock (HH:MM)',
+      confirm_away_minutes: 'Số phút xác nhận vắng nhà',
+      remind_hour: 'Giờ nhắc bảo trì (0–23)',
+    };
 
     const MANAGER_LABELS = {
       energy_manager: 'Năng lượng',
       home_manager: 'Sinh hoạt',
       security_manager: 'An ninh',
       security_vision: 'AI Vision',
+      security_vision_deterrent: 'Đèn an ninh',
       environment_manager: 'Môi trường',
       butler_chat: 'Chat Quản gia',
       butler_custom: 'Tiện ích tự thêm',
@@ -2835,7 +2892,8 @@
       if (!entries.length) return;
       const updates = {};
       for (const [k, curVal] of entries) {
-        const val = prompt(`Chỉnh "${k}" cho ${title} (hiện tại: ${curVal}):`, String(curVal));
+        const niceLabel = BUILTIN_FIELD_LABELS[k] || k;
+        const val = prompt(`${title}\nNhập ${niceLabel} (hiện tại: ${curVal}):`, String(curVal));
         if (val === null) return;
         updates[k] = typeof curVal === 'number' ? Number(val) : val.trim();
       }
@@ -2952,9 +3010,23 @@
         ? UTILITY_META
         : UTILITY_META.filter(it => (bmeta[it.key] || {}).applicable !== false);
 
+      const napPill = $('util-nap-pill');
+      if (napPill) {
+        const nw = u.nap_quiet_window || {};
+        if (u.nap_quiet_active) {
+          napPill.style.display = 'inline-flex';
+          napPill.textContent = `Đang giờ ngủ trưa (${nw.start_time || '12:00'}–${nw.end_time || '14:00'}) • Chỉ Zalo`;
+        } else {
+          napPill.style.display = 'none';
+        }
+      }
+
       $('utilities-toggles').innerHTML = visibleBuiltins.map(item => {
         const meta = bmeta[item.key] || {};
         const schedBadge = meta.schedule ? `<span class="badge badge-muted mono" style="font-size:11px;">${esc(meta.schedule)}</span>` : '';
+        const napLiveBadge = (item.key === 'nap_quiet_tts' && u.nap_quiet_active)
+          ? `<span class="badge badge-purple" style="font-size:11px;">Đang ngủ trưa • Đã tắt loa</span>`
+          : '';
         const notAppBadge = meta.applicable === false ? `<span class="badge badge-amber" style="font-size:11px;">Chưa có thiết bị</span>` : '';
         const hasEdit = meta.editable && Object.keys(meta.editable).length > 0;
         const editBtn = hasEdit
@@ -2964,7 +3036,7 @@
         <div class="toggle-row">
           <div style="flex:1; padding-right:10px;">
             <div class="toggle-title" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-              <span>${esc(item.title)}</span>${schedBadge}${notAppBadge}
+              <span>${esc(item.title)}</span>${schedBadge}${napLiveBadge}${notAppBadge}
             </div>
             <div class="toggle-desc">${esc(meta.applicable === false && meta.hint ? meta.hint : item.desc)}</div>
           </div>
@@ -3438,25 +3510,93 @@
         $('audit-dec-count').textContent = `${decs.length} mục`;
         $('tbl-decisions').innerHTML = decs.map(d => {
           const rc = d.risk_level === 'high' || d.risk_level === 'critical' ? 'badge-red' : d.risk_level === 'medium' ? 'badge-amber' : 'badge-green';
+          const cmdList = Array.isArray(d.actions) ? d.actions : [];
+          let actBadge = '<span class="badge badge-muted">Giữ nguyên</span>';
+          if (cmdList.length > 0) {
+            actBadge = `<span class="badge badge-purple">Có ${cmdList.length} lệnh</span>`;
+          } else if (!d.no_action_needed) {
+            actBadge = d.manager === 'security_vision'
+              ? '<span class="badge badge-amber">Cảnh báo</span>'
+              : '<span class="badge badge-purple">Có lệnh</span>';
+          }
+          let cmdHtml = '';
+          if (cmdList.length > 0) {
+            cmdHtml = `<div class="audit-cmd-list">` + cmdList.map(c => {
+              const devLabel = c.device_name || friendlyName(c.entity_id);
+              const cmdLabel = c.action_label || c.service || 'Điều khiển thiết bị';
+              let statusPill = '';
+              if (c.allowed === false) {
+                statusPill = `<span class="badge badge-amber">Chặn Policy</span>`;
+              } else if (c.executed === false) {
+                statusPill = `<span class="badge badge-red">Chưa chạy</span>`;
+              } else if (c.verified === true) {
+                statusPill = `<span class="badge badge-green">Đã chạy</span>`;
+              } else if (c.executed === true) {
+                statusPill = `<span class="badge badge-sky">Đã gửi</span>`;
+              }
+              const trans = (c.before_state && c.after_state && c.before_state !== c.after_state)
+                ? `<span class="mono" style="color:var(--accent-sky); font-size:11px;">${esc(c.before_state)} → ${esc(c.after_state)}</span>`
+                : '';
+              const extraParts = [];
+              if (c.reason && c.reason.trim() && c.reason.trim() !== String(d.summary || '').trim()) {
+                extraParts.push(c.reason.trim());
+              }
+              if (c.allowed === false && c.policy_reason) {
+                extraParts.push(`Policy: ${c.policy_reason}`);
+              } else if (c.error) {
+                extraParts.push(`Lỗi: ${c.error}`);
+              }
+              const metaLine = extraParts.length
+                ? `<div class="audit-cmd-meta">${esc(extraParts.join(' • '))}</div>`
+                : '';
+              const techLine = c.entity_id || c.service
+                ? `<span class="mono" style="font-size:10.5px; color:var(--text-muted);">${esc([c.service, c.entity_id].filter(Boolean).join(' • '))}</span>`
+                : '';
+              return `<div class="audit-cmd-item">
+                <div class="audit-cmd-head">
+                  <strong>${esc(devLabel)}</strong>
+                  <span style="color:var(--accent-sky); font-weight:600;">${esc(cmdLabel)}</span>
+                  ${statusPill}${trans}
+                </div>
+                ${techLine ? `<div style="margin-top:2px;">${techLine}</div>` : ''}
+                ${metaLine}
+              </div>`;
+            }).join('') + `</div>`;
+          }
           return `<tr>
             <td data-label="Thời gian" class="mono" style="white-space:nowrap; color:var(--text-secondary);">${fmtTime(d.ts)}</td>
             <td data-label="Bộ phận"><span class="badge badge-sky">${esc(MANAGER_LABELS[d.manager] || d.manager)}</span></td>
             <td data-label="Rủi ro"><span class="badge ${rc}">${esc(d.risk_level || 'low')}</span></td>
-            <td data-label="Hành động">${d.no_action_needed ? '<span class="badge badge-muted">Giữ nguyên</span>' : '<span class="badge badge-purple">Có lệnh</span>'}</td>
-            <td data-label="Nhận định" style="color:var(--text-primary);">${esc(d.summary)}</td>
+            <td data-label="Hành động">${actBadge}</td>
+            <td data-label="Nhận định" style="color:var(--text-primary);"><div>${esc(d.summary)}</div>${cmdHtml}</td>
           </tr>`;
         }).join('') || '<tr><td colspan="5" style="color:var(--text-muted);">Chưa có quyết định nào.</td></tr>';
 
         const acts = actRes.actions || [];
         $('audit-act-count').textContent = `${acts.length} mục`;
-        $('tbl-actions').innerHTML = acts.map(a => `<tr>
-          <td data-label="Thời gian" class="mono" style="white-space:nowrap; color:var(--text-secondary);">${fmtTime(a.ts)}</td>
-          <td data-label="Thiết bị"><strong>${esc(friendlyName(a.entity_id))}</strong></td>
-          <td data-label="Lệnh" class="mono" style="color:var(--text-secondary);">${esc(a.service)}</td>
-          <td data-label="Policy">${a.allowed ? '<span class="badge badge-green">OK</span>' : '<span class="badge badge-amber">CHẶN</span>'}</td>
-          <td data-label="Xác minh">${a.verified ? '<span class="badge badge-green">Khớp</span>' : '<span class="badge badge-muted">-</span>'}</td>
-          <td data-label="Trạng thái" style="color:var(--text-secondary);">${a.before_state && a.after_state && a.before_state !== a.after_state ? `<span class="mono" style="color:var(--accent-sky);">${esc(a.before_state)} → ${esc(a.after_state)}</span> • ` : ''}${esc(a.policy_reason || a.error || '')}</td>
-        </tr>`).join('') || '<tr><td colspan="6" style="color:var(--text-muted);">Chưa có hành động nào.</td></tr>';
+        $('tbl-actions').innerHTML = acts.map(a => {
+          const devName = a.device_name || friendlyName(a.entity_id);
+          const lbl = a.action_label || a.service;
+          const trans = a.before_state && a.after_state && a.before_state !== a.after_state
+            ? `<span class="mono" style="color:var(--accent-sky);">${esc(a.before_state)} → ${esc(a.after_state)}</span>`
+            : '';
+          const detailParts = [];
+          if (a.reason) detailParts.push(a.reason);
+          if (a.policy_reason && !String(a.policy_reason).startsWith('Hợp lệ theo PolicyEngine')) {
+            detailParts.push(a.policy_reason);
+          } else if (!a.reason && a.policy_reason) {
+            detailParts.push(a.policy_reason);
+          }
+          if (a.error) detailParts.push(`Lỗi: ${a.error}`);
+          return `<tr>
+            <td data-label="Thời gian" class="mono" style="white-space:nowrap; color:var(--text-secondary);">${fmtTime(a.ts)}</td>
+            <td data-label="Thiết bị"><strong>${esc(devName)}</strong>${a.entity_id ? `<div class="mono" style="font-size:10.5px; color:var(--text-muted);">${esc(a.entity_id)}</div>` : ''}</td>
+            <td data-label="Lệnh"><div style="color:var(--accent-sky); font-weight:600;">${esc(lbl)}</div><div class="mono" style="font-size:10.5px; color:var(--text-muted);">${esc(a.service)}</div></td>
+            <td data-label="Policy">${a.allowed ? '<span class="badge badge-green">OK</span>' : '<span class="badge badge-amber">CHẶN</span>'}</td>
+            <td data-label="Xác minh">${a.verified ? '<span class="badge badge-green">Khớp</span>' : '<span class="badge badge-muted">-</span>'}</td>
+            <td data-label="Trạng thái" style="color:var(--text-secondary);">${trans ? trans + (detailParts.length ? ' • ' : '') : ''}${esc(detailParts.join(' • '))}</td>
+          </tr>`;
+        }).join('') || '<tr><td colspan="6" style="color:var(--text-muted);">Chưa có hành động nào.</td></tr>';
       } catch (e) {
         $('sidebar-dot').className = 'pulse-dot err';
         const mDot = $('mobile-dot');
@@ -3479,6 +3619,7 @@
         const st = cfg.settings || {};
         const notif = st.notifications || {};
         const tts = (st.butler_utilities || {}).google_home_tts || {};
+        const nap = (st.butler_utilities || {}).nap_quiet_tts || {};
         const wr = house.weather_and_rain || {};
 
         $('setup-house-name').value = house.name || '';
@@ -3487,6 +3628,8 @@
         $('setup-weather-entity').value = wr.weather_entity || '';
         $('setup-tts-entity').value = tts.tts_entity || '';
         $('setup-speaker-entity').value = tts.speaker_entity || '';
+        if ($('setup-nap-start')) $('setup-nap-start').value = nap.start_time || tts.nap_start_time || '12:00';
+        if ($('setup-nap-end')) $('setup-nap-end').value = nap.end_time || tts.nap_end_time || '14:00';
         $('setup-json-editor').value = JSON.stringify(cfg, null, 2);
 
         const d = disc.discovered || {};
@@ -3598,6 +3741,13 @@
         st.butler_utilities.google_home_tts = st.butler_utilities.google_home_tts || {};
         st.butler_utilities.google_home_tts.tts_entity = $('setup-tts-entity').value.trim();
         st.butler_utilities.google_home_tts.speaker_entity = $('setup-speaker-entity').value.trim();
+        st.butler_utilities.nap_quiet_tts = st.butler_utilities.nap_quiet_tts || { enabled: true };
+        if ($('setup-nap-start') && $('setup-nap-start').value) {
+          st.butler_utilities.nap_quiet_tts.start_time = $('setup-nap-start').value.trim();
+        }
+        if ($('setup-nap-end') && $('setup-nap-end').value) {
+          st.butler_utilities.nap_quiet_tts.end_time = $('setup-nap-end').value.trim();
+        }
 
         await api('/setup/config', {
           method: 'POST',

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.5.0 — Chi tiết lệnh điều khiển trong Lịch sử & Chế độ Giờ ngủ trưa yên tĩnh (chỉ gửi Zalo)
+- **Lịch sử Quyết định & Thực thi hiển thị rõ từng thiết bị và lệnh điều khiển**:
+  - Bảng **Quyết định gần đây của Quản gia**: mọi dòng **Có lệnh** nay hiển thị đầy đủ số lượng lệnh (`Có 1 lệnh`, `Có 2 lệnh`...), tên thiết bị thân thiện, thao tác + thông số cụ thể (ví dụ `Điều hòa phòng Nguyễn • Chỉnh nhiệt độ → 27°C`, `Đèn trần bếp • Tắt đèn`, `Rèm phòng Nguyễn • Đóng rèm`), trạng thái thực thi (`Đã chạy`, `Chặn Policy`, `Lỗi`), chuyển đổi `trước → sau` và lý do cụ thể.
+  - Bảng **Nhật ký Thực thi & Kiểm duyệt Policy**: lưu bổ sung `data_json` & `reason` trong SQLite (tự động nâng cấp bảng cũ không mất dữ liệu) và dịch rõ lệnh sang tiếng Việt kèm thông số nhiệt độ / tốc độ quạt / nội dung tin nhắn; hỗ trợ đọc ngược cả các bản ghi cũ đã lưu trước đó.
+  - Bổ sung ghi nhận đầy đủ lệnh chi tiết cho cả **Chat Quản gia** (`butler_chat`) và **AI Vision an ninh** (`security_vision`).
+- **Chức năng Giờ ngủ trưa yên tĩnh (`nap_quiet_tts` — hạn chế loa, chỉ gửi Zalo)**:
+  - Mặc định bật khung giờ ngủ trưa **`12:00 – 14:00`** (có công tắc bật/tắt riêng trong tab **Tiện ích**, nút **Sửa giờ** thân thiện tiếng Việt, và ô chỉnh nhanh trong tab **Thiết lập Nhà**).
+  - Trong giờ ngủ trưa: tự động tắt toàn bộ thông báo **loa thông minh Google Home (TTS)** (cả nhắc trực tiếp lẫn đọc gương tin Zalo), nhưng **vẫn gửi đầy đủ tin nhắn qua Zalo**; các cảnh báo chỉ cấu hình đọc loa hoặc mất điện lưới tự động chuyển sang gửi Zalo để không bị bỏ sót.
+  - Cảnh báo xâm nhập khẩn cấp từ AI Vision Camera vẫn ưu tiên phát loa nếu có người ở nhà.
+
 ## 2.4.2 — Tổng rà soát toàn dự án: Tối ưu kết nối cho cả 9Router / AI Proxy / Ollama & siết chặt an toàn toàn bộ Manager
 - **Tối ưu sâu `9Router` và kết nối HTTP chung trong `AIBrain`**:
   - Tái sử dụng 1 `httpx.AsyncClient` connection pool chung (đóng sạch khi dừng Add-on) thay vì mở/đóng socket TCP/TLS & phân giải mDNS mới cho mỗi request sang `9Router`, `AI Proxy Router` và `Ollama`.

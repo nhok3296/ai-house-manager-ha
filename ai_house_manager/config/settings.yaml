@@ -1,6 +1,6 @@
 app:
   name: "AI House Manager"
-  version: "2.4.2"
+  version: "2.5.0"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"
@@ -183,3 +183,7 @@ butler_utilities:
   zalo_mirror_tts:
     enabled: true
     mirror_cooldown_sec: 20
+  nap_quiet_tts:
+    enabled: true
+    start_time: "12:00"
+    end_time: "14:00"

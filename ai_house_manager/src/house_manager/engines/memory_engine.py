@@ -75,7 +75,9 @@ class MemoryEngine:
                 policy_reason TEXT NOT NULL,
                 before_state TEXT,
                 after_state TEXT,
-                error TEXT
+                error TEXT,
+                data_json TEXT,
+                reason TEXT
             );
             CREATE TABLE IF NOT EXISTS user_overrides (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,6 +98,18 @@ class MemoryEngine:
             """
         )
         await self._conn.commit()
+        # Safe backwards-compatible schema migrations for existing HA Add-on SQLite DBs
+        async with self._conn.execute("PRAGMA table_info(action_results)") as cur:
+            cols = {row["name"] for row in await cur.fetchall()}
+        migrated = False
+        if "data_json" not in cols:
+            await self._conn.execute("ALTER TABLE action_results ADD COLUMN data_json TEXT")
+            migrated = True
+        if "reason" not in cols:
+            await self._conn.execute("ALTER TABLE action_results ADD COLUMN reason TEXT")
+            migrated = True
+        if migrated:
+            await self._conn.commit()
 
     async def log_event(self, event: dict[str, Any]) -> None:
         async with self._write_lock:
@@ -143,12 +157,18 @@ class MemoryEngine:
         async with self._write_lock:
             if self._conn is None:
                 return
+            raw_data = rec.get("data")
+            data_json = (
+                json.dumps(raw_data, ensure_ascii=False)
+                if isinstance(raw_data, dict) and raw_data
+                else None
+            )
             await self._conn.execute(
                 """
                 INSERT INTO action_results (
                     ts, manager, entity_id, service, allowed, executed, verified,
-                    policy_reason, before_state, after_state, error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    policy_reason, before_state, after_state, error, data_json, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec.get("timestamp", time.time()),
@@ -162,6 +182,8 @@ class MemoryEngine:
                     rec.get("before_state"),
                     rec.get("after_state"),
                     rec.get("error"),
+                    data_json,
+                    str(rec.get("reason") or "") or None,
                 ),
             )
             await self._conn.commit()
@@ -218,7 +240,52 @@ class MemoryEngine:
             "SELECT * FROM decisions ORDER BY id DESC LIMIT ?", (limit,)
         ) as cur:
             rows = await cur.fetchall()
-        return [dict(r) for r in rows]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            actions_parsed: list[dict[str, Any]] = []
+            execution_parsed: list[dict[str, Any]] = []
+            try:
+                plan_obj = json.loads(item.get("plan_json") or "{}")
+            except (TypeError, ValueError):
+                plan_obj = {}
+            if isinstance(plan_obj, dict):
+                raw_acts = plan_obj.get("actions") or []
+                if isinstance(raw_acts, list):
+                    for a in raw_acts:
+                        if isinstance(a, dict):
+                            dom = str(a.get("domain") or "").strip()
+                            srv = str(a.get("service") or "").strip()
+                            full_srv = srv if "." in srv else (f"{dom}.{srv}" if dom and srv else srv or dom)
+                            actions_parsed.append(
+                                {
+                                    "domain": dom or (full_srv.split(".", 1)[0] if "." in full_srv else ""),
+                                    "service": full_srv,
+                                    "entity_id": a.get("entity_id"),
+                                    "data": a.get("data") if isinstance(a.get("data"), dict) else {},
+                                    "reason": str(a.get("reason") or ""),
+                                    "expected_state": a.get("expected_state"),
+                                }
+                            )
+                        elif isinstance(a, str) and a.strip():
+                            # Legacy butler_chat rows stored plain entity_id strings
+                            actions_parsed.append(
+                                {
+                                    "domain": a.split(".", 1)[0] if "." in a else "",
+                                    "service": "",
+                                    "entity_id": a.strip(),
+                                    "data": {},
+                                    "reason": "",
+                                    "expected_state": None,
+                                }
+                            )
+                raw_exec = plan_obj.get("execution") or []
+                if isinstance(raw_exec, list):
+                    execution_parsed = [e for e in raw_exec if isinstance(e, dict)]
+            item["actions"] = actions_parsed
+            item["execution"] = execution_parsed
+            out.append(item)
+        return out
 
     async def get_recent_actions(self, limit: int = 30) -> list[dict[str, Any]]:
         if self._conn is None:
@@ -227,7 +294,22 @@ class MemoryEngine:
             "SELECT * FROM action_results ORDER BY id DESC LIMIT ?", (limit,)
         ) as cur:
             rows = await cur.fetchall()
-        return [dict(r) for r in rows]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            raw_dj = item.get("data_json")
+            parsed_data: dict[str, Any] = {}
+            if raw_dj:
+                try:
+                    d = json.loads(raw_dj)
+                    if isinstance(d, dict):
+                        parsed_data = d
+                except (TypeError, ValueError):
+                    pass
+            item["data"] = parsed_data
+            item["reason"] = str(item.get("reason") or "")
+            out.append(item)
+        return out
 
     async def save_house_profile(self, key: str, value: dict[str, Any]) -> None:
         async with self._write_lock:
