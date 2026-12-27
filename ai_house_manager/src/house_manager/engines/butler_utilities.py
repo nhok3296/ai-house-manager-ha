@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 import time
@@ -69,6 +70,7 @@ class ButlerUtilitiesEngine:
     def __init__(self, supervisor: Any, cfg: dict[str, Any] | None = None) -> None:
         self._sup = supervisor
         self._cfg: dict[str, Any] = dict(cfg or {})
+        self._tick_lock = asyncio.Lock()
 
         # Runtime tracking state (anti-spam & timers)
         self._fridge_open_since: float | None = None
@@ -797,6 +799,17 @@ class ButlerUtilitiesEngine:
 
     # --- Main periodic tick ---
     async def tick(self, now_dt: datetime.datetime | None = None, now_ts: float | None = None) -> dict[str, Any]:
+        if self._tick_lock.locked():
+            logger.debug("ButlerUtilitiesEngine.tick() skipped: previous tick is still running.")
+            return {}
+        async with self._tick_lock:
+            return await self._run_tick_body(now_dt=now_dt, now_ts=now_ts)
+
+    async def _run_tick_body(
+        self,
+        now_dt: datetime.datetime | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
         now_dt = now_dt or datetime.datetime.now()
         now_ts = now_ts if now_ts is not None else time.time()
         snapshot = self._sup.context_engine.build_snapshot()
@@ -1863,14 +1876,14 @@ class ButlerUtilitiesEngine:
         turned_off: list[str] = []
         exec_dicts: list[dict[str, Any]] = []
         if self._sup.current_mode in ("stage2_basic", "full_auto"):
-            for i in range(0, len(actions), 5):
-                exec_res = await self._sup.action_gateway.execute_plan(
-                    actions[i : i + 5],
-                    mode=self._sup.current_mode,
-                    ai_meta=ai_meta,
-                )
-                exec_dicts.extend(r.to_dict() for r in exec_res)
-                turned_off.extend(r.entity_id for r in exec_res if r.allowed and r.executed and r.entity_id)
+            exec_res = await self._sup.action_gateway.execute_plan_paced(
+                actions,
+                mode=self._sup.current_mode,
+                batch_size=5,
+                ai_meta=ai_meta,
+            )
+            exec_dicts.extend(r.to_dict() for r in exec_res)
+            turned_off.extend(r.entity_id for r in exec_res if r.allowed and r.executed and r.entity_id)
 
         mem = getattr(self._sup, "memory_engine", None)
         if mem is not None and hasattr(mem, "log_decision"):

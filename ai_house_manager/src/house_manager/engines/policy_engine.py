@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import logging
 import re
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -66,6 +67,23 @@ IMMUTABLE_PROTECTED_PATTERNS: tuple[str, ...] = (
 
 NOTIFICATION_ONLY_DOMAINS: frozenset[str] = frozenset({"notify", "zalo_bot", "tts"})
 
+# Managers isolated from the autonomous AI rate-limit bucket so runaway AI loops
+# can NEVER starve security actions, direct user commands, or preset household rules.
+SECURITY_RATE_LIMIT_MANAGERS: frozenset[str] = frozenset(
+    {
+        "security_vision_deterrent",
+        "security_deterrent_auto_off",
+        "security_manager",
+    }
+)
+USER_RATE_LIMIT_MANAGERS: frozenset[str] = frozenset(
+    {
+        "api_gateway",
+        "butler_chat",
+        "user_direct_ui",
+    }
+)
+
 _SOCKET_WORD_RE = re.compile(r"sockets?", re.IGNORECASE)
 
 
@@ -104,6 +122,7 @@ class PolicyDecision:
     allowed: bool
     reason: str
     action: ProposedAction
+    rate_limit_reserved: bool = False
 
 
 class PolicyEngine:
@@ -122,7 +141,8 @@ class PolicyEngine:
         self._kill_switch_reason: str = ""
         self._kill_switch_updated_at: float = 0.0
         self._rate_limit_window_sec: float = max(0.05, float(rate_limit_window_sec))
-        self._global_exec_timestamps: deque[float] = deque()
+        self._rate_limit_lock = threading.Lock()
+        self._rate_limit_buckets: dict[str, deque[float]] = {}
 
     def update_policies(self, policies: dict[str, Any]) -> None:
         self._policies = policies
@@ -149,10 +169,34 @@ class PolicyEngine:
             "updated_at": self._kill_switch_updated_at,
         }
 
-    def _prune_global_rate_window(self, now: float) -> None:
+    def get_rate_limit_bucket(self, action: ProposedAction) -> str | None:
+        """Map an action to an isolated rate-limit bucket so AI traffic never contends with
+        security actions, direct user commands, or preset household rules."""
+        domain = action.domain.strip().lower()
+        if domain in NOTIFICATION_ONLY_DOMAINS:
+            return None
+        mgr = (action.manager or "").strip().lower()
+        if mgr == "rollback":
+            return None
+        if mgr in SECURITY_RATE_LIMIT_MANAGERS:
+            return "security"
+        if mgr in USER_RATE_LIMIT_MANAGERS:
+            return "user"
+        if mgr.startswith("butler_") or mgr == "user_preset_rule":
+            return "preset_rule"
+        return "ai"
+
+    def _get_bucket_deque_locked(self, bucket: str) -> deque[float]:
+        dq = self._rate_limit_buckets.get(bucket)
+        if dq is None:
+            dq = deque()
+            self._rate_limit_buckets[bucket] = dq
+        return dq
+
+    def _prune_bucket_locked(self, dq: deque[float], now: float) -> None:
         cutoff = now - self._rate_limit_window_sec
-        while self._global_exec_timestamps and self._global_exec_timestamps[0] < cutoff:
-            self._global_exec_timestamps.popleft()
+        while dq and dq[0] < cutoff:
+            dq.popleft()
 
     def get_global_rate_limit(self) -> int:
         limits = self._policies.get("limits", {})
@@ -161,17 +205,41 @@ class PolicyEngine:
         except (TypeError, ValueError):
             return 15
 
-    def seconds_until_rate_limit_slot(self) -> float:
-        """Return seconds to wait until a global rate-limit slot opens (0.0 if available now)."""
-        max_per_win = self.get_global_rate_limit()
+    def get_rate_limit_for_bucket(self, bucket: str | None) -> int:
+        if not bucket:
+            return 0
+        limits = self._policies.get("limits", {})
+        bucket_key = f"{bucket}_rate_limit_per_min"
+        if bucket_key in limits:
+            try:
+                return max(0, int(limits[bucket_key]))
+            except (TypeError, ValueError):
+                pass
+        return self.get_global_rate_limit()
+
+    def seconds_until_rate_limit_slot(
+        self,
+        action: ProposedAction | None = None,
+        *,
+        bucket: str | None = None,
+    ) -> float:
+        """Return seconds to wait until a rate-limit slot opens for the action's bucket (0.0 if available now)."""
+        target_bucket = bucket if bucket is not None else (
+            self.get_rate_limit_bucket(action) if action is not None else "ai"
+        )
+        if not target_bucket:
+            return 0.0
+        max_per_win = self.get_rate_limit_for_bucket(target_bucket)
         if max_per_win <= 0:
             return 0.0
-        now = time.time()
-        self._prune_global_rate_window(now)
-        if len(self._global_exec_timestamps) < max_per_win:
-            return 0.0
-        oldest = self._global_exec_timestamps[0]
-        return max(0.01, (oldest + self._rate_limit_window_sec) - now)
+        with self._rate_limit_lock:
+            now = time.time()
+            dq = self._get_bucket_deque_locked(target_bucket)
+            self._prune_bucket_locked(dq, now)
+            if len(dq) < max_per_win:
+                return 0.0
+            oldest = dq[0]
+            return max(0.01, (oldest + self._rate_limit_window_sec) - now)
 
     def validate_plan(
         self,
@@ -201,6 +269,8 @@ class PolicyEngine:
         action: ProposedAction,
         mode: str,
         context_snapshot: dict[str, Any] | None = None,
+        *,
+        reserve_rate_limit: bool = False,
     ) -> PolicyDecision:
         domain = action.domain.strip().lower()
         service = action.service.strip().lower()
@@ -523,32 +593,46 @@ class PolicyEngine:
                     action,
                 )
 
-        # 6b. Global rate limiter for device controls (blocks runaway loops; rollback exempt)
-        max_global_per_min = self.get_global_rate_limit()
-        if (
-            max_global_per_min > 0
-            and domain not in NOTIFICATION_ONLY_DOMAINS
-            and mgr != "rollback"
-        ):
-            now_rl = time.time()
-            self._prune_global_rate_window(now_rl)
-            if len(self._global_exec_timestamps) >= max_global_per_min:
-                wait_s = int(max(1, round(self.seconds_until_rate_limit_slot())))
-                return PolicyDecision(
-                    False,
-                    f"Vượt giới hạn tốc độ toàn hệ thống ({max_global_per_min} lệnh/phút, thử lại sau ~{wait_s}s)",
-                    action,
-                )
+        # 6b. Per-bucket rate limiter with atomic admission reservation (so concurrent in-flight calls
+        # cannot bypass the limit, and AI loops NEVER starve security/user/preset_rule actions)
+        bucket = self.get_rate_limit_bucket(action)
+        max_per_min = self.get_rate_limit_for_bucket(bucket) if bucket else 0
+        rate_limit_reserved = False
+        if bucket and max_per_min > 0:
+            with self._rate_limit_lock:
+                now_rl = time.time()
+                dq = self._get_bucket_deque_locked(bucket)
+                self._prune_bucket_locked(dq, now_rl)
+                if len(dq) >= max_per_min:
+                    oldest = dq[0]
+                    wait_s = int(max(1, round((oldest + self._rate_limit_window_sec) - now_rl)))
+                    return PolicyDecision(
+                        False,
+                        f"Vượt giới hạn tốc độ nhóm '{bucket}' ({max_per_min} lệnh/phút, thử lại sau ~{wait_s}s)",
+                        action,
+                    )
+                if reserve_rate_limit:
+                    dq.append(now_rl)
+                    rate_limit_reserved = True
 
-        return PolicyDecision(True, "Hợp lệ theo PolicyEngine", action)
+        return PolicyDecision(True, "Hợp lệ theo PolicyEngine", action, rate_limit_reserved=rate_limit_reserved)
 
-    def mark_executed(self, action: ProposedAction) -> None:
+    def mark_executed(
+        self,
+        action: ProposedAction,
+        *,
+        rate_limit_already_reserved: bool = False,
+    ) -> None:
         now = time.time()
         if action.entity_id:
             self._cooldowns[(action.entity_id, action.full_service)] = now
-        if action.domain.strip().lower() not in NOTIFICATION_ONLY_DOMAINS:
-            self._prune_global_rate_window(now)
-            self._global_exec_timestamps.append(now)
+        if not rate_limit_already_reserved:
+            bucket = self.get_rate_limit_bucket(action)
+            if bucket:
+                with self._rate_limit_lock:
+                    dq = self._get_bucket_deque_locked(bucket)
+                    self._prune_bucket_locked(dq, now)
+                    dq.append(now)
 
     def clear_cooldown(self, entity_id: str) -> None:
         keys = [k for k in self._cooldowns if k[0] == entity_id]

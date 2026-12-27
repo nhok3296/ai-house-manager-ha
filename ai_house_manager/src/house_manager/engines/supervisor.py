@@ -62,6 +62,7 @@ class Supervisor:
         self._stop_event = asyncio.Event()
         self._ws_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._utilities_task: asyncio.Task[None] | None = None
         self._started_at = time.time()
         self._last_ha_sync_ok = False
         self._last_ai_ok = False
@@ -319,6 +320,7 @@ class Supervisor:
 
         self._ws_task = asyncio.create_task(self.ha_ws.run_forever(), name="ha_ws_listener")
         self._watchdog_task = asyncio.create_task(self._watchdog_loop(), name="supervisor_watchdog")
+        self._utilities_task = asyncio.create_task(self._utilities_loop(), name="butler_utilities_loop")
         logger.info("Supervisor started in mode=%s", self._runtime_mode)
         if synced and self.notifier is not None and self.notifier.notify_on_startup:
             await self.notifier.send(
@@ -440,6 +442,7 @@ class Supervisor:
         tasks_to_cancel = [
             self._ws_task,
             self._watchdog_task,
+            self._utilities_task,
             *self._security_auto_off_tasks.values(),
             *list(self._bg_tasks),
         ]
@@ -1307,12 +1310,6 @@ class Supervisor:
                     async with self._eval_lock:
                         await self.run_manager_cycle("home_manager")
 
-            # 3b. Run 6 Butler Utilities (fridge/doors, 21:30 briefing, maintenance, away mode, solar surplus, TTS)
-            try:
-                await self.utilities.tick()
-            except Exception:
-                logger.exception("Error in ButlerUtilitiesEngine tick")
-
             # 4. Periodic health report
             if (time.time() - last_report) >= report_interval:
                 last_report = time.time()
@@ -1323,6 +1320,27 @@ class Supervisor:
                     self.ha_ws.connected,
                     self._last_ai_ok,
                 )
+
+    async def _utilities_loop(self) -> None:
+        """Run ButlerUtilitiesEngine ticks in an isolated loop so paced shutoffs or Vision checks
+        never stall Supervisor watchdog health checks, and overlapping ticks are skipped cleanly."""
+        sup_cfg = self.config.settings.get("supervisor", {})
+        interval = float(
+            sup_cfg.get(
+                "utilities_tick_interval_sec",
+                sup_cfg.get("health_check_interval_sec", 30),
+            )
+        )
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self.utilities.tick()
+            except Exception:
+                logger.exception("Error in ButlerUtilitiesEngine loop tick")
 
     def get_health(self) -> dict[str, Any]:
         ai_status = self.ai_brain.get_status()

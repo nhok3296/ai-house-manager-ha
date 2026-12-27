@@ -97,7 +97,7 @@ async def test_memory_engine_sqlite_persistence(tmp_path: Path) -> None:
 
 def test_fastapi_health_endpoint() -> None:
     app = create_app()
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         resp = client.get("/health")
         assert resp.status_code == 200
         data = resp.json()

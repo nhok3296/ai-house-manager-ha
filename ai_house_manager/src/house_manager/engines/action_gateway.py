@@ -210,13 +210,20 @@ class ActionGateway:
                 before_obj = self._context.get_state(action.entity_id) if action.entity_id else None
                 before_state = self._extract_display_state(action, before_obj)
 
+                rate_limit_reserved = False
                 if idx >= max_actions:
                     decision_allowed = False
                     decision_reason = f"Vượt quá giới hạn số hành động trong 1 kế hoạch ({max_actions})"
                 else:
-                    decision = self._policy.validate_action(action, mode=mode, context_snapshot=snapshot)
+                    decision = self._policy.validate_action(
+                        action,
+                        mode=mode,
+                        context_snapshot=snapshot,
+                        reserve_rate_limit=True,
+                    )
                     decision_allowed = decision.allowed
                     decision_reason = decision.reason
+                    rate_limit_reserved = decision.rate_limit_reserved
 
                 if not decision_allowed:
                     logger.warning(
@@ -246,7 +253,13 @@ class ActionGateway:
                     results.append(res)
                     continue
 
-                res = await self._execute_single(action, before_state, decision_reason, before_obj=before_obj)
+                res = await self._execute_single(
+                    action,
+                    before_state,
+                    decision_reason,
+                    before_obj=before_obj,
+                    rate_limit_already_reserved=rate_limit_reserved,
+                )
                 res.ai_provider = ai_prov
                 res.ai_model = ai_mod
                 res.ai_used_fallback = ai_fb
@@ -278,27 +291,38 @@ class ActionGateway:
                 all_results.extend(chunk_res)
                 break
             for act in chunk:
-                if self._policy.kill_switch_active:
-                    break
-                wait_sec = self._policy.seconds_until_rate_limit_slot()
-                if wait_sec > 0.0:
-                    logger.info(
-                        "Pacing bulk shutoff (%s -> %s): waiting %.2fs for rate-limit slot",
-                        act.full_service,
-                        act.entity_id,
-                        wait_sec,
-                    )
-                    await asyncio.sleep(wait_sec + 0.02)
-                if self._policy.kill_switch_active:
+                for _attempt in range(6):
+                    if self._policy.kill_switch_active:
+                        res_list = await self.execute_plan(
+                            [act], mode=mode, context_overrides=context_overrides, ai_meta=ai_meta
+                        )
+                        all_results.extend(res_list)
+                        return all_results
+                    wait_sec = self._policy.seconds_until_rate_limit_slot(act)
+                    if wait_sec > 0.0:
+                        logger.info(
+                            "Pacing bulk shutoff (%s -> %s): waiting %.2fs for rate-limit slot",
+                            act.full_service,
+                            act.entity_id,
+                            wait_sec,
+                        )
+                        await asyncio.sleep(wait_sec + 0.02)
+                        continue
                     res_list = await self.execute_plan(
                         [act], mode=mode, context_overrides=context_overrides, ai_meta=ai_meta
                     )
+                    if (
+                        res_list
+                        and not res_list[0].allowed
+                        and "tốc độ" in res_list[0].policy_reason.lower()
+                        and not self._policy.kill_switch_active
+                        and _attempt < 5
+                    ):
+                        retry_wait = self._policy.seconds_until_rate_limit_slot(act)
+                        await asyncio.sleep(max(0.02, retry_wait + 0.02))
+                        continue
                     all_results.extend(res_list)
-                    return all_results
-                res_list = await self.execute_plan(
-                    [act], mode=mode, context_overrides=context_overrides, ai_meta=ai_meta
-                )
-                all_results.extend(res_list)
+                    break
         return all_results
 
     async def _execute_single(
@@ -307,6 +331,7 @@ class ActionGateway:
         before_state: str | None,
         policy_reason: str,
         before_obj: dict[str, Any] | None = None,
+        rate_limit_already_reserved: bool = False,
     ) -> ActionExecutionResult:
         service_data = dict(action.data)
         if action.entity_id:
@@ -324,7 +349,7 @@ class ActionGateway:
         timed_out_but_sent = False
         try:
             await self._ha.call_service(action.domain, action.service, service_data)
-            self._policy.mark_executed(action)
+            self._policy.mark_executed(action, rate_limit_already_reserved=rate_limit_already_reserved)
         except Exception as exc:
             err_msg = self._format_exc(exc)
             # If HA accepted the command (e.g. slow IR/RF/Tuya fan script) and only the HTTP read timed out,
@@ -338,7 +363,7 @@ class ActionGateway:
                 )
                 verified_after_to, after_after_to = await self._verify_entity_state(action, before_obj=before_obj)
                 if verified_after_to:
-                    self._policy.mark_executed(action)
+                    self._policy.mark_executed(action, rate_limit_already_reserved=rate_limit_already_reserved)
                     self._recent_ai_targets[action.entity_id] = {
                         "before": before_state,
                         "after": after_after_to,

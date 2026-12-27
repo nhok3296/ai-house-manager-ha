@@ -120,7 +120,7 @@ def build_supervisor(config: AppConfig) -> Supervisor:
     )
 
 
-_TRUSTED_LOCAL_PEERS: frozenset[str] = frozenset({"127.0.0.1", "::1", "172.30.32.2", "testclient"})
+_TRUSTED_LOCAL_PEERS: frozenset[str] = frozenset({"127.0.0.1", "::1", "172.30.32.2"})
 
 
 def _check_request_auth(request: Request, configured_token: str) -> JSONResponse | None:
@@ -165,7 +165,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="AI House Manager",
-        version=str(config.settings.get("app", {}).get("version", "2.6.2")),
+        version=str(config.settings.get("app", {}).get("version", "2.6.3")),
         lifespan=lifespan,
     )
 

@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.6.2"
+    assert addon_cfg["version"] == "2.6.3"
     assert "ai_proxy_base_url" in addon_cfg["options"]
     assert "ai_proxy_api_key" in addon_cfg["options"]
     assert "ai_proxy_model" in addon_cfg["options"]
@@ -2640,12 +2640,13 @@ async def test_v261_ai_primary_vs_backup_source_in_decisions_and_actions(tmp_pat
 @pytest.mark.asyncio
 async def test_v262_security_hotfix_invariants_auth_killswitch_pacing_and_locks(tmp_path: Path, monkeypatch) -> None:
     import asyncio
+    import json
     from types import SimpleNamespace
-    from house_manager.api.routes import KillSwitchRequest, get_kill_switch, set_kill_switch
+    import httpx
     from house_manager.engines.policy_engine import ProposedAction, matches_protected_pattern
     from house_manager.ha.rest_client import HARestClient
     from house_manager.ha.ws_client import HAWebSocketClient
-    from house_manager.main import _check_request_auth
+    from house_manager.main import _TRUSTED_LOCAL_PEERS, create_app
 
     # 1. Immutable safety invariants cannot be wiped by empty YAML + *soc* strips 'socket' cleanly without holes
     empty_inv_policies = {
@@ -2682,152 +2683,373 @@ async def test_v262_security_hotfix_invariants_auth_killswitch_pacing_and_locks(
     assert pe_strict.validate_action(ProposedAction(domain="switch", service="turn_off", entity_id="switch.smart_socket"), mode="full_auto").allowed is True
     assert pe_strict.validate_action(ProposedAction(domain="switch", service="turn_off", entity_id="switch.soc_control"), mode="full_auto").allowed is False
 
-    # 2. Fail-closed API auth middleware (trust ONLY real TCP peer IP, NEVER X-Ingress-Path / X-Forwarded-For) + proxy_headers=False
+    # 2. Fail-closed API auth through REAL FastAPI api_auth_middleware + NO "testclient" backdoor + proxy_headers=False
+    assert "testclient" not in _TRUSTED_LOCAL_PEERS
     entry_src = (ADDON_ROOT / "entrypoint.py").read_text(encoding="utf-8")
     assert "proxy_headers=False" in entry_src
     assert "proxy_headers=True" not in entry_src
 
-    def _fake_req(host: str, headers: dict[str, str] | None = None):
-        return SimpleNamespace(client=SimpleNamespace(host=host), headers=headers or {})
+    monkeypatch.delenv("API_SECRET_TOKEN", raising=False)
+    app = create_app()
+    app.state.supervisor = SimpleNamespace(get_health=lambda: {"status": "ok", "mode": "readonly"})
 
-    assert _check_request_auth(_fake_req("127.0.0.1"), "") is None  # type: ignore[arg-type]
-    assert _check_request_auth(_fake_req("172.30.32.2"), "") is None  # type: ignore[arg-type]
-    # LAN peer spoofing X-Ingress-Path & X-Forwarded-For with NO token configured -> 403 Forbidden (fail-closed!)
-    r_403 = _check_request_auth(
-        _fake_req("192.168.1.50", {"x-ingress-path": "/api/hassio_ingress/fake", "x-forwarded-for": "172.30.32.2"}),
-        "",
-    )  # type: ignore[arg-type]
-    assert r_403 is not None and r_403.status_code == 403
-    # LAN peer with token configured: missing/wrong -> 401, valid Bearer -> allowed
-    r_401a = _check_request_auth(_fake_req("192.168.1.50", {}), "topsecret123")  # type: ignore[arg-type]
-    r_401b = _check_request_auth(_fake_req("192.168.1.50", {"authorization": "Bearer wrong"}), "topsecret123")  # type: ignore[arg-type]
-    assert r_401a is not None and r_401a.status_code == 401
-    assert r_401b is not None and r_401b.status_code == 401
-    assert _check_request_auth(_fake_req("192.168.1.50", {"authorization": "Bearer topsecret123"}), "topsecret123") is None  # type: ignore[arg-type]
+    async def _req_via_real_middleware(peer_host: str, headers: dict[str, str] | None = None) -> httpx.Response:
+        transport = httpx.ASGITransport(app=app, client=(peer_host, 50000))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            return await ac.get("/health", headers=headers or {})
 
-    # 3. Global rate limiter blocks runaway AI spam, while execute_plan_paced queues & turns off ALL 7 lights cleanly!
+    # Trusted loopback & HA Ingress peer IPs pass
+    assert (await _req_via_real_middleware("127.0.0.1")).status_code == 200
+    assert (await _req_via_real_middleware("::1")).status_code == 200
+    assert (await _req_via_real_middleware("172.30.32.2")).status_code == 200
+    # "testclient" is NO LONGER trusted -> 403 fail-closed when no token is configured!
+    assert (await _req_via_real_middleware("testclient")).status_code == 403
+    # LAN peer spoofing X-Ingress-Path & X-Forwarded-For with NO token configured -> 403 Forbidden!
+    r_403 = await _req_via_real_middleware(
+        "192.168.1.50",
+        {"x-ingress-path": "/api/hassio_ingress/fake", "x-forwarded-for": "172.30.32.2"},
+    )
+    assert r_403.status_code == 403
+    # LAN peer with API_SECRET_TOKEN configured: missing/wrong -> 401, valid Bearer -> 200
+    monkeypatch.setenv("API_SECRET_TOKEN", "topsecret123")
+    assert (await _req_via_real_middleware("192.168.1.50")).status_code == 401
+    assert (await _req_via_real_middleware("192.168.1.50", {"authorization": "Bearer wrong"})).status_code == 401
+    assert (await _req_via_real_middleware("192.168.1.50", {"authorization": "Bearer topsecret123"})).status_code == 200
+    monkeypatch.delenv("API_SECRET_TOKEN", raising=False)
+
+    # 3. REAL HARestClient.call_service & get_state via httpx.MockTransport (NO subclass overriding call_service!)
     policies = load_yaml(ADDON_ROOT / "config" / "policies.yaml")
     policies["limits"]["global_rate_limit_per_min"] = 3
     policies["limits"]["action_cooldown_sec"] = 0
     pe_rl = PolicyEngine(policies, rate_limit_window_sec=0.18)
 
-    class _PacedHA(HARestClient):
-        def __init__(self) -> None:
-            super().__init__("http://localhost:8123", "tok")
-            self.states = {f"light.l{i}": {"entity_id": f"light.l{i}", "state": "on", "attributes": {}} for i in range(1, 10)}
-            self.active_per_eid: dict[str, int] = {}
-            self.max_concurrent_per_eid: dict[str, int] = {}
+    ha_states = {f"light.l{i}": {"entity_id": f"light.l{i}", "state": "on", "attributes": {}} for i in range(1, 10)}
+    active_per_eid: dict[str, int] = {}
+    max_concurrent_per_eid: dict[str, int] = {}
+    service_http_calls: list[tuple[str, str, dict[str, Any]]] = []
 
-        async def call_service(self, domain: str, service: str, service_data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-            # Reuse real HARestClient defense-in-depth Kill Switch gate before fake execution!
-            dom_l = domain.strip().lower()
-            srv_l = service.strip().lower()
-            if self._kill_switch_checker and self._kill_switch_checker() and dom_l not in ("zalo_bot", "notify", "tts", "input_button") and f"{dom_l}.{srv_l}" != "camera.snapshot":
-                raise RuntimeError(f"Kill Switch khẩn cấp đang BẬT — từ chối gọi trực tiếp {domain}.{service}")
-            eid = (service_data or {}).get("entity_id")
+    async def _ha_mock_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path.startswith("/api/services/"):
+            parts = path[len("/api/services/") :].split("/", 1)
+            dom, srv = parts[0], parts[1]
+            payload = json.loads(request.content.decode("utf-8") or "{}")
+            service_http_calls.append((dom, srv, payload))
+            eid = payload.get("entity_id")
             if eid:
-                cur = self.active_per_eid.get(eid, 0) + 1
-                self.active_per_eid[eid] = cur
-                self.max_concurrent_per_eid[eid] = max(self.max_concurrent_per_eid.get(eid, 0), cur)
+                cur = active_per_eid.get(eid, 0) + 1
+                active_per_eid[eid] = cur
+                max_concurrent_per_eid[eid] = max(max_concurrent_per_eid.get(eid, 0), cur)
                 await asyncio.sleep(0.02)
-                if service == "turn_off" and eid in self.states:
-                    self.states[eid] = {**self.states[eid], "state": "off"}
-                self.active_per_eid[eid] = cur - 1
-            return []
+                if srv == "turn_off" and eid in ha_states:
+                    ha_states[eid] = {**ha_states[eid], "state": "off"}
+                elif srv == "turn_on" and eid in ha_states:
+                    ha_states[eid] = {**ha_states[eid], "state": "on"}
+                active_per_eid[eid] = cur - 1
+            return httpx.Response(200, json=[])
+        if request.method == "GET" and path.startswith("/api/states/"):
+            eid = path[len("/api/states/") :]
+            return httpx.Response(200, json=ha_states.get(eid, {"entity_id": eid, "state": "off", "attributes": {}}))
+        return httpx.Response(404, json={"message": "not found"})
 
-        async def get_state(self, entity_id: str) -> dict[str, Any]:
-            return self.states.get(entity_id, {"entity_id": entity_id, "state": "off", "attributes": {}})
-
-    ha = _PacedHA()
+    ha = HARestClient("http://ha.local:8123", "tok")
+    ha._client = httpx.AsyncClient(
+        base_url="http://ha.local:8123",
+        headers=ha._headers(),
+        transport=httpx.MockTransport(_ha_mock_handler),
+    )
     ctx = ContextEngine(house_profile={})
-    ctx.load_all_states(list(ha.states.values()))
+    ctx.load_all_states(list(ha_states.values()))
     gw = ActionGateway(ha, pe_rl, ctx, verify_timeout_sec=0.5, verify_poll_interval_sec=0.02)
 
-    # Regular burst of 4 actions hits 3/window limit -> 4th blocked!
-    burst_res = await gw.execute_plan(
-        [ProposedAction(domain="light", service="turn_off", entity_id=f"light.l{i}", manager="home_manager") for i in range(1, 5)],
-        mode="full_auto",
-    )
-    assert [r.executed for r in burst_res[:3]] == [True, True, True]
-    assert burst_res[3].allowed is False and "tốc độ" in burst_res[3].policy_reason.lower()
-
-    # Wait window reset, re-turn lights on, test execute_plan_paced turns off ALL 7 lights across windows!
-    await asyncio.sleep(0.22)
-    for i in range(1, 8):
-        ha.states[f"light.l{i}"]["state"] = "on"
-        await ctx.update_state(f"light.l{i}", ha.states[f"light.l{i}"])
-    paced_res = await gw.execute_plan_paced(
-        [ProposedAction(domain="light", service="turn_off", entity_id=f"light.l{i}", manager="butler_away") for i in range(1, 8)],
-        mode="full_auto",
-        batch_size=3,
-    )
-    assert len(paced_res) == 7 and all(r.allowed and r.executed for r in paced_res)
-
-    # 4. Per-entity lock prevents overlapping concurrent calls on the same entity
-    await asyncio.sleep(0.22)
-    ha.states["light.l8"]["state"] = "on"
-    await ctx.update_state("light.l8", ha.states["light.l8"])
-    ha.max_concurrent_per_eid.clear()
-    await asyncio.gather(
-        gw.execute_plan([ProposedAction(domain="light", service="turn_off", entity_id="light.l8", manager="home_manager")], mode="full_auto"),
-        gw.execute_plan([ProposedAction(domain="light", service="turn_off", entity_id="light.l8", manager="butler_chat")], mode="full_auto"),
-    )
-    assert ha.max_concurrent_per_eid.get("light.l8", 0) <= 1
-
-    # 5. Persistent Kill Switch (blocks PolicyEngine + direct HARestClient call_service, keeps Zalo, survives restart!)
-    cfg_dir = tmp_path / "cfg_v262"
-    cfg_dir.mkdir()
-    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
-        (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
-    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
-    cfg = AppConfig(base_dir=tmp_path)
-
-    class _DummyWS:
-        connected = True
-        reconnect_count = 0
-        last_message_age_sec = 0.0
-        _on_reconnect = None
-
-        def stop(self):
-            pass
-
-    mem = MemoryEngine(tmp_path / "v262_ks.db")
-    await mem.initialize()
-    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem)  # type: ignore[arg-type]
-    fake_api_req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(supervisor=sup)))
     try:
-        st_on = await set_kill_switch(KillSwitchRequest(enabled=True, reason="Kiểm tra khẩn"), fake_api_req)  # type: ignore[arg-type]
-        assert st_on["enabled"] is True and (await get_kill_switch(fake_api_req))["enabled"] is True  # type: ignore[arg-type]
-
-        # Blocked through ActionGateway
-        ha.states["light.l9"]["state"] = "on"
-        await ctx.update_state("light.l9", ha.states["light.l9"])
-        ks_res = await gw.execute_plan(
-            [ProposedAction(domain="light", service="turn_off", entity_id="light.l9", manager="home_manager")],
+        # Regular burst of 4 AI actions hits 3/window limit -> 4th blocked!
+        burst_res = await gw.execute_plan(
+            [ProposedAction(domain="light", service="turn_off", entity_id=f"light.l{i}", manager="home_manager") for i in range(1, 5)],
             mode="full_auto",
         )
-        assert ks_res[0].allowed is False and "kill switch" in ks_res[0].policy_reason.lower()
+        assert [r.executed for r in burst_res[:3]] == [True, True, True]
+        assert burst_res[3].allowed is False and "tốc độ" in burst_res[3].policy_reason.lower()
 
-        # Blocked even on direct ha_rest.call_service for device domains, while zalo_bot still passes!
-        with pytest.raises(RuntimeError, match="Kill Switch"):
-            await ha.call_service("light", "turn_off", {"entity_id": "light.l9"})
-        await ha.call_service("zalo_bot", "send_message", {"title": "Alert", "message": "Still works"})
+        # Wait window reset, re-turn lights on, test execute_plan_paced turns off ALL 7 lights across windows!
+        await asyncio.sleep(0.22)
+        for i in range(1, 8):
+            ha_states[f"light.l{i}"]["state"] = "on"
+            await ctx.update_state(f"light.l{i}", ha_states[f"light.l{i}"])
+        paced_res = await gw.execute_plan_paced(
+            [ProposedAction(domain="light", service="turn_off", entity_id=f"light.l{i}", manager="butler_away") for i in range(1, 8)],
+            mode="full_auto",
+            batch_size=3,
+        )
+        assert len(paced_res) == 7 and all(r.allowed and r.executed for r in paced_res)
 
-        # Survives reload_house_config() AND full Supervisor restart from SQLite!
-        await sup.reload_house_config()
-        assert sup.kill_switch_active is True
+        # 4. Per-entity lock prevents overlapping concurrent calls on the same entity
+        await asyncio.sleep(0.22)
+        ha_states["light.l8"]["state"] = "on"
+        await ctx.update_state("light.l8", ha_states["light.l8"])
+        max_concurrent_per_eid.clear()
+        await asyncio.gather(
+            gw.execute_plan([ProposedAction(domain="light", service="turn_off", entity_id="light.l8", manager="home_manager")], mode="full_auto"),
+            gw.execute_plan([ProposedAction(domain="light", service="turn_off", entity_id="light.l8", manager="butler_chat")], mode="full_auto"),
+        )
+        assert max_concurrent_per_eid.get("light.l8", 0) <= 1
 
-        gw2 = ActionGateway(ha, PolicyEngine(cfg.policies), ctx)
-        sup2 = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw2, mem)  # type: ignore[arg-type]
-        await sup2.restore_runtime_overrides()
-        assert sup2.kill_switch_active is True
-        await sup2.stop()
+        # 5. Persistent Kill Switch (blocks PolicyEngine + REAL HARestClient.call_service, keeps Zalo, survives restart!)
+        cfg_dir = tmp_path / "cfg_v262"
+        cfg_dir.mkdir()
+        for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+            (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+        monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+        cfg = AppConfig(base_dir=tmp_path)
+
+        class _DummyWS:
+            connected = True
+            reconnect_count = 0
+            last_message_age_sec = 0.0
+            _on_reconnect = None
+
+            def stop(self):
+                pass
+
+        mem = MemoryEngine(tmp_path / "v262_ks.db")
+        await mem.initialize()
+        sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem)  # type: ignore[arg-type]
+        app.state.supervisor = sup
+        try:
+            # Verify POST /safety/kill-switch via REAL FastAPI api_auth_middleware:
+            # LAN without token -> 403; HA Ingress (172.30.32.2) -> 200 & activates Kill Switch!
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=("192.168.1.50", 50000)),
+                base_url="http://testserver",
+            ) as lan_client:
+                r_ks_denied = await lan_client.post("/safety/kill-switch", json={"enabled": True, "reason": "LAN hack"})
+                assert r_ks_denied.status_code == 403
+                assert sup.kill_switch_active is False
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=("172.30.32.2", 50000)),
+                base_url="http://testserver",
+            ) as ingress_client:
+                r_ks_on = await ingress_client.post("/safety/kill-switch", json={"enabled": True, "reason": "Kiểm tra khẩn"})
+                assert r_ks_on.status_code == 200 and r_ks_on.json()["enabled"] is True
+                r_ks_get = await ingress_client.get("/safety/kill-switch")
+                assert r_ks_get.status_code == 200 and r_ks_get.json()["enabled"] is True
+
+            # Blocked through ActionGateway
+            ha_states["light.l9"]["state"] = "on"
+            await ctx.update_state("light.l9", ha_states["light.l9"])
+            calls_before_ks = len(service_http_calls)
+            ks_res = await gw.execute_plan(
+                [ProposedAction(domain="light", service="turn_off", entity_id="light.l9", manager="home_manager")],
+                mode="full_auto",
+            )
+            assert ks_res[0].allowed is False and "kill switch" in ks_res[0].policy_reason.lower()
+            assert len(service_http_calls) == calls_before_ks
+
+            # Blocked directly inside REAL HARestClient.call_service (0 HTTP calls sent!), while zalo_bot STILL sends HTTP!
+            with pytest.raises(RuntimeError, match="Kill Switch"):
+                await ha.call_service("light", "turn_off", {"entity_id": "light.l9"})
+            assert len(service_http_calls) == calls_before_ks
+            await ha.call_service("zalo_bot", "send_message", {"title": "Alert", "message": "Still works"})
+            assert service_http_calls[-1][:2] == ("zalo_bot", "send_message")
+
+            # Survives reload_house_config() AND full Supervisor restart from SQLite!
+            await sup.reload_house_config()
+            assert sup.kill_switch_active is True
+
+            gw2 = ActionGateway(ha, PolicyEngine(cfg.policies), ctx)
+            sup2 = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw2, mem)  # type: ignore[arg-type]
+            await sup2.restore_runtime_overrides()
+            assert sup2.kill_switch_active is True
+            await sup2.stop()
+        finally:
+            await sup.stop()
+            await mem.close()
     finally:
-        await sup.stop()
-        await mem.close()
+        await ha.close()
 
     # 6. HAWebSocketClient updates _last_message_ts on application-level pong frames
     ws_c = HAWebSocketClient("http://localhost:8123", "tok", on_event=lambda e: asyncio.sleep(0))
     assert ws_c.last_message_age_sec is None
     await ws_c._handle_message('{"id": 1, "type": "pong"}')
     assert ws_c.last_message_age_sec is not None and ws_c.last_message_age_sec < 2.0
+
+
+@pytest.mark.asyncio
+async def test_v263_isolated_buckets_atomic_reservation_detached_utilities_and_no_overlap(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import json
+    import httpx
+    from house_manager.engines.policy_engine import ProposedAction
+    from house_manager.ha.rest_client import HARestClient
+
+    # 1. Setup REAL HARestClient with MockTransport (slow 80ms per service call to expose race windows!)
+    policies = load_yaml(ADDON_ROOT / "config" / "policies.yaml")
+    policies["limits"]["global_rate_limit_per_min"] = 3
+    policies["limits"]["action_cooldown_sec"] = 0
+    pe = PolicyEngine(policies, rate_limit_window_sec=5.0)
+
+    ha_states = {
+        **{f"light.ai_{i}": {"entity_id": f"light.ai_{i}", "state": "on", "attributes": {}} for i in range(1, 8)},
+        "light.sec_gate": {"entity_id": "light.sec_gate", "state": "off", "attributes": {}},
+        "light.user_ui": {"entity_id": "light.user_ui", "state": "on", "attributes": {}},
+        "light.user_chat": {"entity_id": "light.user_chat", "state": "on", "attributes": {}},
+        "light.preset_away": {"entity_id": "light.preset_away", "state": "on", "attributes": {}},
+        "light.preset_cam": {"entity_id": "light.preset_cam", "state": "on", "attributes": {}},
+    }
+    sent_services: list[tuple[str, str, str | None]] = []
+
+    async def _slow_ha_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path.startswith("/api/services/"):
+            dom, srv = path[len("/api/services/") :].split("/", 1)
+            payload = json.loads(request.content.decode("utf-8") or "{}")
+            eid = payload.get("entity_id")
+            sent_services.append((dom, srv, eid))
+            await asyncio.sleep(0.08)
+            if eid and eid in ha_states:
+                ha_states[eid] = {**ha_states[eid], "state": "on" if srv == "turn_on" else "off"}
+            return httpx.Response(200, json=[])
+        if request.method == "GET" and path.startswith("/api/states/"):
+            eid = path[len("/api/states/") :]
+            return httpx.Response(200, json=ha_states.get(eid, {"entity_id": eid, "state": "off", "attributes": {}}))
+        return httpx.Response(404, json={})
+
+    ha = HARestClient("http://ha.local:8123", "tok")
+    ha._client = httpx.AsyncClient(
+        base_url="http://ha.local:8123",
+        headers=ha._headers(),
+        transport=httpx.MockTransport(_slow_ha_handler),
+    )
+    ctx = ContextEngine(house_profile={})
+    ctx.load_all_states(list(ha_states.values()))
+    gw = ActionGateway(ha, pe, ctx, verify_timeout_sec=0.5, verify_poll_interval_sec=0.02)
+
+    try:
+        # 2. Atomic rate-limit reservation: 6 concurrent AI calls on 6 DIFFERENT lights while limit=3
+        #    Must allow & send EXACTLY 3 HTTP calls and block 3 immediately (zero in-flight bypass!).
+        concurrent_ai_results = await asyncio.gather(
+            *[
+                gw.execute_plan(
+                    [ProposedAction(domain="light", service="turn_off", entity_id=f"light.ai_{i}", manager="home_manager")],
+                    mode="full_auto",
+                )
+                for i in range(1, 7)
+            ]
+        )
+        flat_ai = [r[0] for r in concurrent_ai_results]
+        assert sum(1 for r in flat_ai if r.allowed and r.executed) == 3
+        assert sum(1 for r in flat_ai if not r.allowed and "tốc độ" in r.policy_reason.lower()) == 3
+        assert len(sent_services) == 3
+
+        # 3. Bucket isolation: AI bucket is now 3/3 FULL (5s window), yet security, user & preset rules MUST NOT contend!
+        ai_extra = await gw.execute_plan(
+            [ProposedAction(domain="light", service="turn_off", entity_id="light.ai_7", manager="energy_manager")],
+            mode="full_auto",
+        )
+        assert ai_extra[0].allowed is False  # AI bucket still full
+
+        sec_res, ui_res, chat_res, away_res, cam_res = await asyncio.gather(
+            gw.execute_plan(
+                [ProposedAction(domain="light", service="turn_on", entity_id="light.sec_gate", manager="security_vision_deterrent")],
+                mode="full_auto",
+            ),
+            gw.execute_plan(
+                [ProposedAction(domain="light", service="turn_off", entity_id="light.user_ui", manager="api_gateway")],
+                mode="full_auto",
+            ),
+            gw.execute_plan(
+                [ProposedAction(domain="light", service="turn_off", entity_id="light.user_chat", manager="butler_chat")],
+                mode="full_auto",
+            ),
+            gw.execute_plan(
+                [ProposedAction(domain="light", service="turn_off", entity_id="light.preset_away", manager="butler_away")],
+                mode="full_auto",
+            ),
+            gw.execute_plan(
+                [ProposedAction(domain="light", service="turn_off", entity_id="light.preset_cam", manager="butler_camera_occupancy")],
+                mode="full_auto",
+            ),
+        )
+        for lbl, res_list in (
+            ("security", sec_res),
+            ("user_ui", ui_res),
+            ("user_chat", chat_res),
+            ("preset_away", away_res),
+            ("preset_cam", cam_res),
+        ):
+            assert res_list[0].allowed and res_list[0].executed, f"{lbl} was unexpectedly blocked: {res_list[0].policy_reason}"
+
+        # 4. Detached utilities loop vs watchdog + non-overlapping utilities.tick()
+        cfg_dir = tmp_path / "cfg_v263"
+        cfg_dir.mkdir()
+        for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+            (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+        monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+        cfg = AppConfig(base_dir=tmp_path)
+        cfg.settings.setdefault("supervisor", {})["health_check_interval_sec"] = 0.03
+        cfg.settings["supervisor"]["utilities_tick_interval_sec"] = 0.03
+        cfg.settings["supervisor"]["ai_health_check_interval_sec"] = 9999
+
+        class _DummyWS:
+            connected = True
+            reconnect_count = 0
+            last_message_age_sec = 0.0
+            _on_reconnect = None
+
+            async def run_forever(self):
+                await asyncio.sleep(10)
+
+            def stop(self):
+                pass
+
+        mem = MemoryEngine(tmp_path / "v263_sup.db")
+        await mem.initialize()
+        sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem)  # type: ignore[arg-type]
+
+        active_ticks = 0
+        max_active_ticks = 0
+        total_entered_ticks = 0
+
+        async def _slow_tick_body(now_dt=None, now_ts=None):
+            nonlocal active_ticks, max_active_ticks, total_entered_ticks
+            total_entered_ticks += 1
+            active_ticks += 1
+            max_active_ticks = max(max_active_ticks, active_ticks)
+            try:
+                await asyncio.sleep(0.15)
+                return {"ok": True}
+            finally:
+                active_ticks -= 1
+
+        monkeypatch.setattr(sup.utilities, "_run_tick_body", _slow_tick_body)
+
+        # (a) 3 simultaneous utilities.tick() calls must NEVER overlap (only 1 enters, 2 skipped cleanly)
+        tick_outs = await asyncio.gather(sup.utilities.tick(), sup.utilities.tick(), sup.utilities.tick())
+        assert max_active_ticks == 1
+        assert total_entered_ticks == 1
+        assert sum(1 for o in tick_outs if o.get("ok")) == 1
+
+        # (b) Watchdog runs independently of a slow utilities.tick() in _utilities_loop!
+        watchdog_cycles = 0
+
+        class _CountingWS(_DummyWS):
+            @property
+            def last_message_age_sec(self):
+                nonlocal watchdog_cycles
+                watchdog_cycles += 1
+                return 0.0
+
+        sup.ha_ws = _CountingWS()  # type: ignore[assignment]
+        sup._watchdog_task = asyncio.create_task(sup._watchdog_loop())
+        sup._utilities_task = asyncio.create_task(sup._utilities_loop())
+        try:
+            await asyncio.sleep(0.22)
+            # While slow utilities ticks take 0.15s each, watchdog (0.03s) must have iterated >= 4 times unobstructed!
+            assert watchdog_cycles >= 4
+            assert max_active_ticks == 1
+        finally:
+            await sup.stop()
+            await mem.close()
+    finally:
+        await ha.close()

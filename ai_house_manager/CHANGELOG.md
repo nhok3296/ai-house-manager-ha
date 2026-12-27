@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.6.3 — Củng cố Rate Limit, Vòng lặp Utilities & Kiểm thử Thực thi Thật (Pre-Stage 3 Hardening)
+- **Tách biệt hạn mức Rate Limit theo nhóm nguồn lệnh (`ai` / `security` / `user` / `preset_rule`)**:
+  - Lệnh an ninh (`security_vision_deterrent`, `security_manager`), lệnh trực tiếp từ người dùng (`api_gateway`, `butler_chat`, `user_direct_ui`) và lệnh tắt theo quy tắc cài sẵn (`butler_away`, `butler_room_away`, `butler_camera_occupancy`, `butler_curtain`, `butler_robot`, `butler_custom`) dùng **hạn mức riêng**, tuyệt đối không bị vòng lặp AI chiếm hết suất.
+- **Giữ suất Rate Limit nguyên tử ngay lúc kiểm tra (`reserve_rate_limit=True`)**:
+  - `PolicyEngine.validate_action(..., reserve_rate_limit=True)` khóa `threading.Lock` và giữ chỗ ngay thời điểm kiểm duyệt trong `ActionGateway.execute_plan()`, chặn triệt để tình huống nhiều lệnh song song trên nhiều thiết bị khác nhau cùng lọt qua cửa trước khi lệnh đầu tiên chạy xong.
+- **Tách `utilities.tick()` ra khỏi `_watchdog_loop()` & chống chạy chồng**:
+  - `Supervisor` chạy `_utilities_loop()` độc lập với `_watchdog_loop()` (pacing tắt cả nhà hoặc kiểm tra AI Vision không làm đứng watchdog), đồng thời `ButlerUtilitiesEngine.tick()` khóa `_tick_lock` bỏ qua lượt mới nếu lượt cũ chưa xong để 2 tick không bao giờ chồng lên nhau.
+- **Bỏ `"testclient"` khỏi `_TRUSTED_LOCAL_PEERS` & kiểm thử qua `HARestClient.call_service` + middleware thật**:
+  - `_TRUSTED_LOCAL_PEERS` chỉ giữ đúng 3 địa chỉ cục bộ/Ingress thật (`127.0.0.1`, `::1`, `172.30.32.2`).
+  - Bộ test gọi `HARestClient.call_service` thật qua `httpx.MockTransport` và gửi HTTP request thật qua FastAPI `api_auth_middleware`.
+
 ## 2.6.2 — Bản vá An toàn, Bảo mật & Đồng thời khẩn cấp (Security & Safety Hotfix)
 - **Khóa bất biến `IMMUTABLE_SAFETY_INVARIANTS` trong Python & sửa lỗi glob `*soc*`**:
   - Mọi domain/dịch vụ/entity nguy hiểm (`modbus`, `lock`, `automation`, `*inverter*`, `*soc*`, `*camera*`...) được khóa cứng trong `PolicyEngine` — không thể bị xóa hay vô hiệu hóa kể cả khi file `policies.yaml` hay `POST /setup/config` gửi lên cấu hình rỗng.
