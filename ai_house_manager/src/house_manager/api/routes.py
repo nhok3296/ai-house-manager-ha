@@ -682,6 +682,33 @@ async def search_memory(
     }
 
 
+class ReasonRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+    domain_hint: str = "general"
+    tier: str = "reasoning"
+
+
+@router.post("/ai/reason")
+async def run_reasoning(body: ReasonRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    result = await sup.reasoning_engine.analyze(
+        body.question,
+        domain_hint=body.domain_hint,
+        tier=body.tier,
+    )
+    return result.to_dict()
+
+
+@router.get("/ai/router/stats")
+async def get_router_stats(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return {
+        "router": sup.model_router.get_stats(),
+        "tools": sup.tool_registry.list_specs(),
+        "recent_tool_calls": sup.tool_registry.get_recent_audit(limit=20),
+    }
+
+
 @router.post("/sync")
 async def sync_states(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor

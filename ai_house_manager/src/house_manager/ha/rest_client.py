@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import logging
 import re
@@ -258,6 +259,76 @@ class HARestClient:
             eid: (str(parsed[eid]).strip() if parsed.get(eid) else None)
             for eid in clean_eids
         }
+
+    async def get_history(
+        self,
+        entity_ids: list[str],
+        *,
+        hours_back: float = 2.0,
+        end_time: datetime.datetime | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Fetch minimal historical state series from HA /api/history/period for root-cause analysis."""
+        clean_eids: list[str] = []
+        seen: set[str] = set()
+        for raw in entity_ids:
+            eid = str(raw or "").strip().lower()
+            if eid and eid not in seen and _SAFE_ENTITY_ID_RE.match(eid):
+                seen.add(eid)
+                clean_eids.append(eid)
+            if len(clean_eids) >= 8:
+                break
+        if not clean_eids:
+            return {}
+
+        hrs = max(0.05, min(float(hours_back), 48.0))
+        end_utc = (
+            end_time.astimezone(datetime.timezone.utc)
+            if end_time is not None and end_time.tzinfo is not None
+            else datetime.datetime.now(datetime.timezone.utc)
+        )
+        start_utc = end_utc - datetime.timedelta(hours=hrs)
+        start_iso = start_utc.isoformat()
+        params = {
+            "filter_entity_id": ",".join(clean_eids),
+            "minimal_response": "1",
+            "no_attributes": "1",
+            "end_time": end_utc.isoformat(),
+        }
+
+        for attempt in range(2):
+            client = await self._get_client()
+            try:
+                resp = await client.get(f"/api/history/period/{start_iso}", params=params)
+                resp.raise_for_status()
+                raw_data = resp.json()
+                out: dict[str, list[dict[str, Any]]] = {eid: [] for eid in clean_eids}
+                if isinstance(raw_data, list):
+                    for series in raw_data:
+                        if not isinstance(series, list) or not series:
+                            continue
+                        first = series[0] if isinstance(series[0], dict) else {}
+                        eid = str(first.get("entity_id") or "").strip().lower()
+                        if not eid or eid not in out:
+                            continue
+                        points: list[dict[str, Any]] = []
+                        for pt in series:
+                            if not isinstance(pt, dict):
+                                continue
+                            points.append(
+                                {
+                                    "state": pt.get("state"),
+                                    "last_changed": pt.get("last_changed") or pt.get("last_updated"),
+                                }
+                            )
+                        out[eid] = points
+                return out
+            except (httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                if attempt == 0:
+                    logger.debug("Retrying HA get_history after transient %s", type(exc).__name__)
+                    await self.close()
+                    continue
+                raise
+        return {eid: [] for eid in clean_eids}
 
     async def get_image_entity_bytes(self, image_entity_id: str) -> bytes | None:
         """Fetch raw image bytes from a Frigate/HA image.* entity via entity_picture."""

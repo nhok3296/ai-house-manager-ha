@@ -16,8 +16,11 @@ from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.event_engine import EventEngine, NormalizedEvent
 from house_manager.engines.home_state_model import HomeStateModel, select_telemetry_entities_for_template
 from house_manager.engines.memory_engine import MemoryEngine
+from house_manager.engines.model_router import ModelRouter
 from house_manager.engines.notifier import CAMERA_LABELS, ZaloNotifier
 from house_manager.engines.policy_engine import ProposedAction
+from house_manager.engines.reasoning_engine import ReasoningEngine
+from house_manager.engines.tool_registry import ToolRegistry
 from house_manager.ha.rest_client import HARestClient
 from house_manager.ha.ws_client import HAWebSocketClient
 from house_manager.managers.energy_manager import EnergyManager
@@ -99,6 +102,10 @@ class Supervisor:
         self.utilities = ButlerUtilitiesEngine(self, cfg=config.settings.get("butler_utilities"))
         if self.notifier is not None:
             self.notifier.attach_tts_mirror(self.utilities.speak_zalo_mirror)
+        # Stage 3+: Tool Registry, Multi-Model Router, and ReAct Reasoning Engine
+        self.tool_registry = ToolRegistry(self)
+        self.model_router = ModelRouter(self.ai_brain, cfg=config.settings.get("model_router"))
+        self.reasoning_engine = ReasoningEngine(self.tool_registry, self.model_router, max_steps=3)
 
     @property
     def current_mode(self) -> str:
@@ -1266,11 +1273,19 @@ class Supervisor:
                 "model": str(res.get("model_used") or ""),
                 "used_fallback": bool(res.get("used_fallback", False)),
             }
-            exec_res = await self.action_gateway.execute_plan(
-                actions,
-                mode=self._runtime_mode,
-                ai_meta=chat_ai_meta,
-            )
+            if len(actions) > 5:
+                exec_res = await self.action_gateway.execute_plan_paced(
+                    actions,
+                    mode=self._runtime_mode,
+                    batch_size=5,
+                    ai_meta=chat_ai_meta,
+                )
+            else:
+                exec_res = await self.action_gateway.execute_plan(
+                    actions,
+                    mode=self._runtime_mode,
+                    ai_meta=chat_ai_meta,
+                )
             exec_dicts = [r.to_dict() for r in exec_res]
             reply = self._reconcile_chat_reply_with_execution(reply, exec_res)
             await self.memory_engine.log_decision(
