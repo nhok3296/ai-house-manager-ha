@@ -10,6 +10,7 @@ from typing import Any
 from house_manager.config import AppConfig
 from house_manager.engines.action_gateway import ActionGateway
 from house_manager.engines.ai_brain import AIBrain
+from house_manager.engines.approval_queue import ApprovalQueue
 from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
 from house_manager.engines.butler_voice import ButlerVoiceEngine
 from house_manager.engines.context_engine import ContextEngine
@@ -18,7 +19,11 @@ from house_manager.engines.home_state_model import HomeStateModel, select_teleme
 from house_manager.engines.memory_engine import MemoryEngine
 from house_manager.engines.model_router import ModelRouter
 from house_manager.engines.notifier import CAMERA_LABELS, ZaloNotifier
-from house_manager.engines.policy_engine import ProposedAction
+from house_manager.engines.policy_engine import (
+    ProposedAction,
+    normalize_autonomy_mode,
+    to_legacy_policy_mode,
+)
 from house_manager.engines.reasoning_engine import ReasoningEngine
 from house_manager.engines.tool_registry import ToolRegistry
 from house_manager.ha.rest_client import HARestClient
@@ -102,21 +107,32 @@ class Supervisor:
         self.utilities = ButlerUtilitiesEngine(self, cfg=config.settings.get("butler_utilities"))
         if self.notifier is not None:
             self.notifier.attach_tts_mirror(self.utilities.speak_zalo_mirror)
-        # Stage 3+: Tool Registry, Multi-Model Router, and ReAct Reasoning Engine
+        # Stage 3+: Tool Registry, Multi-Model Router, ReAct Reasoning Engine & ApprovalQueue
         self.tool_registry = ToolRegistry(self)
         self.model_router = ModelRouter(self.ai_brain, cfg=config.settings.get("model_router"))
         self.reasoning_engine = ReasoningEngine(self.tool_registry, self.model_router, max_steps=3)
+        self.approval_queue = ApprovalQueue(
+            self.memory_engine,
+            self.action_gateway,
+            self.context_engine,
+            notifier=self.notifier,
+        )
 
     @property
     def current_mode(self) -> str:
         return self._runtime_mode
 
+    @property
+    def autonomy_mode(self) -> str:
+        return normalize_autonomy_mode(self._runtime_mode)
+
     def set_mode(self, new_mode: str) -> None:
+        mapped = to_legacy_policy_mode(new_mode)
         valid_modes = set(self.config.policies.get("modes", {}).keys())
-        if new_mode not in valid_modes:
-            raise ValueError(f"Mode không hợp lệ: {new_mode}. Hợp lệ: {sorted(valid_modes)}")
-        self._runtime_mode = new_mode
-        logger.info("Supervisor mode switched to: %s", new_mode)
+        if mapped not in valid_modes:
+            raise ValueError(f"Mode không hợp lệ: {new_mode}. Hợp lệ: {sorted(valid_modes)} hoặc OBSERVE/SUGGEST/AUTO")
+        self._runtime_mode = mapped
+        logger.info("Supervisor mode switched to: %s (%s)", mapped, normalize_autonomy_mode(mapped))
 
     @property
     def kill_switch_active(self) -> bool:
@@ -307,6 +323,7 @@ class Supervisor:
     async def start(self) -> None:
         """Initialize memory, sync HA states, and launch background WS + watchdog."""
         await self.memory_engine.initialize()
+        await self.approval_queue.initialize()
         if hasattr(self.memory_engine, "prune_old_records"):
             await self.memory_engine.prune_old_records()
         if self.config.house_profile:
@@ -1133,6 +1150,84 @@ class Supervisor:
             )
         return None
 
+    async def dispatch_governed_actions(
+        self,
+        actions: list[ProposedAction],
+        *,
+        server_origin: str,
+        summary: str,
+        reason: str = "",
+        plan_id: str | None = None,
+        ai_meta: dict[str, Any] | None = None,
+        context_overrides: dict[str, Any] | None = None,
+        home_state: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Single Autonomy Gate: stamps trusted server_origin, routes through 3×4×4 matrix to execute / ApprovalQueue / deny."""
+        hs = home_state if home_state is not None else self.get_home_state()
+        policy = self.action_gateway._policy
+
+        to_execute: list[ProposedAction] = []
+        to_approve: list[ProposedAction] = []
+        to_deny: list[ProposedAction] = []
+        highest_approval_risk = "SAFE_AUTO"
+        risk_rank = {"SAFE_AUTO": 1, "COMFORT_CONDITIONAL": 2, "SENSITIVE_CONFIRM": 3, "FORBIDDEN": 4}
+
+        for act in actions:
+            # Stamp server_origin strictly in Python server code (never trusting LLM/client origin!)
+            act.command_origin = server_origin
+            aut = policy.evaluate_autonomy(
+                act,
+                mode=self._runtime_mode,
+                context_snapshot=hs,
+                server_origin=server_origin,
+            )
+            if aut.outcome == "execute":
+                to_execute.append(act)
+            elif aut.outcome == "require_approval":
+                to_approve.append(act)
+                if risk_rank.get(aut.risk_tier, 1) > risk_rank.get(highest_approval_risk, 1):
+                    highest_approval_risk = aut.risk_tier
+            else:
+                to_deny.append(act)
+
+        exec_results: list[Any] = []
+        run_list = to_execute + to_deny
+        if run_list:
+            if len(run_list) > 5:
+                exec_results = await self.action_gateway.execute_plan_paced(
+                    run_list,
+                    mode=self._runtime_mode,
+                    batch_size=5,
+                    context_overrides=context_overrides,
+                    ai_meta=ai_meta,
+                    plan_id=plan_id,
+                )
+            else:
+                exec_results = await self.action_gateway.execute_plan(
+                    run_list,
+                    mode=self._runtime_mode,
+                    context_overrides=context_overrides,
+                    ai_meta=ai_meta,
+                    plan_id=plan_id,
+                )
+
+        pending_approval: dict[str, Any] | None = None
+        if to_approve:
+            pending_approval = await self.approval_queue.enqueue(
+                to_approve,
+                command_origin=server_origin,
+                risk_tier=highest_approval_risk,
+                summary=summary,
+                reason=reason,
+                plan_id=plan_id,
+                ai_meta=ai_meta,
+            )
+
+        return {
+            "exec_results": exec_results,
+            "pending_approval": pending_approval,
+        }
+
     async def chat_with_butler(
         self,
         message: str,
@@ -1266,6 +1361,7 @@ class Supervisor:
             reply = "Dạ em đã kiểm tra tình trạng ngôi nhà theo đúng yêu cầu của gia đình rồi ạ."
 
         exec_dicts: list[dict[str, Any]] = []
+        pending_approval: dict[str, Any] | None = None
         actions = res.get("actions") or []
         if actions:
             chat_ai_meta = {
@@ -1273,21 +1369,30 @@ class Supervisor:
                 "model": str(res.get("model_used") or ""),
                 "used_fallback": bool(res.get("used_fallback", False)),
             }
-            if len(actions) > 5:
-                exec_res = await self.action_gateway.execute_plan_paced(
-                    actions,
-                    mode=self._runtime_mode,
-                    batch_size=5,
-                    ai_meta=chat_ai_meta,
-                )
-            else:
-                exec_res = await self.action_gateway.execute_plan(
-                    actions,
-                    mode=self._runtime_mode,
-                    ai_meta=chat_ai_meta,
-                )
+            dispatch_out = await self.dispatch_governed_actions(
+                actions,
+                server_origin="chat_ai_extracted",
+                summary=f"Lệnh từ Chat: {msg_clean[:100]}",
+                reason="Lệnh được AI trích xuất từ cuộc hội thoại Chat",
+                ai_meta=chat_ai_meta,
+                home_state=home_state,
+            )
+            exec_res = dispatch_out["exec_results"]
+            pending_approval = dispatch_out["pending_approval"]
             exec_dicts = [r.to_dict() for r in exec_res]
-            reply = self._reconcile_chat_reply_with_execution(reply, exec_res)
+            if exec_res:
+                reply = self._reconcile_chat_reply_with_execution(reply, exec_res)
+            if pending_approval is not None:
+                appr_names = ", ".join(
+                    str(a.get("entity_id") or a.get("service"))
+                    for a in (pending_approval.get("actions") or [])
+                )
+                appr_note = (
+                    f"Dạ ở chế độ {self.autonomy_mode}, em đã đưa lệnh ({appr_names}) vào "
+                    f"Hàng đợi chờ duyệt (mã {pending_approval['id']}, hiệu lực {int(pending_approval['ttl_sec'] // 60)} phút) "
+                    f"để gia đình xác nhận trước khi thực thi ạ."
+                )
+                reply = f"{reply}\n\n{appr_note}" if exec_res else appr_note
             await self.memory_engine.log_decision(
                 {
                     "manager": "butler_chat",
@@ -1343,12 +1448,14 @@ class Supervisor:
         return {
             "reply": reply,
             "actions": exec_dicts,
+            "pending_approval": pending_approval,
             "vision": vision_out,
             "captured_preference": captured_pref,
             "provider_used": res.get("provider_used"),
             "model_used": res.get("model_used"),
             "latency_ms": res.get("latency_ms", 0),
             "mode": self._runtime_mode,
+            "autonomy_mode": self.autonomy_mode,
             "error": res.get("error"),
         }
 
@@ -1579,6 +1686,7 @@ class Supervisor:
         return {
             "status": "ok" if (self._last_ha_sync_ok or not self.config.env.ha_token) else "degraded",
             "mode": self._runtime_mode,
+            "autonomy_mode": self.autonomy_mode,
             "kill_switch": self.get_kill_switch_state(),
             "uptime_sec": round(time.time() - self._started_at, 1),
             "ha_rest_synced": self._last_ha_sync_ok,

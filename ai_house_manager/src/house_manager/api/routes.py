@@ -606,12 +606,12 @@ async def set_mode(body: ModeSwitchRequest, request: Request) -> dict[str, Any]:
                 update_env_key(sup.config.base_dir / ".env", "ORCHESTRATOR_MODE", body.mode)
             except Exception:
                 pass
-    return {"mode": sup.current_mode}
+    return {"mode": sup.current_mode, "autonomy_mode": sup.autonomy_mode}
 
 
 @router.post("/actions/execute")
 async def execute_action(body: ActionRequest, request: Request) -> dict[str, Any]:
-    """Execute a single action strictly through PolicyEngine + ActionGateway."""
+    """Execute a single direct UI action strictly through Autonomy Matrix + PolicyEngine + ActionGateway."""
     sup = request.app.state.supervisor
     action = ProposedAction(
         domain=body.domain,
@@ -621,9 +621,19 @@ async def execute_action(body: ActionRequest, request: Request) -> dict[str, Any
         reason=body.reason,
         manager="api_gateway",
         expected_state=body.expected_state,
+        command_origin="user_direct_ui",
     )
-    results = await sup.action_gateway.execute_plan([action], mode=sup.current_mode)
-    return {"result": results[0].to_dict() if results else None}
+    out = await sup.dispatch_governed_actions(
+        [action],
+        server_origin="user_direct_ui",
+        summary=f"Thao tác trực tiếp: {body.domain}.{body.service} ({body.entity_id})",
+        reason=body.reason,
+    )
+    results = out["exec_results"]
+    return {
+        "result": results[0].to_dict() if results else None,
+        "pending_approval": out["pending_approval"],
+    }
 
 
 @router.post("/actions/rollback/{entity_id}")
@@ -707,6 +717,30 @@ async def get_router_stats(request: Request) -> dict[str, Any]:
         "tools": sup.tool_registry.list_specs(),
         "recent_tool_calls": sup.tool_registry.get_recent_audit(limit=20),
     }
+
+
+class ApprovalRejectRequest(BaseModel):
+    reason: str = ""
+
+
+@router.get("/approvals")
+async def list_approvals(request: Request, status: str | None = None, limit: int = 50) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    items = await sup.approval_queue.list_items(status=status, limit=max(1, min(limit, 100)))
+    pending_count = sum(1 for i in items if i.get("status") == "pending")
+    return {"items": items, "pending_count": pending_count}
+
+
+@router.post("/approvals/{approval_id}/approve")
+async def approve_pending_action(approval_id: str, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return await sup.approval_queue.approve(approval_id, mode=sup.current_mode, resolved_by="web_ui")
+
+
+@router.post("/approvals/{approval_id}/reject")
+async def reject_pending_action(approval_id: str, body: ApprovalRejectRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return await sup.approval_queue.reject(approval_id, reason=body.reason, resolved_by="web_ui")
 
 
 @router.post("/sync")

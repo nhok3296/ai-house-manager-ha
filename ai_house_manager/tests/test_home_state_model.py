@@ -787,8 +787,9 @@ async def test_integration_chat_multi_action_auth_killswitch_ha_disconnect_and_w
         assert "kill switch" in res_all_blk["reply"].lower()
         assert ha_states["light.pk"]["state"] == "on" and ha_states["light.bep"]["state"] == "on"
 
-        # 4. Chat multi-action PARTIAL SUCCESS (light.pk OK, lock.main_door blocked)
+        # 4. Chat multi-action PARTIAL SUCCESS in AUTO mode (light.pk OK, lock.main_door blocked)
         await sup.set_kill_switch(False)
+        sup.set_mode("full_auto")
 
         async def _fake_chat_partial(msg, hctx, history=None):
             return {

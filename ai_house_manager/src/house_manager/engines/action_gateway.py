@@ -212,6 +212,7 @@ class ActionGateway:
         context_overrides: dict[str, Any] | None = None,
         ai_meta: dict[str, Any] | None = None,
         plan_id: str | None = None,
+        is_user_approved: bool = False,
     ) -> list[ActionExecutionResult]:
         results: list[ActionExecutionResult] = []
         meta = ai_meta if isinstance(ai_meta, dict) else {}
@@ -247,6 +248,7 @@ class ActionGateway:
                         mode=mode,
                         context_snapshot=snapshot,
                         reserve_rate_limit=True,
+                        is_user_approved=is_user_approved,
                     )
                     decision_allowed = decision.allowed
                     decision_reason = decision.reason
@@ -304,6 +306,8 @@ class ActionGateway:
         batch_size: int = 5,
         context_overrides: dict[str, Any] | None = None,
         ai_meta: dict[str, Any] | None = None,
+        plan_id: str | None = None,
+        is_user_approved: bool = False,
     ) -> list[ActionExecutionResult]:
         """Queue bulk shutoff actions (e.g. away_mode / room_away with >15 devices) across rate-limit windows
         instead of dropping remaining devices mid-way, while stopping immediately if Kill Switch is toggled ON."""
@@ -314,7 +318,12 @@ class ActionGateway:
             if self._policy.kill_switch_active:
                 # Let execute_plan record the clean Kill Switch refusal and stop bulk shutoff immediately
                 chunk_res = await self.execute_plan(
-                    chunk, mode=mode, context_overrides=context_overrides, ai_meta=ai_meta
+                    chunk,
+                    mode=mode,
+                    context_overrides=context_overrides,
+                    ai_meta=ai_meta,
+                    plan_id=plan_id,
+                    is_user_approved=is_user_approved,
                 )
                 all_results.extend(chunk_res)
                 break
@@ -322,7 +331,12 @@ class ActionGateway:
                 for _attempt in range(6):
                     if self._policy.kill_switch_active:
                         res_list = await self.execute_plan(
-                            [act], mode=mode, context_overrides=context_overrides, ai_meta=ai_meta
+                            [act],
+                            mode=mode,
+                            context_overrides=context_overrides,
+                            ai_meta=ai_meta,
+                            plan_id=plan_id,
+                            is_user_approved=is_user_approved,
                         )
                         all_results.extend(res_list)
                         return all_results
@@ -337,7 +351,12 @@ class ActionGateway:
                         await asyncio.sleep(wait_sec + 0.02)
                         continue
                     res_list = await self.execute_plan(
-                        [act], mode=mode, context_overrides=context_overrides, ai_meta=ai_meta
+                        [act],
+                        mode=mode,
+                        context_overrides=context_overrides,
+                        ai_meta=ai_meta,
+                        plan_id=plan_id,
+                        is_user_approved=is_user_approved,
                     )
                     if (
                         res_list

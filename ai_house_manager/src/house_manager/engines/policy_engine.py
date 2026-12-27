@@ -98,9 +98,57 @@ def matches_protected_pattern(entity_id: str, pattern: str) -> bool:
     return fnmatch.fnmatch(eid_l, pat_l)
 
 
+# Server-stamped command origins — NEVER trusted from LLM output or client API payloads.
+VALID_COMMAND_ORIGINS: frozenset[str] = frozenset(
+    {"user_direct_ui", "user_preset_rule", "chat_ai_extracted", "ai_proactive"}
+)
+
+_AUTONOMY_TO_LEGACY_MODE: dict[str, str] = {
+    "observe": "readonly",
+    "readonly": "readonly",
+    "suggest": "stage2_basic",
+    "stage2_basic": "stage2_basic",
+    "auto": "full_auto",
+    "full_auto": "full_auto",
+}
+
+_LEGACY_TO_AUTONOMY_MODE: dict[str, str] = {
+    "readonly": "OBSERVE",
+    "observe": "OBSERVE",
+    "stage2_basic": "SUGGEST",
+    "suggest": "SUGGEST",
+    "full_auto": "AUTO",
+    "auto": "AUTO",
+}
+
+
+def normalize_autonomy_mode(mode: str) -> str:
+    """Map legacy or canonical mode string to canonical 'OBSERVE' | 'SUGGEST' | 'AUTO'."""
+    return _LEGACY_TO_AUTONOMY_MODE.get(str(mode or "").strip().lower(), "OBSERVE")
+
+
+def to_legacy_policy_mode(mode: str) -> str:
+    """Map canonical or legacy mode string to policies.yaml key ('readonly'|'stage2_basic'|'full_auto')."""
+    return _AUTONOMY_TO_LEGACY_MODE.get(str(mode or "").strip().lower(), str(mode or "").strip().lower())
+
+
+def infer_server_command_origin(manager: str) -> str:
+    """Derive trusted server-side command_origin strictly from internal Python manager tag."""
+    mgr = str(manager or "").strip().lower()
+    if mgr in ("api_gateway", "user_direct_ui", "rollback"):
+        return "user_direct_ui"
+    if mgr in SECURITY_RATE_LIMIT_MANAGERS or mgr == "user_preset_rule" or (
+        mgr.startswith("butler_") and mgr != "butler_chat"
+    ):
+        return "user_preset_rule"
+    if mgr == "butler_chat":
+        return "chat_ai_extracted"
+    return "ai_proactive"
+
+
 @dataclass
 class ProposedAction:
-    """An action proposed by an AI manager."""
+    """An action proposed by an AI manager, rule, or user."""
 
     domain: str
     service: str
@@ -109,10 +157,23 @@ class ProposedAction:
     reason: str = ""
     manager: str = "unknown"
     expected_state: str | None = None
+    command_origin: str | None = None
+    auto_confirm: bool = False
 
     @property
     def full_service(self) -> str:
         return f"{self.domain}.{self.service}"
+
+
+@dataclass
+class AutonomyDecision:
+    """Outcome of the 3-mode × 4-risk × 4-origin autonomy matrix."""
+
+    outcome: str  # execute | require_approval | deny
+    autonomy_mode: str  # OBSERVE | SUGGEST | AUTO
+    risk_tier: str  # SAFE_AUTO | COMFORT_CONDITIONAL | SENSITIVE_CONFIRM | FORBIDDEN
+    command_origin: str
+    reason: str
 
 
 @dataclass
@@ -264,6 +325,163 @@ class PolicyEngine:
             decisions.append(self.validate_action(action, mode=mode, context_snapshot=context_snapshot))
         return decisions
 
+    def classify_action_risk(
+        self,
+        action: ProposedAction,
+        context_snapshot: dict[str, Any] | None = None,
+    ) -> str:
+        """Classify an action into 4 strict risk tiers: FORBIDDEN, SENSITIVE_CONFIRM, COMFORT_CONDITIONAL, SAFE_AUTO."""
+        domain = action.domain.strip().lower()
+        service = action.service.strip().lower()
+        full_service = f"{domain}.{service}"
+        entity_id = (action.entity_id or "").strip()
+
+        invariants = self._policies.get("safety_invariants", {})
+        forbidden_domains = set(IMMUTABLE_FORBIDDEN_DOMAINS) | {
+            str(d).lower() for d in invariants.get("forbidden_domains", [])
+        }
+        forbidden_services = set(IMMUTABLE_FORBIDDEN_SERVICES) | {
+            str(s).lower() for s in invariants.get("forbidden_services", [])
+        }
+        protected_patterns = list(IMMUTABLE_PROTECTED_PATTERNS) + [
+            str(p) for p in invariants.get("protected_entity_patterns", [])
+            if str(p) not in IMMUTABLE_PROTECTED_PATTERNS
+        ]
+
+        if domain in forbidden_domains or full_service in forbidden_services:
+            return "FORBIDDEN"
+        if entity_id:
+            for pat in protected_patterns:
+                if matches_protected_pattern(entity_id, pat):
+                    return "FORBIDDEN"
+
+        if domain in NOTIFICATION_ONLY_DOMAINS:
+            return "SAFE_AUTO"
+
+        # Sensitive actions requiring confirmation (scripts, whitelisted switches, turning off AC while occupied/unknown)
+        if domain in ("script", "switch") or bool((action.data or {}).get("_sensitive_confirm")):
+            return "SENSITIVE_CONFIRM"
+        if domain == "climate" and service == "turn_off":
+            mgr = (action.manager or "").strip().lower()
+            if mgr in ("butler_room_away", "butler_away", "butler_morning_ac"):
+                return "COMFORT_CONDITIONAL"
+            # If snapshot indicates this AC is in a confirmed empty room -> COMFORT_CONDITIONAL, else SENSITIVE_CONFIRM
+            if context_snapshot:
+                hs_anom = (context_snapshot.get("anomalies") or {}).get("ac_in_empty_rooms") or []
+                if any(a.get("entity_id") == entity_id for a in hs_anom):
+                    return "COMFORT_CONDITIONAL"
+            return "SENSITIVE_CONFIRM"
+
+        if domain in ("cover", "vacuum") or (domain == "climate" and service == "set_hvac_mode"):
+            return "COMFORT_CONDITIONAL"
+        if domain == "light" and service == "turn_on" and (action.manager or "").strip().lower() == "security_vision_deterrent":
+            return "COMFORT_CONDITIONAL"
+
+        return "SAFE_AUTO"
+
+    def evaluate_autonomy(
+        self,
+        action: ProposedAction,
+        mode: str,
+        context_snapshot: dict[str, Any] | None = None,
+        *,
+        server_origin: str | None = None,
+        is_user_approved: bool = False,
+    ) -> AutonomyDecision:
+        """Evaluate the 3 modes × 4 risk tiers × 4 server-stamped command_origin matrix (including A3)."""
+        auto_mode = normalize_autonomy_mode(mode)
+        # Always trust server_origin parameter or internal manager tag; ignore untrusted origins
+        origin = (
+            server_origin
+            if server_origin in VALID_COMMAND_ORIGINS
+            else infer_server_command_origin(action.manager)
+        )
+        risk = self.classify_action_risk(action, context_snapshot=context_snapshot)
+        domain = action.domain.strip().lower()
+
+        if self._kill_switch_active and domain not in NOTIFICATION_ONLY_DOMAINS:
+            return AutonomyDecision(
+                outcome="deny",
+                autonomy_mode=auto_mode,
+                risk_tier=risk,
+                command_origin=origin,
+                reason="Kill Switch khẩn cấp đang BẬT — toàn bộ điều khiển thiết bị đã bị đóng băng",
+            )
+        if risk == "FORBIDDEN":
+            return AutonomyDecision(
+                outcome="deny",
+                autonomy_mode=auto_mode,
+                risk_tier=risk,
+                command_origin=origin,
+                reason=f"Hành động thuộc nhóm CẤM TUYỆT ĐỐI (FORBIDDEN): {action.full_service} ({action.entity_id})",
+            )
+        if domain in NOTIFICATION_ONLY_DOMAINS:
+            return AutonomyDecision("execute", auto_mode, risk, origin, "Thông báo luôn được phép")
+
+        if auto_mode == "OBSERVE":
+            return AutonomyDecision(
+                outcome="deny",
+                autonomy_mode=auto_mode,
+                risk_tier=risk,
+                command_origin=origin,
+                reason="Chế độ Quan sát (OBSERVE) chỉ đọc và phân tích, không điều khiển thiết bị",
+            )
+
+        if is_user_approved:
+            return AutonomyDecision(
+                outcome="execute",
+                autonomy_mode=auto_mode,
+                risk_tier=risk,
+                command_origin=origin,
+                reason="Đã được người dùng duyệt và vượt qua kiểm tra lại an toàn",
+            )
+
+        if auto_mode == "SUGGEST":
+            # A1: direct UI & user preset rules (SAFE_AUTO & COMFORT_CONDITIONAL, incl. deterrent light & room/house away) run immediately
+            if origin in ("user_direct_ui", "user_preset_rule") and risk in ("SAFE_AUTO", "COMFORT_CONDITIONAL"):
+                return AutonomyDecision(
+                    outcome="execute",
+                    autonomy_mode=auto_mode,
+                    risk_tier=risk,
+                    command_origin=origin,
+                    reason=f"Cho phép chạy ngay theo nhóm A1 ({origin} × {risk})",
+                )
+            # A2, A3, B1 (chat_ai_extracted), B2, B3 -> require approval in SUGGEST
+            return AutonomyDecision(
+                outcome="require_approval",
+                autonomy_mode=auto_mode,
+                risk_tier=risk,
+                command_origin=origin,
+                reason=f"Chế độ Đề xuất (SUGGEST) yêu cầu xác nhận cho {origin} × {risk}",
+            )
+
+        # AUTO mode
+        if risk == "SENSITIVE_CONFIRM":
+            # A2 & A3: only run without prompt if explicit auto_confirm=True was configured by user; B3 (AI/chat) ALWAYS asks!
+            if origin in ("user_direct_ui", "user_preset_rule") and bool(action.auto_confirm):
+                return AutonomyDecision(
+                    outcome="execute",
+                    autonomy_mode=auto_mode,
+                    risk_tier=risk,
+                    command_origin=origin,
+                    reason=f"Cho phép chạy theo cờ auto_confirm tường minh ({origin} × SENSITIVE_CONFIRM)",
+                )
+            return AutonomyDecision(
+                outcome="require_approval",
+                autonomy_mode=auto_mode,
+                risk_tier=risk,
+                command_origin=origin,
+                reason=f"Hành động nhạy cảm ({origin} × SENSITIVE_CONFIRM) bắt buộc chờ duyệt",
+            )
+
+        return AutonomyDecision(
+            outcome="execute",
+            autonomy_mode=auto_mode,
+            risk_tier=risk,
+            command_origin=origin,
+            reason=f"Chế độ Tự động (AUTO) cho phép thực thi ({origin} × {risk})",
+        )
+
     def validate_action(
         self,
         action: ProposedAction,
@@ -271,7 +489,9 @@ class PolicyEngine:
         context_snapshot: dict[str, Any] | None = None,
         *,
         reserve_rate_limit: bool = False,
+        is_user_approved: bool = False,
     ) -> PolicyDecision:
+        mode = to_legacy_policy_mode(mode)
         domain = action.domain.strip().lower()
         service = action.service.strip().lower()
         full_service = f"{domain}.{service}"
@@ -315,8 +535,9 @@ class PolicyEngine:
                         action,
                     )
 
-        # 2. Mode permissions
-        mode_cfg = self._policies.get("modes", {}).get(mode)
+        # 2. Mode permissions (when user explicitly approved a pending item in SUGGEST, allow full_auto domain set still gated by invariants)
+        effective_mode = "full_auto" if (is_user_approved and mode == "stage2_basic") else mode
+        mode_cfg = self._policies.get("modes", {}).get(effective_mode)
         if not mode_cfg:
             return PolicyDecision(False, f"Chế độ vận hành không hợp lệ: {mode}", action)
 
