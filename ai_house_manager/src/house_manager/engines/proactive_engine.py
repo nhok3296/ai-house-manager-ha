@@ -1,0 +1,372 @@
+"""Proactive Intelligence Engine: 0-LLM anomaly detection, importance scoring, anti-spam, and direct Zalo escalation."""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from house_manager.engines.policy_engine import ProposedAction
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ProactiveIncident:
+    """A deterministic household anomaly detected without invoking an LLM."""
+
+    topic_key: str
+    entity_id: str | None
+    severity: str  # info | advisory | high | critical
+    score: int  # 0..100
+    title: str
+    summary: str
+    needs_reasoning: bool = False
+    direct_zalo_alert: bool = False
+    suggested_actions: list[ProposedAction] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "topic_key": self.topic_key,
+            "entity_id": self.entity_id,
+            "severity": self.severity,
+            "score": self.score,
+            "title": self.title,
+            "summary": self.summary,
+            "needs_reasoning": self.needs_reasoning,
+            "direct_zalo_alert": self.direct_zalo_alert,
+            "suggested_actions_count": len(self.suggested_actions),
+            "metadata": dict(self.metadata),
+        }
+
+
+class ProactiveEngine:
+    """Detects 6 anomaly classes deterministically (0 LLM), filters spam, alerts Zalo directly on critical faults,
+    and escalates complex multi-factor incidents to ReasoningEngine & PlanningEngine."""
+
+    def __init__(self, supervisor: Any, *, advisory_cooldown_sec: float = 3600.0, critical_cooldown_sec: float = 1800.0) -> None:
+        self._sup = supervisor
+        self._advisory_cooldown = advisory_cooldown_sec
+        self._critical_cooldown = critical_cooldown_sec
+        self._last_emitted: dict[tuple[str, str], float] = {}
+        self._last_scan_result: dict[str, Any] = {"ts": 0.0, "incidents": []}
+
+    def detect_anomalies(self, home_state: dict[str, Any]) -> list[ProactiveIncident]:
+        """Pure 0-LLM Python detection across 6 anomaly classes."""
+        incidents: list[ProactiveIncident] = []
+        anom = home_state.get("anomalies") or {}
+        en = home_state.get("energy") or {}
+        dh = home_state.get("device_health") or {}
+        pres = home_state.get("presence") or {}
+        dc = home_state.get("device_counts") or {}
+        local_hour = int(home_state.get("local_hour", 12))
+
+        # 1. AC running long in confirmed empty room
+        for ac in anom.get("ac_in_empty_rooms") or []:
+            rt = ac.get("runtime_minutes")
+            if rt is not None and rt < 20:
+                continue
+            eid = ac["entity_id"]
+            incidents.append(
+                ProactiveIncident(
+                    topic_key="proactive_ac_empty_room",
+                    entity_id=eid,
+                    severity="high",
+                    score=75,
+                    title="❄️ Điều hòa chạy trong phòng trống",
+                    summary=(
+                        f"{ac.get('name')} ({ac.get('room')}) đang bật {ac.get('hvac_mode')} "
+                        f"{f'{rt} phút ' if rt is not None else ''}khi phòng không có người."
+                    ),
+                    needs_reasoning=False,
+                    direct_zalo_alert=True,
+                    suggested_actions=[
+                        ProposedAction(
+                            domain="climate",
+                            service="turn_off",
+                            entity_id=eid,
+                            reason=f"Tắt {ac.get('name')} vì phòng {ac.get('room')} đang trống",
+                            manager="ai_proactive",
+                            expected_state="off",
+                        )
+                    ],
+                    metadata=dict(ac),
+                )
+            )
+
+        # 2. Battery rapid drain / evening shortage risk
+        soc = en.get("battery_soc_pct")
+        pv_kw = en.get("pv_power_kw")
+        load_kw = en.get("load_power_kw")
+        soc_rate = en.get("soc_rate_pct_per_hour")
+        est_hrs = en.get("estimated_hours_to_reserve")
+        pred = en.get("prediction") or {}
+        rapid_drain = (
+            en.get("enabled")
+            and en.get("battery_flow") == "discharging"
+            and (
+                (soc_rate is not None and soc_rate <= -10.0)
+                or (pred.get("reliable") and est_hrs is not None and est_hrs <= 3.0)
+                or (soc is not None and soc <= 40.0 and (pv_kw is not None and pv_kw <= 1.0) and (load_kw is not None and load_kw >= 2.0))
+            )
+        )
+        if rapid_drain:
+            heavy_names = ", ".join(str(h.get("name")) for h in (en.get("heavy_loads_active") or [])[:5])
+            incidents.append(
+                ProactiveIncident(
+                    topic_key="proactive_battery_rapid_drain",
+                    entity_id="battery_system",
+                    severity="high" if (soc is None or soc > 25.0) else "critical",
+                    score=85 if (soc is not None and soc <= 25.0) else 78,
+                    title="🔋 Pin lưu trữ giảm nhanh — cần tối ưu tải",
+                    summary=(
+                        f"Pin còn {soc}% (đang xả {en.get('battery_power_kw')} kW, PV {pv_kw} kW, tải {load_kw} kW"
+                        f"{f', ước còn {est_hrs}h tới ngưỡng dự trữ' if est_hrs is not None else ''})."
+                        + (f" Tải lớn đang bật: {heavy_names}." if heavy_names else "")
+                    ),
+                    needs_reasoning=True,
+                    direct_zalo_alert=True,
+                    metadata={"soc": soc, "pv_kw": pv_kw, "load_kw": load_kw, "est_hrs": est_hrs},
+                )
+            )
+
+        # 3. PV underperformance during peak midday hours (10:00–14:30)
+        pv_peak = float(en.get("pv_peak_w") or 0.0)
+        pv_w = en.get("pv_power_w")
+        if (
+            en.get("enabled")
+            and pv_peak >= 2000.0
+            and pv_w is not None
+            and 10 <= local_hour <= 14
+            and pv_w < (pv_peak * 0.08)
+            and (dh.get("critical_offline_count") or 0) == 0
+        ):
+            incidents.append(
+                ProactiveIncident(
+                    topic_key="proactive_pv_low",
+                    entity_id="pv_system",
+                    severity="advisory",
+                    score=58,
+                    title="☀️ Sản lượng điện mặt trời thấp bất thường giữa trưa",
+                    summary=(
+                        f"Công suất PV hiện chỉ đạt {en.get('pv_power_kw')} kW "
+                        f"(< 8% công suất đỉnh {round(pv_peak / 1000.0, 1)} kW) trong khung giờ trưa."
+                    ),
+                    needs_reasoning=True,
+                    direct_zalo_alert=False,
+                    metadata={"pv_w": pv_w, "pv_peak_w": pv_peak},
+                )
+            )
+
+        # 4. Critical devices offline (>= 15 min) or telemetry stale (via /api/template)
+        for off in dh.get("critical_offline_entities") or []:
+            eid = off["entity_id"]
+            incidents.append(
+                ProactiveIncident(
+                    topic_key="proactive_critical_offline",
+                    entity_id=eid,
+                    severity="critical",
+                    score=92,
+                    title="⚠️ Thiết bị trọng yếu mất kết nối",
+                    summary=(
+                        f"{off.get('name')} ({eid}) đang ở trạng thái '{off.get('state')}' "
+                        f"đã {off.get('offline_minutes')} phút — vui lòng kiểm tra kết nối trên Home Assistant."
+                    ),
+                    needs_reasoning=False,
+                    direct_zalo_alert=True,
+                    metadata=dict(off),
+                )
+            )
+
+        for st in dh.get("stale_entities") or []:
+            eid = st["entity_id"]
+            incidents.append(
+                ProactiveIncident(
+                    topic_key="proactive_telemetry_stale",
+                    entity_id=eid,
+                    severity="high",
+                    score=70,
+                    title="📡 Cảm biến telemetry đứng số bất thường",
+                    summary=(
+                        f"{st.get('name')} chưa cập nhật số liệu mới đã {st.get('stale_minutes')} phút "
+                        f"(ngưỡng {st.get('threshold_minutes')} phút)."
+                    ),
+                    needs_reasoning=False,
+                    direct_zalo_alert=True,
+                    metadata=dict(st),
+                )
+            )
+
+        # 5. AC ineffective cooling (especially with open door/window in same room!)
+        for item in anom.get("ac_ineffective_cooling") or []:
+            eid = item["entity_id"]
+            doors = [d.get("name") for d in (item.get("open_doors_in_room") or [])]
+            door_txt = f" — phát hiện cửa đang mở: {', '.join(doors)} gây thất thoát nhiệt" if doors else ""
+            incidents.append(
+                ProactiveIncident(
+                    topic_key="proactive_ac_ineffective",
+                    entity_id=eid,
+                    severity="high" if doors else "advisory",
+                    score=76 if doors else 62,
+                    title="🌡️ Điều hòa chạy lâu nhưng phòng chưa mát",
+                    summary=(
+                        f"{item.get('name')} chạy {item.get('runtime_minutes')} phút ở {item.get('setpoint')}°C "
+                        f"nhưng phòng vẫn {item.get('current_temp')}°C{door_txt}. Gia đình kiểm tra đóng cửa giúp em nhé ạ!"
+                    ),
+                    needs_reasoning=True,
+                    direct_zalo_alert=True,
+                    metadata=dict(item),
+                )
+            )
+
+        # 6. Abnormal high household load OR unlocked main lock late at night / away
+        if load_kw is not None and load_kw >= 6.5:
+            incidents.append(
+                ProactiveIncident(
+                    topic_key="proactive_high_load",
+                    entity_id="load_power",
+                    severity="high",
+                    score=80,
+                    title="⚡ Tải điện toàn nhà tăng rất cao",
+                    summary=f"Công suất tiêu thụ đang ở mức {load_kw} kW — vui lòng kiểm tra các thiết bị công suất lớn đang chạy cùng lúc.",
+                    needs_reasoning=True,
+                    direct_zalo_alert=True,
+                    metadata={"load_kw": load_kw},
+                )
+            )
+
+        unlocked_locks = (dc.get("locks") or {}).get("unlocked_entities") or []
+        if unlocked_locks and ((local_hour >= 23 or local_hour < 5) or (not pres.get("family_home") and pres.get("people_away_count", 0) > 0)):
+            lk = unlocked_locks[0]
+            incidents.append(
+                ProactiveIncident(
+                    topic_key="proactive_lock_unlocked",
+                    entity_id=lk["entity_id"],
+                    severity="critical",
+                    score=95,
+                    title="🔓 Cảnh báo khóa cửa chưa khóa",
+                    summary=f"{lk.get('name')} đang ở trạng thái MỞ vào lúc khuya / khi vắng nhà — gia đình kiểm tra ngay nhé ạ!",
+                    needs_reasoning=False,
+                    direct_zalo_alert=True,
+                    metadata=dict(lk),
+                )
+            )
+
+        incidents.sort(key=lambda x: x.score, reverse=True)
+        return incidents
+
+    def _is_in_cooldown(self, inc: ProactiveIncident, now_ts: float) -> bool:
+        key = (inc.topic_key, str(inc.entity_id or ""))
+        last = self._last_emitted.get(key)
+        cd = self._critical_cooldown if inc.severity in ("high", "critical") else self._advisory_cooldown
+        return last is not None and (now_ts - last) < cd
+
+    async def scan_and_act(
+        self,
+        *,
+        home_state: dict[str, Any] | None = None,
+        now_ts: float | None = None,
+        allow_llm_reasoning: bool = True,
+    ) -> dict[str, Any]:
+        """Run 0-LLM detection, suppress spam/rejected suggestions, alert Zalo directly on critical faults,
+        and invoke ReasoningEngine/PlanningEngine when multi-factor optimization is needed."""
+        now = float(now_ts) if now_ts is not None else time.time()
+        hs = home_state if home_state is not None else self._sup.get_home_state()
+        detected = self.detect_anomalies(hs)
+
+        handled: list[dict[str, Any]] = []
+        suppressed: list[dict[str, Any]] = []
+        learning = getattr(self._sup, "learning_engine", None)
+
+        for inc in detected:
+            if self._is_in_cooldown(inc, now):
+                suppressed.append({"topic_key": inc.topic_key, "entity_id": inc.entity_id, "reason": "cooldown"})
+                continue
+            if (
+                learning is not None
+                and inc.severity not in ("critical",)
+                and await learning.is_suggestion_suppressed(inc.topic_key, inc.entity_id)
+            ):
+                suppressed.append({"topic_key": inc.topic_key, "entity_id": inc.entity_id, "reason": "user_rejected_history"})
+                continue
+
+            self._last_emitted[(inc.topic_key, str(inc.entity_id or ""))] = now
+            entry: dict[str, Any] = inc.to_dict()
+            entry["zalo_sent"] = False
+            entry["plan"] = None
+            entry["reasoning"] = None
+
+            # Log episodic memory & anomaly table
+            await self._sup.memory_engine.log_anomaly(inc.topic_key, inc.severity, inc.summary, inc.metadata)
+            if hasattr(self._sup.memory_engine, "log_episode"):
+                await self._sup.memory_engine.log_episode(
+                    "proactive_incident",
+                    inc.summary,
+                    entity_id=inc.entity_id,
+                    importance=min(1.0, inc.score / 100.0),
+                    details=inc.metadata,
+                    ts=now,
+                )
+
+            # Optional deep reasoning + multi-step planning for multi-factor incidents (energy drain, etc.)
+            if inc.needs_reasoning and allow_llm_reasoning and hasattr(self._sup, "reasoning_engine"):
+                try:
+                    rr = await self._sup.reasoning_engine.analyze(
+                        inc.summary,
+                        domain_hint="energy" if "battery" in inc.topic_key or "pv" in inc.topic_key or "load" in inc.topic_key else "general",
+                        extra_context=inc.metadata,
+                    )
+                    entry["reasoning"] = rr.to_dict()
+                except Exception as exc:
+                    logger.debug("Proactive ReasoningEngine skipped (%s): %s", inc.topic_key, exc)
+
+            # Route battery rapid drain through PlanningEngine (respects Kill Switch & ApprovalQueue!)
+            if inc.topic_key == "proactive_battery_rapid_drain" and hasattr(self._sup, "planning_engine"):
+                plan = await self._sup.planning_engine.build_and_run_energy_optimization_plan(
+                    goal=f"Tối ưu điện năng: {inc.title}",
+                    home_state=hs,
+                    execute=True,
+                )
+                entry["plan"] = plan
+            elif inc.suggested_actions:
+                dispatch_out = await self._sup.dispatch_governed_actions(
+                    inc.suggested_actions,
+                    server_origin="ai_proactive",
+                    summary=inc.title,
+                    reason=inc.summary,
+                    home_state=hs,
+                )
+                entry["execution"] = [r.to_dict() for r in dispatch_out["exec_results"]]
+                entry["pending_approval"] = dispatch_out["pending_approval"]
+
+            # Direct ProactiveEngine -> ZaloNotifier fast path (works 100% even when LLM is dead/offline!)
+            if inc.direct_zalo_alert and self._sup.notifier is not None:
+                reasoning_note = ""
+                if isinstance(entry.get("reasoning"), dict) and entry["reasoning"].get("root_cause"):
+                    reasoning_note = f"\n• Phân tích: {entry['reasoning']['root_cause']}"
+                sent = await self._sup.notifier.send(
+                    title=inc.title,
+                    message=f"{inc.summary}{reasoning_note}",
+                    scenario=inc.topic_key,
+                    skip_ai_voice=True,  # Guaranteed 0-LLM delivery even when LLM is completely dead!
+                    topic_key=f"{inc.topic_key}:{inc.entity_id or ''}",
+                    dedup_sec=self._critical_cooldown if inc.severity in ("high", "critical") else self._advisory_cooldown,
+                )
+                entry["zalo_sent"] = bool(sent)
+
+            handled.append(entry)
+
+        self._last_scan_result = {
+            "ts": now,
+            "detected_count": len(detected),
+            "handled_count": len(handled),
+            "suppressed_count": len(suppressed),
+            "incidents": handled,
+            "suppressed": suppressed,
+        }
+        return self._last_scan_result
+
+    def get_status(self) -> dict[str, Any]:
+        return dict(self._last_scan_result)

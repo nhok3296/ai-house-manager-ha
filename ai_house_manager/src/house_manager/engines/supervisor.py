@@ -16,14 +16,17 @@ from house_manager.engines.butler_voice import ButlerVoiceEngine
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.event_engine import EventEngine, NormalizedEvent
 from house_manager.engines.home_state_model import HomeStateModel, select_telemetry_entities_for_template
+from house_manager.engines.learning_engine import LearningEngine
 from house_manager.engines.memory_engine import MemoryEngine
 from house_manager.engines.model_router import ModelRouter
 from house_manager.engines.notifier import CAMERA_LABELS, ZaloNotifier
+from house_manager.engines.planning_engine import PlanningEngine
 from house_manager.engines.policy_engine import (
     ProposedAction,
     normalize_autonomy_mode,
     to_legacy_policy_mode,
 )
+from house_manager.engines.proactive_engine import ProactiveEngine
 from house_manager.engines.reasoning_engine import ReasoningEngine
 from house_manager.engines.tool_registry import ToolRegistry
 from house_manager.ha.rest_client import HARestClient
@@ -80,6 +83,7 @@ class Supervisor:
         self._runtime_mode: str = config.mode
         if hasattr(self.ha_rest, "set_kill_switch_checker"):
             self.ha_rest.set_kill_switch_checker(lambda: self.action_gateway._policy.kill_switch_active)
+        self.action_gateway.attach_memory(self.memory_engine)
         # Track manual user adjustments on climate.* and fan.* so AI respects them
         self._climate_user_override_ts: dict[str, float] = {}
         self._fan_user_override_ts: dict[str, float] = {}
@@ -107,7 +111,7 @@ class Supervisor:
         self.utilities = ButlerUtilitiesEngine(self, cfg=config.settings.get("butler_utilities"))
         if self.notifier is not None:
             self.notifier.attach_tts_mirror(self.utilities.speak_zalo_mirror)
-        # Stage 3+: Tool Registry, Multi-Model Router, ReAct Reasoning Engine & ApprovalQueue
+        # Stage 3-5: Tool Registry, ModelRouter, Reasoning, ApprovalQueue, Planning, Proactive & Learning
         self.tool_registry = ToolRegistry(self)
         self.model_router = ModelRouter(self.ai_brain, cfg=config.settings.get("model_router"))
         self.reasoning_engine = ReasoningEngine(self.tool_registry, self.model_router, max_steps=3)
@@ -117,6 +121,10 @@ class Supervisor:
             self.context_engine,
             notifier=self.notifier,
         )
+        self.learning_engine = LearningEngine(self.memory_engine, min_occurrences=3, min_distinct_days=2)
+        self.approval_queue.on_resolution(self.learning_engine.record_approval_feedback)
+        self.planning_engine = PlanningEngine(self)
+        self.proactive_engine = ProactiveEngine(self)
 
     @property
     def current_mode(self) -> str:
@@ -288,6 +296,7 @@ class Supervisor:
         self.action_gateway._policy = new_policy
         if hasattr(self.ha_rest, "set_kill_switch_checker"):
             self.ha_rest.set_kill_switch_checker(lambda: self.action_gateway._policy.kill_switch_active)
+        self.action_gateway.attach_memory(self.memory_engine)
         llm_cfg = self.config.settings.get("llm") or {}
         if hasattr(self.ai_brain, "reload_pool_config"):
             self.ai_brain.reload_pool_config(llm_cfg.get("ninerouter_pool"))
@@ -324,6 +333,8 @@ class Supervisor:
         """Initialize memory, sync HA states, and launch background WS + watchdog."""
         await self.memory_engine.initialize()
         await self.approval_queue.initialize()
+        await self.learning_engine.initialize()
+        await self.planning_engine.initialize()
         if hasattr(self.memory_engine, "prune_old_records"):
             await self.memory_engine.prune_old_records()
         if self.config.house_profile:
@@ -1574,10 +1585,12 @@ class Supervisor:
         ai_health_interval = float(sup_cfg.get("ai_health_check_interval_sec", 180))
         stale_threshold = float(sup_cfg.get("ha_stale_threshold_sec", 120))
         telemetry_lr_interval = float(sup_cfg.get("telemetry_last_reported_interval_sec", 300))
+        proactive_interval = float(sup_cfg.get("proactive_scan_interval_sec", 300))
         report_interval = float(sup_cfg.get("periodic_report_interval_sec", 1800))
         climate_interval = float(sup_cfg.get("climate_optimize_interval_sec", 600))
         last_ai_health = time.time()
         last_telemetry_lr = time.time()
+        last_proactive_scan = time.time()
         last_report = time.time()
         last_climate_opt = time.time()
         last_db_prune = time.time()
@@ -1621,7 +1634,7 @@ class Supervisor:
             elif self._ai_fail_anomaly_logged and self.ai_brain.consecutive_failures == 0:
                 self._ai_fail_anomaly_logged = False
 
-            # 2b. Daily SQLite maintenance prune to prevent unbounded SD card growth
+            # 2b. Daily SQLite maintenance prune + multi-day habit distillation
             if (time.time() - last_db_prune) >= 86400.0:
                 last_db_prune = time.time()
                 if hasattr(self.memory_engine, "prune_old_records"):
@@ -1631,6 +1644,18 @@ class Supervisor:
                             logger.info("Pruned %d old records from SQLite database.", pruned)
                     except Exception:
                         logger.exception("Error pruning old SQLite records")
+                try:
+                    await self.learning_engine.distill_multi_day_habits()
+                except Exception:
+                    logger.exception("Error distilling multi-day habits")
+
+            # 2c. Periodic 0-LLM Proactive Intelligence scan (escalates complex faults to Reasoning/Planning/Zalo)
+            if (time.time() - last_proactive_scan) >= proactive_interval and self._last_ha_sync_ok:
+                last_proactive_scan = time.time()
+                try:
+                    await self.proactive_engine.scan_and_act()
+                except Exception:
+                    logger.exception("Error in ProactiveEngine periodic scan")
 
             # 3. Periodic smart AI climate & fan comfort optimization (when any AC or Fan is running)
             if self._runtime_mode in ("stage2_basic", "full_auto") and (time.time() - last_climate_opt) >= climate_interval:

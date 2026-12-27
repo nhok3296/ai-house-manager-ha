@@ -97,16 +97,19 @@ class ZaloNotifier:
         mirror_tts: bool = True,
         urgent_tts: bool = False,
         now_dt: datetime.datetime | None = None,
+        topic_key: str | None = None,
+        dedup_sec: float | None = None,
     ) -> bool:
-        """Send a natural butler message to Zalo through Home Assistant (with AI phrasing & optional speaker mirror)."""
+        """Send a natural butler message to Zalo through Home Assistant (with topic_key dedup & optional speaker mirror)."""
         if not self.enabled and not force:
             return False
 
         now = time.time()
-        fingerprint = f"{title}|{message}"
+        eff_dedup = float(dedup_sec) if dedup_sec is not None else self._dedup_sec
+        fingerprint = f"topic:{topic_key}" if topic_key else f"{title}|{message}"
         last_ts = self._last_sent.get(fingerprint)
-        if not force and last_ts is not None and (now - last_ts) < self._dedup_sec:
-            logger.debug("Skipping duplicate Zalo notification within dedup window.")
+        if not force and last_ts is not None and (now - last_ts) < eff_dedup:
+            logger.debug("Skipping duplicate Zalo notification within dedup window (%s).", fingerprint[:60])
             return False
 
         final_message = message

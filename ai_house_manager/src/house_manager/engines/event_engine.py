@@ -156,12 +156,18 @@ class EventEngine:
             self.stats["noise_dropped"] += 1
             return None
 
-        # Ignore transient unavailable/unknown disconnects on non-critical sensors (e.g. online rain APIs)
+        # Ignore transient unavailable/unknown disconnects on non-critical sensors (e.g. online rain APIs),
+        # but NEVER drop offline transitions on critical infrastructure (inverter, PV, battery, lock, camera_server)!
         eid_lower = entity_id.lower()
         is_cam_server_health = "camera_server" in eid_lower and not any(
             k in eid_lower for k in ("occupancy", "motion", "person", "car", "motorcycle", "dog", "cat", "detected")
         )
-        is_critical_infra = is_cam_server_health or "offgrid_load_shed" in eid_lower
+        is_critical_infra = (
+            is_cam_server_health
+            or "offgrid_load_shed" in eid_lower
+            or any(k in eid_lower for k in ("inverter_", "battery_soc", "pv_total_power"))
+            or eid_lower.startswith("lock.")
+        )
         if not is_critical_infra and (
             new_val in ("unavailable", "unknown", None)
             or old_val in ("unavailable", "unknown", None)
@@ -196,6 +202,12 @@ class EventEngine:
         )
 
         if severity != "noise":
+            self._recent_events.append(event)
+        elif domain == "climate" and any(k in changed_attrs for k in ("temperature", "hvac_mode")):
+            event.severity = "normal"
+            self._recent_events.append(event)
+        elif domain == "fan" and "percentage" in changed_attrs:
+            event.severity = "normal"
             self._recent_events.append(event)
 
         if severity == "critical":

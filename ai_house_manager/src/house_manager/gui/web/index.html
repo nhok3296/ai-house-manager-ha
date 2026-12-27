@@ -1401,10 +1401,10 @@
           <span class="live-clock" id="live-clock">--:-- --/--</span>
         </div>
         <div class="topbar-controls">
-          <div class="mode-seg" role="group" aria-label="Chế độ vận hành">
-            <button class="mode-btn" data-mode="readonly">Chỉ đọc</button>
-            <button class="mode-btn" data-mode="stage2_basic">Cơ bản</button>
-            <button class="mode-btn" data-mode="full_auto">Tự động</button>
+          <div class="mode-seg" role="group" aria-label="Chế độ tự chủ">
+            <button class="mode-btn" data-mode="readonly" title="OBSERVE: Quan sát & phân tích, không điều khiển">Quan sát</button>
+            <button class="mode-btn" data-mode="stage2_basic" title="SUGGEST: Quy tắc cài sẵn chạy ngay; đề xuất AI chờ duyệt">Đề xuất</button>
+            <button class="mode-btn" data-mode="full_auto" title="AUTO: Tự động các lệnh an toàn; lệnh nhạy cảm vẫn hỏi duyệt">Tự động</button>
           </div>
           <button class="btn btn-sm" id="btn-kill-switch" title="Dừng khẩn cấp toàn bộ điều khiển thiết bị (Kill Switch)">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
@@ -1425,6 +1425,13 @@
         <div id="kill-switch-banner" style="display:none; margin-bottom:12px; padding:10px 14px; border-radius:var(--radius-md); background:rgba(239,68,68,0.16); border:1px solid rgba(239,68,68,0.55); color:#fecaca; font-size:13px; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
           <span><strong>KILL SWITCH KHẨN CẤP ĐANG BẬT:</strong> Toàn bộ lệnh điều khiển thiết bị từ AI &amp; tiện ích đã bị đóng băng (trạng thái được giữ kể cả khi khởi động lại Add-on).</span>
           <button class="btn btn-sm btn-danger" id="btn-kill-switch-resume">Mở lại điều khiển</button>
+        </div>
+        <div id="pending-approvals-banner" style="display:none; margin-bottom:12px; padding:12px 14px; border-radius:var(--radius-md); background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.45); color:#fde68a; font-size:13px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; flex-wrap:wrap;">
+            <strong>🟡 Đề xuất chờ duyệt (<span id="pending-approvals-count">0</span>)</strong>
+            <span style="font-size:11px; color:var(--text-muted);">Kiểm tra lại Policy &amp; Kill Switch ngay lúc bấm Duyệt</span>
+          </div>
+          <div id="pending-approvals-list" style="display:flex; flex-direction:column; gap:8px;"></div>
         </div>
         <!-- VIEW 1: OVERVIEW -->
         <section class="view-panel active" id="view-overview">
@@ -3610,14 +3617,16 @@
       if (!force && document.hidden) return;
       STATE.polling = true;
       try {
-        const [h, ctx, decRes, actRes, utilSt] = await Promise.all([
+        const [h, ctx, decRes, actRes, utilSt, apprRes] = await Promise.all([
           api('/health'),
           api('/context'),
           api('/decisions?limit=25'),
           api('/actions?limit=25'),
           api('/utilities/status'),
+          api('/approvals?status=pending&limit=10').catch(() => ({ items: [] })),
         ]);
         renderUtilities(utilSt);
+        renderPendingApprovals((apprRes && apprRes.items) || []);
 
         // Clock, mode & emergency Kill Switch
         $('live-clock').textContent = ctx.local_time || new Date().toLocaleTimeString('vi-VN');
@@ -4057,6 +4066,48 @@
         showToast('JSON không hợp lệ hoặc lỗi lưu: ' + e.message, 'err');
       } finally { this.disabled = false; }
     });
+
+    function renderPendingApprovals(items) {
+      const box = $('pending-approvals-banner');
+      const listEl = $('pending-approvals-list');
+      const cntEl = $('pending-approvals-count');
+      if (!box || !listEl || !cntEl) return;
+      const pending = (items || []).filter(i => i.status === 'pending');
+      if (!pending.length) {
+        box.style.display = 'none';
+        listEl.innerHTML = '';
+        return;
+      }
+      box.style.display = 'block';
+      cntEl.textContent = String(pending.length);
+      const nowSec = Date.now() / 1000;
+      listEl.innerHTML = pending.map(item => {
+        const remMin = Math.max(0, Math.ceil(((item.expires_at || nowSec) - nowSec) / 60));
+        const acts = (item.actions || []).map(a => `${a.domain}.${a.service}${a.entity_id ? ' → ' + a.entity_id : ''}`).join(', ');
+        return `<div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.55); border:1px solid rgba(245,158,11,0.28);">
+          <div style="min-width:0; flex:1;">
+            <div style="font-weight:600; color:#fef3c7;">${escHtml(item.summary || item.id)}</div>
+            <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">${escHtml(acts)} • Rủi ro: ${escHtml(item.risk_tier || '')} • Còn ~${remMin} phút</div>
+          </div>
+          <div style="display:flex; gap:6px; flex-shrink:0;">
+            <button class="btn btn-sm" style="background:rgba(34,197,94,0.2); border-color:rgba(34,197,94,0.5); color:#86efac; min-height:36px;" onclick="resolveApproval('${escHtml(item.id)}', true)">Duyệt</button>
+            <button class="btn btn-sm" style="background:rgba(239,68,68,0.18); border-color:rgba(239,68,68,0.45); color:#fca5a5; min-height:36px;" onclick="resolveApproval('${escHtml(item.id)}', false)">Từ chối</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    window.resolveApproval = async function(id, approve) {
+      try {
+        const path = approve ? `/approvals/${encodeURIComponent(id)}/approve` : `/approvals/${encodeURIComponent(id)}/reject`;
+        const body = approve ? {} : { reason: 'Từ chối từ giao diện Web UI' };
+        const res = await api(path, { method: 'POST', body: JSON.stringify(body) });
+        showToast(res.note || res.error || (approve ? 'Đã duyệt đề xuất!' : 'Đã từ chối đề xuất!'), res.ok ? 'ok' : 'err');
+        await pollAll(true);
+      } catch (e) {
+        showToast('Lỗi xử lý đề xuất: ' + e.message, 'err');
+      }
+    };
 
     async function init() {
       try {

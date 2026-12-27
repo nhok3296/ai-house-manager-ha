@@ -381,7 +381,7 @@ class ActionGateway:
         rate_limit_already_reserved: bool = False,
         plan_id: str | None = None,
     ) -> ActionExecutionResult:
-        service_data = dict(action.data)
+        service_data = {k: v for k, v in dict(action.data).items() if not str(k).startswith("_")}
         if action.entity_id:
             service_data["entity_id"] = action.entity_id
             # Mark in-flight BEFORE calling HA so fast WebSocket state_changed echoes

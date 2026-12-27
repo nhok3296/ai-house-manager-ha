@@ -743,6 +743,49 @@ async def reject_pending_action(approval_id: str, body: ApprovalRejectRequest, r
     return await sup.approval_queue.reject(approval_id, reason=body.reason, resolved_by="web_ui")
 
 
+@router.get("/proactive/status")
+async def get_proactive_status(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return sup.proactive_engine.get_status()
+
+
+@router.post("/proactive/scan")
+async def run_proactive_scan(request: Request, allow_llm: bool = True) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return await sup.proactive_engine.scan_and_act(allow_llm_reasoning=allow_llm)
+
+
+@router.get("/plans")
+async def list_plans(request: Request, limit: int = 20) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return {"plans": await sup.planning_engine.list_plans(limit=max(1, min(limit, 50)))}
+
+
+@router.post("/plans/optimize-energy")
+async def run_energy_plan(request: Request, execute: bool = True) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return await sup.planning_engine.build_and_run_energy_optimization_plan(execute=execute)
+
+
+@router.post("/plans/{plan_id}/rollback")
+async def rollback_plan_endpoint(plan_id: str, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return await sup.planning_engine.rollback_plan(plan_id)
+
+
+@router.get("/learning/summary")
+async def get_learning_summary(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return await sup.learning_engine.get_summary()
+
+
+@router.post("/learning/distill")
+async def run_learning_distill(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    promoted = await sup.learning_engine.distill_multi_day_habits()
+    return {"promoted_count": len(promoted), "promoted": promoted}
+
+
 @router.post("/sync")
 async def sync_states(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
