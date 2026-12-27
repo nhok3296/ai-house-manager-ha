@@ -600,27 +600,37 @@ async def test_integration_chat_multi_action_auth_killswitch_ha_disconnect_and_w
 
         # 1. Security bucket isolation: fill 'ai' bucket (2/2) -> security_manager (LLM) blocked,
         #    deterministic security_vision_deterrent & security_deterrent_auto_off succeed!
-        r_fill = await gw.execute_plan(
+        from tests.helpers_gate import gate_execute
+
+        r_fill = await gate_execute(
+            sup.autonomy_gate,
             [
                 ProposedAction(domain="light", service="turn_off", entity_id="light.ai_1", manager="home_manager"),
                 ProposedAction(domain="light", service="turn_off", entity_id="light.ai_2", manager="home_manager"),
             ],
             mode="full_auto",
+            server_origin="user_direct_ui",
         )
         assert all(r.allowed and r.executed for r in r_fill)
-        r_sec_llm = await gw.execute_plan(
+        r_sec_llm = await gate_execute(
+            sup.autonomy_gate,
             [ProposedAction(domain="light", service="turn_on", entity_id="light.sec_llm", manager="security_manager")],
             mode="full_auto",
+            server_origin="user_direct_ui",
         )
         assert r_sec_llm[0].allowed is False and "ai" in r_sec_llm[0].policy_reason.lower()
-        r_det_on = await gw.execute_plan(
+        r_det_on = await gate_execute(
+            sup.autonomy_gate,
             [ProposedAction(domain="light", service="turn_on", entity_id="light.den_cong", manager="security_vision_deterrent")],
             mode="full_auto",
+            server_origin="user_preset_rule",
         )
         assert r_det_on[0].allowed and r_det_on[0].executed
-        r_det_off = await gw.execute_plan(
+        r_det_off = await gate_execute(
+            sup.autonomy_gate,
             [ProposedAction(domain="light", service="turn_off", entity_id="light.den_cong", manager="security_deterrent_auto_off")],
             mode="full_auto",
+            server_origin="user_preset_rule",
         )
         assert r_det_off[0].allowed and r_det_off[0].executed
 

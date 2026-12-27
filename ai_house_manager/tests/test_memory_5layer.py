@@ -167,12 +167,17 @@ async def test_persistent_rollback_snapshot_survives_restart(tmp_path: Path) -> 
     ha1._client = httpx.AsyncClient(base_url="http://ha.local:8123", transport=httpx.MockTransport(_handler))
     ctx1 = ContextEngine(house_profile={})
     ctx1.load_all_states(list(ha_states.values()))
+    from tests.helpers_gate import bind_test_gate, gate_execute
+
     gw1 = ActionGateway(ha1, PolicyEngine(policies), ctx1, verify_timeout_sec=0.5, verify_poll_interval_sec=0.02)
     gw1.attach_memory(mem1)
+    gate1 = bind_test_gate(gw1)
     try:
-        res = await gw1.execute_plan(
+        res = await gate_execute(
+            gate1,
             [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="butler_chat")],
             mode="full_auto",
+            server_origin="chat_ai_extracted",
             plan_id="plan_abc",
         )
         assert res[0].executed and ha_states["light.pk"]["state"] == "off"
@@ -180,7 +185,7 @@ async def test_persistent_rollback_snapshot_survives_restart(tmp_path: Path) -> 
         await ha1.close()
         await mem1.close()
 
-    # Restart: brand-new ActionGateway with EMPTY RAM _recent_ai_targets rolls back from SQLite!
+    # Restart: brand-new ActionGateway with EMPTY RAM _recent_ai_targets rolls back from SQLite via SingleAutonomyGate!
     mem2 = MemoryEngine(db_path)
     await mem2.initialize()
     ha2 = HARestClient("http://ha.local:8123", "tok")
@@ -189,10 +194,11 @@ async def test_persistent_rollback_snapshot_survives_restart(tmp_path: Path) -> 
     ctx2.load_all_states(list(ha_states.values()))
     gw2 = ActionGateway(ha2, PolicyEngine(policies), ctx2, verify_timeout_sec=0.5, verify_poll_interval_sec=0.02)
     gw2.attach_memory(mem2)
+    gate2 = bind_test_gate(gw2)
     try:
         assert gw2._recent_ai_targets == {}
-        rb_res = await gw2.rollback_plan("plan_abc", mode="full_auto")
-        assert len(rb_res) == 1 and rb_res[0].executed and ha_states["light.pk"]["state"] == "on"
+        rb_res = await gate2.execute_rollback(plan_id="plan_abc", mode="full_auto")
+        assert isinstance(rb_res, list) and len(rb_res) == 1 and rb_res[0].executed and ha_states["light.pk"]["state"] == "on"
     finally:
         await ha2.close()
         await mem2.close()

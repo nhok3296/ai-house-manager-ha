@@ -2063,9 +2063,13 @@ class ButlerUtilitiesEngine:
 
             turned_off: list[str] = []
             if actions and auto_off and self._sup.current_mode in ("stage2_basic", "full_auto"):
-                exec_res = await self._sup.action_gateway.execute_plan_paced(
-                    actions, mode=self._sup.current_mode, batch_size=5
+                gate_out = await self._sup.dispatch_governed_actions(
+                    actions,
+                    server_origin="user_preset_rule",
+                    summary=f"Tắt điện phòng vắng chủ: {room['name']}",
+                    reason=f"Chủ {room['name']} đã đi vắng hơn {int(round(delay_sec / 60))} phút",
                 )
+                exec_res = gate_out["exec_results"]
                 turned_off.extend(r.entity_id for r in exec_res if r.allowed and r.executed and r.entity_id)
 
             mins = max(1, int(round(delay_sec / 60)))
@@ -2425,12 +2429,14 @@ class ButlerUtilitiesEngine:
         turned_off: list[str] = []
         exec_dicts: list[dict[str, Any]] = []
         if self._sup.current_mode in ("stage2_basic", "full_auto"):
-            exec_res = await self._sup.action_gateway.execute_plan_paced(
+            gate_out = await self._sup.dispatch_governed_actions(
                 actions,
-                mode=self._sup.current_mode,
-                batch_size=5,
+                server_origin="user_preset_rule",
+                summary=f"[{zone['name']}] Tắt điện khu vực trống theo camera",
+                reason=reason_txt,
                 ai_meta=ai_meta,
             )
+            exec_res = gate_out["exec_results"]
             exec_dicts.extend(r.to_dict() for r in exec_res)
             turned_off.extend(r.entity_id for r in exec_res if r.allowed and r.executed and r.entity_id)
 
@@ -2687,9 +2693,13 @@ class ButlerUtilitiesEngine:
 
         turned_off: list[str] = []
         if actions and bool(cfg.get("auto_turn_off_indoor", True)) and self._sup.current_mode in ("stage2_basic", "full_auto"):
-            results = await self._sup.action_gateway.execute_plan_paced(
-                actions, mode=self._sup.current_mode, batch_size=5
+            gate_out = await self._sup.dispatch_governed_actions(
+                actions,
+                server_origin="user_preset_rule",
+                summary="Chế độ cả nhà đi vắng — tắt thiết bị trong nhà",
+                reason="Cả nhà đã đi vắng hơn 15 phút",
             )
+            results = gate_out["exec_results"]
             turned_off.extend(r.entity_id for r in results if r.allowed and r.executed and r.entity_id)
 
         open_doors = self._open_exterior_doors()
@@ -3034,7 +3044,13 @@ class ButlerUtilitiesEngine:
                     manager="butler_curtain",
                     expected_state="open" if service == "open_cover" else "closed",
                 )
-                results = await self._sup.action_gateway.execute_plan([action], mode=self._sup.current_mode)
+                gate_out = await self._sup.dispatch_governed_actions(
+                    [action],
+                    server_origin="user_preset_rule",
+                    summary=f"Rèm tự động ({slot_name})",
+                    reason=reason_map[slot_name],
+                )
+                results = gate_out["exec_results"]
                 if any(r.allowed and r.executed for r in results):
                     last_executed_slot = slot_name
         return last_executed_slot
@@ -3088,7 +3104,13 @@ class ButlerUtilitiesEngine:
                 )
         if not actions:
             return []
-        results = await self._sup.action_gateway.execute_plan(actions[:5], mode=self._sup.current_mode)
+        gate_out = await self._sup.dispatch_governed_actions(
+            actions[:5],
+            server_origin="user_preset_rule",
+            summary="Tắt điều hòa buổi sáng theo lịch",
+            reason=f"Đến {cfg.get('time', '06:00')} sáng, tắt điều hòa đang chạy cool/dry",
+        )
+        results = gate_out["exec_results"]
         return [r.entity_id for r in results if r.allowed and r.executed and r.entity_id]
 
     # --- 9. Morning Routines (weather, holiday, custom reminders, rain forecast) ---
@@ -3318,7 +3340,13 @@ class ButlerUtilitiesEngine:
                     manager="butler_robot",
                     expected_state="cleaning",
                 )
-                results = await self._sup.action_gateway.execute_plan([act], mode=self._sup.current_mode)
+                gate_out = await self._sup.dispatch_governed_actions(
+                    [act],
+                    server_origin="user_preset_rule",
+                    summary="Khởi động robot hút bụi theo lịch",
+                    reason=act.reason,
+                )
+                results = gate_out["exec_results"]
                 if any(r.allowed and r.executed for r in results):
                     default_st_tts = "Robot bắt đầu đi dọn nhà! Chú ý dọn dẹp đồ gọn gàng nhé ạ."
                     st_tts = voice.pick_local_variant("robot_start_tts", default_st_tts) if voice else default_st_tts
@@ -3382,7 +3410,13 @@ class ButlerUtilitiesEngine:
                     manager="butler_robot",
                     expected_state="returning",
                 )
-                results = await self._sup.action_gateway.execute_plan([act], mode=self._sup.current_mode)
+                gate_out = await self._sup.dispatch_governed_actions(
+                    [act],
+                    server_origin="user_preset_rule",
+                    summary="Đưa robot hút bụi về dock sạc",
+                    reason=act.reason,
+                )
+                results = gate_out["exec_results"]
                 if any(r.allowed and r.executed for r in results):
                     fired.append("robot_returned_idle")
 

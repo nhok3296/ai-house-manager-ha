@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -15,6 +15,42 @@ from house_manager.engines.policy_engine import PolicyEngine, ProposedAction
 from house_manager.ha.rest_client import HARestClient
 
 logger = logging.getLogger(__name__)
+
+# Private module-internal sentinel: prevents external code from forging a GateExecutionToken.
+_GATE_TOKEN_MINT_KEY = object()
+
+
+class GateBypassError(PermissionError):
+    """Raised when ActionGateway is invoked outside its bound SingleAutonomyGate."""
+
+
+class _GateExecutionToken:
+    """Non-serializable, non-copyable capability token minted strictly by ActionGateway."""
+
+    __slots__ = ("_secret",)
+
+    def __init__(self, _mint_key: object = None) -> None:
+        if _mint_key is not _GATE_TOKEN_MINT_KEY:
+            raise TypeError("_GateExecutionToken chỉ được cấp phát nội bộ bởi ActionGateway.")
+        self._secret = object()
+
+    def __repr__(self) -> str:
+        return "<GateExecutionToken [REDACTED]>"
+
+    def __str__(self) -> str:
+        return "<GateExecutionToken [REDACTED]>"
+
+    def __reduce__(self) -> Any:
+        raise TypeError("GateExecutionToken không được phép serialize")
+
+    def __copy__(self) -> Any:
+        raise TypeError("GateExecutionToken không được phép sao chép")
+
+    def __deepcopy__(self, memo: Any) -> Any:
+        raise TypeError("GateExecutionToken không được phép sao chép")
+
+
+GateExecutionToken = _GateExecutionToken
 
 
 @dataclass
@@ -36,9 +72,11 @@ class ActionExecutionResult:
     ai_provider: str = ""
     ai_model: str = ""
     ai_used_fallback: bool | None = None
+    trace_id: str | None = None
+    action_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "allowed": self.allowed,
             "executed": self.executed,
             "verified": self.verified,
@@ -55,6 +93,11 @@ class ActionExecutionResult:
             "ai_model": self.ai_model,
             "ai_used_fallback": self.ai_used_fallback,
         }
+        if self.trace_id is not None:
+            out["trace_id"] = self.trace_id
+        if self.action_id is not None:
+            out["action_id"] = self.action_id
+        return out
 
 
 class ActionGateway:
@@ -87,6 +130,42 @@ class ActionGateway:
         self._recent_ai_targets: dict[str, dict[str, Any]] = {}
         # Per-entity locks to prevent race conditions when concurrent flows target the same device
         self._entity_locks: dict[str, asyncio.Lock] = {}
+        # Phase 1.2: strict 1-to-1 capability identity binding with SingleAutonomyGate (zero fallback!)
+        self._gate_token: _GateExecutionToken = _GateExecutionToken(_GATE_TOKEN_MINT_KEY)
+        self._bound_gate: Any | None = None
+
+    @property
+    def is_gate_bound(self) -> bool:
+        return self._bound_gate is not None
+
+    def bind_single_gate(self, gate_factory: Callable[[_GateExecutionToken], Any]) -> Any:
+        """Bind strictly ONE SingleAutonomyGate instance via object-identity capability.
+
+        Can only succeed ONCE per ActionGateway instance. If binding fails or is never called,
+        ActionGateway fails closed (raises GateBypassError on every control call).
+        """
+        if self._bound_gate is not None:
+            raise RuntimeError(
+                "ActionGateway đã được bind SingleAutonomyGate trước đó — từ chối bind lần thứ hai."
+            )
+        if not callable(gate_factory):
+            raise TypeError("gate_factory phải là callable nhận capability token.")
+        gate = gate_factory(self._gate_token)
+        if gate is None:
+            raise RuntimeError("Khởi tạo SingleAutonomyGate thất bại (trả về None) — fail-closed.")
+        self._bound_gate = gate
+        return gate
+
+    def _assert_valid_gate(self, _gate_token: Any, _caller_gate: Any) -> None:
+        """Enforce both token object identity AND bound gate instance identity (zero string checks, zero fallback)."""
+        if self._bound_gate is None:
+            raise GateBypassError(
+                "ActionGateway chưa được gắn kết với SingleAutonomyGate (fail-closed)."
+            )
+        if _gate_token is not self._gate_token or _caller_gate is not self._bound_gate:
+            raise GateBypassError(
+                "Bị chặn: mọi lệnh ActionGateway bắt buộc thực thi qua SingleAutonomyGate đã gắn kết."
+            )
 
     def _get_entity_lock(self, entity_id: str | None) -> asyncio.Lock:
         key = (entity_id or "__system__").strip().lower()
@@ -139,8 +218,43 @@ class ActionGateway:
     def clear_ai_target(self, entity_id: str) -> None:
         self._recent_ai_targets.pop(entity_id, None)
 
-    async def rollback_entity(self, entity_id: str, mode: str) -> ActionExecutionResult | None:
+    @staticmethod
+    def _states_match_for_rollback(current_display: str | None, expected_after: str | None) -> bool:
+        """Return True if live entity state still matches the AI action's recorded after_state."""
+        if expected_after is None or not str(expected_after).strip():
+            return True
+        if current_display is None or not str(current_display).strip():
+            return False
+        cur = str(current_display).strip().lower()
+        exp = str(expected_after).strip().lower()
+        if cur == exp:
+            return True
+        # Cover after_state may include position like "open (20%)" while live state is "open"
+        if exp.startswith("open (") and cur in ("open", "opening"):
+            return True
+        if exp.startswith("closed (") and cur in ("closed", "closing"):
+            return True
+        # Numeric temperature comparison ("26°c" vs "26.0°c")
+        if cur.endswith("°c") and exp.endswith("°c"):
+            try:
+                return abs(float(cur[:-2].strip()) - float(exp[:-2].strip())) <= 0.15
+            except ValueError:
+                return False
+        return False
+
+    async def rollback_entity(
+        self,
+        entity_id: str,
+        mode: str,
+        *,
+        _gate_token: Any = None,
+        _caller_gate: Any = None,
+        verify_unchanged: bool = True,
+        max_age_sec: float | None = 3600.0,
+        trace_id: str | None = None,
+    ) -> ActionExecutionResult | None:
         """Safely roll back an entity to its pre-action state (supports SQLite persistence across restarts)."""
+        self._assert_valid_gate(_gate_token, _caller_gate)
         info = self._recent_ai_targets.get(entity_id)
         if (not info or not info.get("before")) and self._memory is not None and hasattr(self._memory, "get_rollback_snapshot"):
             persisted = await self._memory.get_rollback_snapshot(entity_id)
@@ -155,6 +269,34 @@ class ActionGateway:
             return None
         domain = info["domain"]
         before = str(info["before"])
+        expected_after = info.get("after")
+
+        # Reject stale rollback records beyond max_age_sec (default 60 min)
+        if max_age_sec is not None and info.get("ts") is not None:
+            try:
+                age = time.time() - float(info["ts"])
+            except (TypeError, ValueError):
+                age = 0.0
+            if age > float(max_age_sec):
+                res_exp = ActionExecutionResult(
+                    allowed=False,
+                    executed=False,
+                    verified=False,
+                    policy_reason=(
+                        f"Từ chối rollback: bản ghi thực thi của {entity_id} đã quá hạn "
+                        f"({int(age // 60)} phút > {int(float(max_age_sec) // 60)} phút)."
+                    ),
+                    error=None,
+                    entity_id=entity_id,
+                    service=f"{domain}.rollback",
+                    before_state=None,
+                    after_state=None,
+                    timestamp=time.time(),
+                    reason="Rollback quá hạn thời gian cho phép",
+                    trace_id=trace_id,
+                )
+                return res_exp
+
         service: str | None = None
         data: dict[str, Any] = {}
         expected_state: str | None = before
@@ -197,17 +339,65 @@ class ActionGateway:
             reason=f"Rollback về trạng thái trước đó ({before})",
             manager="rollback",
             expected_state=expected_state,
+            command_origin="user_direct_ui",
         )
+
+        # Verify live current state has NOT already been changed manually by the user
+        if verify_unchanged and expected_after:
+            cur_obj = self._context.get_state(entity_id)
+            if cur_obj is not None:
+                cur_disp = self._extract_display_state(action, cur_obj)
+                if not self._states_match_for_rollback(cur_disp, str(expected_after)):
+                    res_changed = ActionExecutionResult(
+                        allowed=False,
+                        executed=False,
+                        verified=False,
+                        policy_reason=(
+                            f"Từ chối rollback mù: trạng thái hiện tại của {entity_id} ({cur_disp}) "
+                            f"đã thay đổi so với sau lệnh AI ({expected_after})."
+                        ),
+                        error=None,
+                        entity_id=entity_id,
+                        service=action.full_service,
+                        before_state=cur_disp,
+                        after_state=cur_disp,
+                        timestamp=time.time(),
+                        data=dict(action.data or {}),
+                        reason=action.reason,
+                        trace_id=trace_id,
+                    )
+                    await self._record_result(action, res_changed)
+                    return res_changed
+
         # Clear cooldown for rollback of the exact entity so safe restoration succeeds
         self._policy.clear_cooldown(entity_id)
-        results = await self.execute_plan([action], mode=mode)
-        self._recent_ai_targets.pop(entity_id, None)
-        if self._memory is not None and hasattr(self._memory, "delete_rollback_snapshot"):
-            await self._memory.delete_rollback_snapshot(entity_id)
-        return results[0] if results else None
+        results = await self.execute_plan(
+            [action],
+            mode=mode,
+            _gate_token=_gate_token,
+            _caller_gate=_caller_gate,
+            trace_id=trace_id,
+        )
+        first_res = results[0] if results else None
+        if first_res is not None and first_res.allowed and first_res.executed:
+            self._recent_ai_targets.pop(entity_id, None)
+            if self._memory is not None and hasattr(self._memory, "delete_rollback_snapshot"):
+                await self._memory.delete_rollback_snapshot(entity_id)
+        return first_res
 
-    async def rollback_plan(self, plan_id: str, mode: str) -> list[ActionExecutionResult]:
+    async def rollback_plan(
+        self,
+        plan_id: str,
+        mode: str,
+        *,
+        _gate_token: Any = None,
+        _caller_gate: Any = None,
+        verify_unchanged: bool = True,
+        max_age_sec: float | None = 3600.0,
+        trace_id: str | None = None,
+    ) -> list[ActionExecutionResult]:
         """Roll back all entities executed under a given multi-step plan_id."""
+        self._assert_valid_gate(_gate_token, _caller_gate)
         if self._memory is None or not hasattr(self._memory, "get_plan_rollback_snapshots"):
             return []
         snaps = await self._memory.get_plan_rollback_snapshots(plan_id)
@@ -216,7 +406,15 @@ class ActionGateway:
             eid = snap.get("entity_id")
             if not eid:
                 continue
-            res = await self.rollback_entity(str(eid), mode=mode)
+            res = await self.rollback_entity(
+                str(eid),
+                mode=mode,
+                _gate_token=_gate_token,
+                _caller_gate=_caller_gate,
+                verify_unchanged=verify_unchanged,
+                max_age_sec=max_age_sec,
+                trace_id=trace_id,
+            )
             if res is not None:
                 results.append(res)
         return results
@@ -229,7 +427,13 @@ class ActionGateway:
         ai_meta: dict[str, Any] | None = None,
         plan_id: str | None = None,
         is_user_approved: bool = False,
+        *,
+        _gate_token: Any = None,
+        _caller_gate: Any = None,
+        trace_id: str | None = None,
+        action_ids: list[str] | None = None,
     ) -> list[ActionExecutionResult]:
+        self._assert_valid_gate(_gate_token, _caller_gate)
         results: list[ActionExecutionResult] = []
         meta = ai_meta if isinstance(ai_meta, dict) else {}
         ai_prov = str(meta.get("provider") or meta.get("provider_used") or "").strip()
@@ -242,6 +446,7 @@ class ActionGateway:
         max_actions = int((self._policy._policies.get("limits") or {}).get("max_actions_per_plan", 5))
 
         for idx, action in enumerate(actions):
+            act_id = action_ids[idx] if (action_ids is not None and idx < len(action_ids)) else None
             self._prune_recent_ai_targets()
             lock = self._get_entity_lock(action.entity_id)
             async with lock:
@@ -296,6 +501,8 @@ class ActionGateway:
                         ai_provider=ai_prov,
                         ai_model=ai_mod,
                         ai_used_fallback=ai_fb,
+                        trace_id=trace_id,
+                        action_id=act_id,
                     )
                     await self._record_result(action, res)
                     results.append(res)
@@ -312,6 +519,8 @@ class ActionGateway:
                 res.ai_provider = ai_prov
                 res.ai_model = ai_mod
                 res.ai_used_fallback = ai_fb
+                res.trace_id = trace_id
+                res.action_id = act_id
                 await self._record_result(action, res)
                 results.append(res)
 
@@ -327,13 +536,19 @@ class ActionGateway:
         ai_meta: dict[str, Any] | None = None,
         plan_id: str | None = None,
         is_user_approved: bool = False,
+        _gate_token: Any = None,
+        _caller_gate: Any = None,
+        trace_id: str | None = None,
+        action_ids: list[str] | None = None,
     ) -> list[ActionExecutionResult]:
         """Queue bulk shutoff actions (e.g. away_mode / room_away with >15 devices) across rate-limit windows
         instead of dropping remaining devices mid-way, while stopping immediately if Kill Switch is toggled ON."""
+        self._assert_valid_gate(_gate_token, _caller_gate)
         all_results: list[ActionExecutionResult] = []
         step = max(1, min(int(batch_size), 5))
         for i in range(0, len(actions), step):
             chunk = actions[i : i + step]
+            chunk_ids = action_ids[i : i + step] if action_ids is not None else None
             if self._policy.kill_switch_active:
                 # Let execute_plan record the clean Kill Switch refusal and stop bulk shutoff immediately
                 chunk_res = await self.execute_plan(
@@ -343,10 +558,15 @@ class ActionGateway:
                     ai_meta=ai_meta,
                     plan_id=plan_id,
                     is_user_approved=is_user_approved,
+                    _gate_token=_gate_token,
+                    _caller_gate=_caller_gate,
+                    trace_id=trace_id,
+                    action_ids=chunk_ids,
                 )
                 all_results.extend(chunk_res)
                 break
-            for act in chunk:
+            for local_idx, act in enumerate(chunk):
+                single_ids = [chunk_ids[local_idx]] if (chunk_ids is not None and local_idx < len(chunk_ids)) else None
                 for _attempt in range(6):
                     if self._policy.kill_switch_active:
                         res_list = await self.execute_plan(
@@ -356,6 +576,10 @@ class ActionGateway:
                             ai_meta=ai_meta,
                             plan_id=plan_id,
                             is_user_approved=is_user_approved,
+                            _gate_token=_gate_token,
+                            _caller_gate=_caller_gate,
+                            trace_id=trace_id,
+                            action_ids=single_ids,
                         )
                         all_results.extend(res_list)
                         return all_results
@@ -376,6 +600,10 @@ class ActionGateway:
                         ai_meta=ai_meta,
                         plan_id=plan_id,
                         is_user_approved=is_user_approved,
+                        _gate_token=_gate_token,
+                        _caller_gate=_caller_gate,
+                        trace_id=trace_id,
+                        action_ids=single_ids,
                     )
                     if (
                         res_list

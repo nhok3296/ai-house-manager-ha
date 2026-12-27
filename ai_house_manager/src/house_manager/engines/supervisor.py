@@ -11,6 +11,7 @@ from house_manager.config import AppConfig
 from house_manager.engines.action_gateway import ActionGateway
 from house_manager.engines.ai_brain import AIBrain
 from house_manager.engines.approval_queue import ApprovalQueue
+from house_manager.engines.autonomy_gate import SingleAutonomyGate
 from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
 from house_manager.engines.butler_voice import ButlerVoiceEngine
 from house_manager.engines.context_engine import ContextEngine
@@ -125,18 +126,21 @@ class Supervisor:
         self.tool_registry = ToolRegistry(self)
         self.model_router = ModelRouter(self.ai_brain, cfg=config.settings.get("model_router"))
         self.reasoning_engine = ReasoningEngine(self.tool_registry, self.model_router, max_steps=3)
+        # Phase 1.1: Read-only Situational Context Model & Action-Demand DataQuality
+        self.context_model = SituationalContextModel(self)
+        # Phase 1.2: Sole capability-bound SingleAutonomyGate (fail-closed if binding fails)
+        self.autonomy_gate = SingleAutonomyGate.bind_to_gateway(self, self.action_gateway)
         self.approval_queue = ApprovalQueue(
             self.memory_engine,
             self.action_gateway,
             self.context_engine,
             notifier=self.notifier,
+            autonomy_gate=self.autonomy_gate,
         )
         self.learning_engine = LearningEngine(self.memory_engine, min_occurrences=3, min_distinct_days=2)
         self.approval_queue.on_resolution(self.learning_engine.record_approval_feedback)
         self.planning_engine = PlanningEngine(self)
         self.proactive_engine = ProactiveEngine(self)
-        # Phase 1.1: Read-only Situational Context Model & Action-Demand DataQuality (zero execution changes)
-        self.context_model = SituationalContextModel(self)
         self.apply_entity_filter()
 
     def collect_referenced_entities(self) -> set[str]:
@@ -856,7 +860,7 @@ class Supervisor:
             deterrent_turned_on = False
             if is_night and deterrent_light and self._runtime_mode in ("stage2_basic", "full_auto"):
                 det_reason = f"Bật đèn răn đe khu vực {area_name.lower()} (tự tắt sau 5 phút)"
-                exec_res = await self.action_gateway.execute_plan(
+                gate_out = await self.dispatch_governed_actions(
                     [
                         ProposedAction(
                             domain="light",
@@ -867,13 +871,16 @@ class Supervisor:
                             expected_state="on",
                         )
                     ],
-                    mode=self._runtime_mode,
+                    server_origin="user_preset_rule",
+                    summary=det_reason,
+                    reason=det_reason,
                     ai_meta={
                         "provider": res.provider_used,
                         "model": res.model_used,
                         "used_fallback": res.used_fallback,
                     },
                 )
+                exec_res = gate_out["exec_results"]
                 actions_executed = [r.to_dict() for r in exec_res]
                 vision_actions_log.append(
                     {
@@ -1283,80 +1290,28 @@ class Supervisor:
         summary: str,
         reason: str = "",
         plan_id: str | None = None,
+        trace_id: str | None = None,
         ai_meta: dict[str, Any] | None = None,
         context_overrides: dict[str, Any] | None = None,
         home_state: dict[str, Any] | None = None,
+        decision_type: str = "",
+        skip_context_guard: bool = False,
     ) -> dict[str, Any]:
-        """Single Autonomy Gate: stamps trusted server_origin, routes through 3×4×4 matrix to execute / ApprovalQueue / deny."""
-        hs = home_state if home_state is not None else self.get_home_state()
-        policy = self.action_gateway._policy
-
-        to_execute: list[ProposedAction] = []
-        to_approve: list[ProposedAction] = []
-        to_deny: list[ProposedAction] = []
-        highest_approval_risk = "SAFE_AUTO"
-        risk_rank = {"SAFE_AUTO": 1, "COMFORT_CONDITIONAL": 2, "SENSITIVE_CONFIRM": 3, "FORBIDDEN": 4}
-
-        for act in actions:
-            # Stamp server_origin strictly in Python server code (never trusting LLM/client origin!)
-            act.command_origin = server_origin
-            aut = policy.evaluate_autonomy(
-                act,
-                mode=self._runtime_mode,
-                context_snapshot=hs,
-                server_origin=server_origin,
-            )
-            if aut.outcome == "execute":
-                to_execute.append(act)
-            elif aut.outcome == "require_approval":
-                to_approve.append(act)
-                if risk_rank.get(aut.risk_tier, 1) > risk_rank.get(highest_approval_risk, 1):
-                    highest_approval_risk = aut.risk_tier
-            else:
-                to_deny.append(act)
-
-        exec_results: list[Any] = []
-        run_list = to_execute + to_deny
-        merged_overrides = dict(context_overrides or {})
-        if self._ha_sync_failed:
-            merged_overrides["ha_connected"] = False
-        if isinstance(hs.get("rooms"), dict):
-            merged_overrides.setdefault("rooms", hs["rooms"])
-        if run_list:
-            if len(run_list) > 5:
-                exec_results = await self.action_gateway.execute_plan_paced(
-                    run_list,
-                    mode=self._runtime_mode,
-                    batch_size=5,
-                    context_overrides=merged_overrides,
-                    ai_meta=ai_meta,
-                    plan_id=plan_id,
-                )
-            else:
-                exec_results = await self.action_gateway.execute_plan(
-                    run_list,
-                    mode=self._runtime_mode,
-                    context_overrides=merged_overrides,
-                    ai_meta=ai_meta,
-                    plan_id=plan_id,
-                )
-
-        pending_approval: dict[str, Any] | None = None
-        if to_approve:
-            pending_approval = await self.approval_queue.enqueue(
-                to_approve,
-                command_origin=server_origin,
-                risk_tier=highest_approval_risk,
-                summary=summary,
-                reason=reason,
-                plan_id=plan_id,
-                ai_meta=ai_meta,
-            )
-
-        return {
-            "exec_results": exec_results,
-            "pending_approval": pending_approval,
-        }
+        """Single Autonomy Gate facade: delegates 100% of execution governance to SingleAutonomyGate."""
+        return await self.autonomy_gate.dispatch(
+            actions,
+            server_origin=server_origin,
+            summary=summary,
+            reason=reason,
+            plan_id=plan_id,
+            trace_id=trace_id,
+            ai_meta=ai_meta,
+            context_overrides=context_overrides,
+            home_state=home_state,
+            decision_type=decision_type,
+            mode=self._runtime_mode,
+            skip_context_guard=skip_context_guard,
+        )
 
     async def chat_with_butler(
         self,
@@ -1620,7 +1575,7 @@ class Supervisor:
                 return
 
             self.action_gateway._policy.clear_cooldown(entity_id)
-            await self.action_gateway.execute_plan(
+            await self.dispatch_governed_actions(
                 [
                     ProposedAction(
                         domain="light",
@@ -1631,7 +1586,9 @@ class Supervisor:
                         expected_state="off",
                     )
                 ],
-                mode=self._runtime_mode,
+                server_origin="user_preset_rule",
+                summary=f"Tự tắt đèn răn đe ({entity_id})",
+                reason="Khu vực bên ngoài đã yên tĩnh và an toàn sau 5 phút.",
             )
         except asyncio.CancelledError:
             pass

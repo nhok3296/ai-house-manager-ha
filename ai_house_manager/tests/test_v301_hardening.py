@@ -98,10 +98,13 @@ async def test_approval_queue_12_concurrent_approves_executes_strictly_once(tmp_
     pe = PolicyEngine(policies)
     ctx = ContextEngine()
     ctx.load_all_states(list(states.values()))
+    from tests.helpers_gate import bind_test_gate
+
     gw = ActionGateway(ha, pe, ctx, verify_timeout_sec=0.5, verify_poll_interval_sec=0.02)
+    gate = bind_test_gate(gw)
     mem = MemoryEngine(tmp_path / "race_approve.db")
     await mem.initialize()
-    aq = ApprovalQueue(mem, gw, ctx)
+    aq = ApprovalQueue(mem, gw, ctx, autonomy_gate=gate)
 
     try:
         item = await aq.enqueue(
@@ -147,10 +150,13 @@ async def test_approval_queue_concurrent_approve_vs_reject_and_restart_recovery(
     pe = PolicyEngine(policies)
     ctx = ContextEngine()
     ctx.load_all_states(list(states.values()))
+    from tests.helpers_gate import bind_test_gate
+
     gw = ActionGateway(ha, pe, ctx, verify_timeout_sec=0.5, verify_poll_interval_sec=0.02)
+    gate = bind_test_gate(gw)
     mem = MemoryEngine(db_path)
     await mem.initialize()
-    aq = ApprovalQueue(mem, gw, ctx)
+    aq = ApprovalQueue(mem, gw, ctx, autonomy_gate=gate)
 
     try:
         # 1. Concurrent Approve + Reject storm on same ID
@@ -198,7 +204,7 @@ async def test_approval_queue_concurrent_approve_vs_reject_and_restart_recovery(
         # Restart fresh MemoryEngine + ApprovalQueue -> recover_interrupted() MUST mark 'failed' and make 0 HA calls!
         mem2 = MemoryEngine(db_path)
         await mem2.initialize()
-        aq2 = ApprovalQueue(mem2, gw, ctx)
+        aq2 = ApprovalQueue(mem2, gw, ctx, autonomy_gate=gate)
         recovered = await aq2.recover_interrupted()
         assert recovered == 1
         assert len(calls) == 0  # NEVER auto-re-executed!
@@ -422,36 +428,67 @@ async def test_security_api_rate_limit_no_retry_remote_protocol_and_autonomy_gat
     ha, calls = _build_mock_ha(states)
     pe = PolicyEngine(cfg.policies)
     ctx = ContextEngine(house_profile=cfg.house_profile)
-    # 4a. Unsynced empty ContextEngine -> ActionGateway blocks execution!
+    from tests.helpers_gate import bind_test_gate, gate_execute
+
+    # 4a. Unsynced empty ContextEngine -> SingleAutonomyGate + ActionGateway blocks execution!
     gw_empty = ActionGateway(ha, pe, ContextEngine(), verify_timeout_sec=0.3, verify_poll_interval_sec=0.02)
-    r_unsynced = await gw_empty.execute_plan(
-        [ProposedAction(domain="light", service="turn_off", entity_id="light.pk")], mode="full_auto"
+    gate_empty = bind_test_gate(gw_empty)
+    r_unsynced = await gate_execute(
+        gate_empty,
+        [ProposedAction(domain="light", service="turn_off", entity_id="light.pk")],
+        mode="full_auto",
+        server_origin="user_direct_ui",
     )
     assert r_unsynced[0].allowed is False and len(calls) == 0
 
     # 4b. Unavailable water heater switch -> BLOCKED!
     ctx.load_all_states(list(states.values()))
     gw = ActionGateway(ha, pe, ctx, verify_timeout_sec=0.3, verify_poll_interval_sec=0.02)
-    r_unavail = await gw.execute_plan(
-        [ProposedAction(domain="switch", service="turn_off", entity_id="switch.ct_nuocnong")], mode="full_auto"
+    gate = bind_test_gate(gw)
+    r_unavail = await gate_execute(
+        gate,
+        [ProposedAction(domain="switch", service="turn_off", entity_id="switch.ct_nuocnong")],
+        mode="full_auto",
+        server_origin="user_direct_ui",
     )
     assert r_unavail[0].allowed is False and "unavailable" in r_unavail[0].policy_reason.lower()
 
-    # 4c. Autonomous ai_proactive climate.turn_off on unknown-occupancy room -> BLOCKED by PolicyEngine!
+    # 4c. Autonomous ai_proactive climate.turn_off on unknown-occupancy room -> BLOCKED by PolicyEngine & Gate!
     hs = ctx.build_home_state(ha_connected=True)
     assert hs["rooms"]["phong_ngu_nguyen"]["occupancy_status"] == "unknown"
-    r_ac_unk = await gw.execute_plan(
-        [ProposedAction(domain="climate", service="turn_off", entity_id="climate.ac_nguyen", manager="ai_proactive")],
+    ac_act = ProposedAction(
+        domain="climate",
+        service="turn_off",
+        entity_id="climate.ac_nguyen",
+        manager="ai_proactive",
+        command_origin="ai_proactive",
+    )
+    r_ac_policy = pe.validate_action(
+        ac_act,
         mode="full_auto",
+        context_snapshot={
+            "rooms": hs["rooms"],
+            "known_entity_ids": set(states.keys()),
+            "require_entity_verification": True,
+            "target_entity_state": states["climate.ac_nguyen"],
+        },
+    )
+    assert r_ac_policy.allowed is False and "chưa xác nhận trống" in r_ac_policy.reason.lower()
+    r_ac_gate = await gate_execute(
+        gate,
+        [ac_act],
+        mode="full_auto",
+        server_origin="ai_proactive",
         context_overrides={"rooms": hs["rooms"]},
     )
-    assert r_ac_unk[0].allowed is False and "chưa xác nhận trống" in r_ac_unk[0].policy_reason.lower()
+    assert r_ac_gate[0].allowed is False and len(calls) == 0
 
     # 4d. run_manager_cycle in SUGGEST mode MUST enqueue into ApprovalQueue instead of executing directly!
     mem = MemoryEngine(tmp_path / "gate.db")
     await mem.initialize()
     brain = AIBrain()
-    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw, mem)  # type: ignore[arg-type]
+    gw_sup = ActionGateway(ha, pe, ctx, verify_timeout_sec=0.3, verify_poll_interval_sec=0.02)
+    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw_sup, mem)  # type: ignore[arg-type]
     sup.set_mode("SUGGEST")
 
     async def _fake_mgr_eval(_brain, _snap, _evs):
@@ -603,7 +640,8 @@ async def test_247_resilience_ws_isolation_event_cap_bg_errors_router_concurrenc
 
         # 5. Supervisor background task exception is tracked cleanly (never silently lost)
         cfg = AppConfig(base_dir=tmp_path)
-        sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw, mem)  # type: ignore[arg-type]
+        gw_sup = ActionGateway(ha, PolicyEngine(load_yaml(ADDON_ROOT / "config" / "policies.yaml")), ctx)
+        sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw_sup, mem)  # type: ignore[arg-type]
 
         async def _crashing_batch(_b):
             raise ValueError("simulated bg crash")

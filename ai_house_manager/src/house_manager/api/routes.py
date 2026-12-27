@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -672,7 +673,7 @@ async def execute_action(body: ActionRequest, request: Request) -> dict[str, Any
 @router.post("/actions/rollback/{entity_id}")
 async def rollback_action(entity_id: str, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    res = await sup.action_gateway.rollback_entity(entity_id, mode=sup.current_mode)
+    res = await sup.autonomy_gate.execute_rollback(entity_id=entity_id, mode=sup.current_mode)
     if res is None:
         raise HTTPException(status_code=404, detail=f"Không có lịch sử rollback hợp lệ cho {entity_id}")
     return {"result": res.to_dict()}
@@ -767,7 +768,21 @@ async def list_approvals(request: Request, status: str | None = None, limit: int
 @router.post("/approvals/{approval_id}/approve")
 async def approve_pending_action(approval_id: str, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    return await sup.approval_queue.approve(approval_id, mode=sup.current_mode, resolved_by="web_ui")
+    expected_hash: str | None = None
+    try:
+        raw_body = await request.body()
+        if raw_body and raw_body.strip():
+            parsed = json.loads(raw_body.decode("utf-8"))
+            if isinstance(parsed, dict) and parsed.get("expected_payload_hash"):
+                expected_hash = str(parsed["expected_payload_hash"]).strip()
+    except (TypeError, ValueError):
+        pass
+    return await sup.approval_queue.approve(
+        approval_id,
+        mode=sup.current_mode,
+        resolved_by="web_ui",
+        expected_payload_hash=expected_hash,
+    )
 
 
 @router.post("/approvals/{approval_id}/reject")

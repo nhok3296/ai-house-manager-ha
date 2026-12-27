@@ -241,10 +241,15 @@ async def test_action_gateway_handles_silent_read_timeout_and_formats_error() ->
         async def get_state(self, entity_id: str) -> dict[str, Any]:
             return {"entity_id": entity_id, "state": "off", "attributes": {}}
 
+    from tests.helpers_gate import bind_test_gate, gate_execute
+
     gw_ok = ActionGateway(_SlowSuccessHA(), pe, ctx, verify_timeout_sec=0.3, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
-    res_ok = await gw_ok.execute_plan(
+    gate_ok = bind_test_gate(gw_ok)
+    res_ok = await gate_execute(
+        gate_ok,
         [ProposedAction(domain="fan", service="turn_off", entity_id="fan.bedroom_fan")],
         mode="full_auto",
+        server_origin="user_direct_ui",
     )
     assert res_ok[0].allowed and res_ok[0].executed and res_ok[0].verified
     assert res_ok[0].after_state == "off"
@@ -261,9 +266,12 @@ async def test_action_gateway_handles_silent_read_timeout_and_formats_error() ->
             return {"entity_id": entity_id, "state": "on", "attributes": {}}
 
     gw_fail = ActionGateway(_SlowFailHA(), pe, ctx, verify_timeout_sec=0.2, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
-    res_fail = await gw_fail.execute_plan(
+    gate_fail = bind_test_gate(gw_fail)
+    res_fail = await gate_execute(
+        gate_fail,
         [ProposedAction(domain="fan", service="turn_off", entity_id="fan.bedroom_fan")],
         mode="full_auto",
+        server_origin="user_direct_ui",
     )
     assert res_fail[0].allowed and not res_fail[0].executed
     assert res_fail[0].error and "ReadTimeout" in res_fail[0].error
@@ -630,13 +638,18 @@ async def test_v203_sqlite_prune_policy_hvac_notifier_dedup_kw_and_nonblocking_w
         async def close(self) -> None:
             pass
 
+    from tests.helpers_gate import bind_test_gate, gate_execute
+
     ha = _SlowEchoHA()
     ctx = ContextEngine()
     ctx.load_all_states([{"entity_id": "climate.bed_ac", "state": "cool", "attributes": {"temperature": 26.0}}])
     gw = ActionGateway(ha, PolicyEngine(policies), ctx, verify_timeout_sec=0.1, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
-    res_slow = await gw.execute_plan(
+    gate = bind_test_gate(gw)
+    res_slow = await gate_execute(
+        gate,
         [ProposedAction(domain="climate", service="set_temperature", entity_id="climate.bed_ac", data={"temperature": 27.0})],
         mode="full_auto",
+        server_origin="user_direct_ui",
     )
     assert res_slow[0].executed is True and res_slow[0].verified is False
     assert gw.is_ai_action_in_flight("climate.bed_ac", grace_sec=12.0) is True
@@ -675,7 +688,8 @@ async def test_v203_sqlite_prune_policy_hvac_notifier_dedup_kw_and_nonblocking_w
             def stop(self) -> None:
                 pass
 
-        sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem2, notifier=notifier)  # type: ignore[arg-type]
+        gw_nb = ActionGateway(ha, PolicyEngine(policies), ctx, verify_timeout_sec=0.1, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
+        sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw_nb, mem2, notifier=notifier)  # type: ignore[arg-type]
         started = asyncio.Event()
 
         async def _slow_batch(batch: Any) -> None:
@@ -725,10 +739,15 @@ async def test_v204_cover_position_verify_and_vision_only_security_no_text_repea
     cov_ha = _CoverPosHA()
     cov_ctx = ContextEngine()
     cov_ctx.load_all_states([{"entity_id": "cover.rem_nguyen", "state": "closed", "attributes": {"current_position": 0}}])
+    from tests.helpers_gate import bind_test_gate, gate_execute
+
     cov_gw = ActionGateway(cov_ha, PolicyEngine(policies), cov_ctx, verify_timeout_sec=0.3, verify_poll_interval_sec=0.02, verify_cover_timeout_sec=0.5)  # type: ignore[arg-type]
-    cov_res = await cov_gw.execute_plan(
+    cov_gate = bind_test_gate(cov_gw)
+    cov_res = await gate_execute(
+        cov_gate,
         [ProposedAction(domain="cover", service="open_cover", entity_id="cover.rem_nguyen", expected_state="open")],
         mode="full_auto",
+        server_origin="user_direct_ui",
     )
     assert cov_res[0].executed is True and cov_res[0].verified is True
     assert "20%" in str(cov_res[0].after_state)
@@ -1035,8 +1054,9 @@ async def test_v210_butler_voice_ai_generation_fact_guard_tts_clean_and_api(tmp_
             assert body["source"] == "ai"
             assert "Rèm phòng Nguyễn" in body["generated_message"]
 
-        # Verify style persists across restart
-        sup2 = Supervisor(cfg, _DummyHA(), _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem, notifier=notifier)  # type: ignore[arg-type]
+        # Verify style persists across restart (fresh ActionGateway per restart lifecycle)
+        gw2 = ActionGateway(_DummyHA(), PolicyEngine(cfg.policies), ctx)  # type: ignore[arg-type]
+        sup2 = Supervisor(cfg, _DummyHA(), _DummyWS(), EventEngine(), ctx, AIBrain(), gw2, mem, notifier=notifier)  # type: ignore[arg-type]
         await sup2.restore_runtime_overrides()
         assert sup2.voice_engine.style == "cheerful"
     finally:
@@ -1193,13 +1213,17 @@ async def test_v221_policy_and_gateway_block_hallucinated_nonexistent_entities()
             {"entity_id": "fan.kitchen_fan", "state": "on", "attributes": {"percentage": 33}},
         ]
     )
+    from tests.helpers_gate import bind_test_gate, gate_execute
+
     gw = ActionGateway(ha, PolicyEngine(policies), ctx)  # type: ignore[arg-type]
     notifier = ZaloNotifier(ha, enabled=True)  # type: ignore[arg-type]
     notifier.attach_context(ctx)
     gw.attach_notifier(notifier)
+    gate = bind_test_gate(gw)
 
     # Hallucinated AC entity (e.g. climate.daikin_ac_bep) MUST be blocked with ZERO HA calls & ZERO Zalo spam!
-    res = await gw.execute_plan(
+    res = await gate_execute(
+        gate,
         [
             ProposedAction(
                 domain="climate",
@@ -1211,6 +1235,7 @@ async def test_v221_policy_and_gateway_block_hallucinated_nonexistent_entities()
             )
         ],
         mode="full_auto",
+        server_origin="ai_proactive",
     )
     assert res[0].allowed is False
     assert res[0].executed is False
@@ -2214,7 +2239,14 @@ async def test_v250_audit_history_details_and_nap_quiet_hours(tmp_path: Path, mo
             reason="Phòng đang mát nên tăng nhẹ điều hòa lên 27°C cho dễ chịu",
             manager="home_manager",
         )
-        res = await gw.execute_plan([act], mode="full_auto")
+        from tests.helpers_gate import gate_execute
+
+        res = await gate_execute(
+            sup.autonomy_gate,
+            [act],
+            mode="full_auto",
+            server_origin="ai_proactive",
+        )
         assert len(res) == 1 and res[0].verified is True
         await mem.log_decision(
             {
@@ -2576,10 +2608,14 @@ async def test_v261_ai_primary_vs_backup_source_in_decisions_and_actions(tmp_pat
     fake_req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(supervisor=sup)))
 
     try:
+        from tests.helpers_gate import gate_execute
+
         # 1. Primary AI decision + executed action
-        await gw.execute_plan(
+        await gate_execute(
+            sup.autonomy_gate,
             [ProposedAction(domain="light", service="turn_off", entity_id="light.den_downlight", reason="Tắt thử primary", manager="home_manager")],
             mode="full_auto",
+            server_origin="user_direct_ui",
             ai_meta={"provider": "ai_proxy_router", "model": "auto-ai", "used_fallback": False},
         )
         await mem.log_decision(
@@ -2596,9 +2632,11 @@ async def test_v261_ai_primary_vs_backup_source_in_decisions_and_actions(tmp_pat
         )
 
         # 2. Backup AI decision + executed action
-        await gw.execute_plan(
+        await gate_execute(
+            sup.autonomy_gate,
             [ProposedAction(domain="fan", service="turn_off", entity_id="fan.livingroom_fan", reason="Tắt thử backup", manager="energy_manager")],
             mode="full_auto",
+            server_origin="user_direct_ui",
             ai_meta={"provider": "ollama", "model": "qwen2.5:7b", "used_fallback": True},
         )
         await mem.log_decision(
@@ -2615,9 +2653,11 @@ async def test_v261_ai_primary_vs_backup_source_in_decisions_and_actions(tmp_pat
         )
 
         # 3. Rule-based action (no AI)
-        await gw.execute_plan(
+        await gate_execute(
+            sup.autonomy_gate,
             [ProposedAction(domain="light", service="turn_off", entity_id="light.den_downlight", reason="Tắt theo lịch", manager="butler_away")],
             mode="full_auto",
+            server_origin="user_preset_rule",
         )
 
         decs = (await get_decisions(fake_req, limit=10))["decisions"]  # type: ignore[arg-type]
@@ -2760,26 +2800,32 @@ async def test_v262_security_hotfix_invariants_auth_killswitch_pacing_and_locks(
     )
     ctx = ContextEngine(house_profile={})
     ctx.load_all_states(list(ha_states.values()))
+    from tests.helpers_gate import bind_test_gate, gate_execute
+
     gw = ActionGateway(ha, pe_rl, ctx, verify_timeout_sec=0.5, verify_poll_interval_sec=0.02)
+    gate = bind_test_gate(gw)
 
     try:
         # Regular burst of 4 AI actions hits 3/window limit -> 4th blocked!
-        burst_res = await gw.execute_plan(
+        burst_res = await gate_execute(
+            gate,
             [ProposedAction(domain="light", service="turn_off", entity_id=f"light.l{i}", manager="home_manager") for i in range(1, 5)],
             mode="full_auto",
+            server_origin="ai_proactive",
         )
         assert [r.executed for r in burst_res[:3]] == [True, True, True]
         assert burst_res[3].allowed is False and "tốc độ" in burst_res[3].policy_reason.lower()
 
-        # Wait window reset, re-turn lights on, test execute_plan_paced turns off ALL 7 lights across windows!
+        # Wait window reset, re-turn lights on, test execute_plan_paced (>5 actions) turns off ALL 7 lights across windows!
         await asyncio.sleep(0.22)
         for i in range(1, 8):
             ha_states[f"light.l{i}"]["state"] = "on"
             await ctx.update_state(f"light.l{i}", ha_states[f"light.l{i}"])
-        paced_res = await gw.execute_plan_paced(
+        paced_res = await gate_execute(
+            gate,
             [ProposedAction(domain="light", service="turn_off", entity_id=f"light.l{i}", manager="butler_away") for i in range(1, 8)],
             mode="full_auto",
-            batch_size=3,
+            server_origin="user_preset_rule",
         )
         assert len(paced_res) == 7 and all(r.allowed and r.executed for r in paced_res)
 
@@ -2789,8 +2835,8 @@ async def test_v262_security_hotfix_invariants_auth_killswitch_pacing_and_locks(
         await ctx.update_state("light.l8", ha_states["light.l8"])
         max_concurrent_per_eid.clear()
         await asyncio.gather(
-            gw.execute_plan([ProposedAction(domain="light", service="turn_off", entity_id="light.l8", manager="home_manager")], mode="full_auto"),
-            gw.execute_plan([ProposedAction(domain="light", service="turn_off", entity_id="light.l8", manager="butler_chat")], mode="full_auto"),
+            gate_execute(gate, [ProposedAction(domain="light", service="turn_off", entity_id="light.l8", manager="home_manager")], mode="full_auto", server_origin="ai_proactive"),
+            gate_execute(gate, [ProposedAction(domain="light", service="turn_off", entity_id="light.l8", manager="butler_chat")], mode="full_auto", server_origin="chat_ai_extracted"),
         )
         assert max_concurrent_per_eid.get("light.l8", 0) <= 1
 
@@ -2813,7 +2859,8 @@ async def test_v262_security_hotfix_invariants_auth_killswitch_pacing_and_locks(
 
         mem = MemoryEngine(tmp_path / "v262_ks.db")
         await mem.initialize()
-        sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem)  # type: ignore[arg-type]
+        gw_ks = ActionGateway(ha, pe_rl, ctx, verify_timeout_sec=0.5, verify_poll_interval_sec=0.02)
+        sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw_ks, mem)  # type: ignore[arg-type]
         app.state.supervisor = sup
         try:
             # Verify POST /safety/kill-switch via REAL FastAPI api_auth_middleware:
@@ -2835,13 +2882,15 @@ async def test_v262_security_hotfix_invariants_auth_killswitch_pacing_and_locks(
                 r_ks_get = await ingress_client.get("/safety/kill-switch")
                 assert r_ks_get.status_code == 200 and r_ks_get.json()["enabled"] is True
 
-            # Blocked through ActionGateway
+            # Blocked through SingleAutonomyGate -> ActionGateway
             ha_states["light.l9"]["state"] = "on"
             await ctx.update_state("light.l9", ha_states["light.l9"])
             calls_before_ks = len(service_http_calls)
-            ks_res = await gw.execute_plan(
+            ks_res = await gate_execute(
+                sup.autonomy_gate,
                 [ProposedAction(domain="light", service="turn_off", entity_id="light.l9", manager="home_manager")],
                 mode="full_auto",
+                server_origin="ai_proactive",
             )
             assert ks_res[0].allowed is False and "kill switch" in ks_res[0].policy_reason.lower()
             assert len(service_http_calls) == calls_before_ks
@@ -2923,16 +2972,21 @@ async def test_v263_isolated_buckets_atomic_reservation_detached_utilities_and_n
     )
     ctx = ContextEngine(house_profile={})
     ctx.load_all_states(list(ha_states.values()))
+    from tests.helpers_gate import bind_test_gate, gate_execute
+
     gw = ActionGateway(ha, pe, ctx, verify_timeout_sec=0.5, verify_poll_interval_sec=0.02)
+    gate = bind_test_gate(gw)
 
     try:
         # 2. Atomic rate-limit reservation: 6 concurrent AI calls on 6 DIFFERENT lights while limit=3
         #    Must allow & send EXACTLY 3 HTTP calls and block 3 immediately (zero in-flight bypass!).
         concurrent_ai_results = await asyncio.gather(
             *[
-                gw.execute_plan(
+                gate_execute(
+                    gate,
                     [ProposedAction(domain="light", service="turn_off", entity_id=f"light.ai_{i}", manager="home_manager")],
                     mode="full_auto",
+                    server_origin="ai_proactive",
                 )
                 for i in range(1, 7)
             ]
@@ -2943,32 +2997,44 @@ async def test_v263_isolated_buckets_atomic_reservation_detached_utilities_and_n
         assert len(sent_services) == 3
 
         # 3. Bucket isolation: AI bucket is now 3/3 FULL (5s window), yet security, user & preset rules MUST NOT contend!
-        ai_extra = await gw.execute_plan(
+        ai_extra = await gate_execute(
+            gate,
             [ProposedAction(domain="light", service="turn_off", entity_id="light.ai_7", manager="energy_manager")],
             mode="full_auto",
+            server_origin="user_direct_ui",
         )
         assert ai_extra[0].allowed is False  # AI bucket still full
 
         sec_res, ui_res, chat_res, away_res, cam_res = await asyncio.gather(
-            gw.execute_plan(
+            gate_execute(
+                gate,
                 [ProposedAction(domain="light", service="turn_on", entity_id="light.sec_gate", manager="security_vision_deterrent")],
                 mode="full_auto",
+                server_origin="user_preset_rule",
             ),
-            gw.execute_plan(
+            gate_execute(
+                gate,
                 [ProposedAction(domain="light", service="turn_off", entity_id="light.user_ui", manager="api_gateway")],
                 mode="full_auto",
+                server_origin="user_direct_ui",
             ),
-            gw.execute_plan(
+            gate_execute(
+                gate,
                 [ProposedAction(domain="light", service="turn_off", entity_id="light.user_chat", manager="butler_chat")],
                 mode="full_auto",
+                server_origin="chat_ai_extracted",
             ),
-            gw.execute_plan(
+            gate_execute(
+                gate,
                 [ProposedAction(domain="light", service="turn_off", entity_id="light.preset_away", manager="butler_away")],
                 mode="full_auto",
+                server_origin="user_preset_rule",
             ),
-            gw.execute_plan(
+            gate_execute(
+                gate,
                 [ProposedAction(domain="light", service="turn_off", entity_id="light.preset_cam", manager="butler_camera_occupancy")],
                 mode="full_auto",
+                server_origin="user_preset_rule",
             ),
         )
         for lbl, res_list in (
@@ -3005,7 +3071,8 @@ async def test_v263_isolated_buckets_atomic_reservation_detached_utilities_and_n
 
         mem = MemoryEngine(tmp_path / "v263_sup.db")
         await mem.initialize()
-        sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem)  # type: ignore[arg-type]
+        gw_sup = ActionGateway(ha, pe, ctx, verify_timeout_sec=0.5, verify_poll_interval_sec=0.02)
+        sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw_sup, mem)  # type: ignore[arg-type]
 
         active_ticks = 0
         max_active_ticks = 0

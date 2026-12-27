@@ -95,7 +95,8 @@ async def test_memory_engine_sqlite_persistence(tmp_path: Path) -> None:
         await mem.close()
 
 
-def test_fastapi_health_endpoint() -> None:
+def test_fastapi_health_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "health_test.db"))
     app = create_app()
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         resp = client.get("/health")
@@ -154,17 +155,22 @@ async def test_action_gateway_rollback_and_override_memory(tmp_path: Path) -> No
     mem = MemoryEngine(tmp_path / "ov.db")
     await mem.initialize()
     try:
+        from tests.helpers_gate import bind_test_gate, gate_execute
+
         gw = ActionGateway(MockHA(), pe, ctx, verify_timeout_sec=1.0, verify_poll_interval_sec=0.05)
         gw.attach_memory(mem)
+        gate = bind_test_gate(gw)
 
-        res = await gw.execute_plan(
+        res = await gate_execute(
+            gate,
             [ProposedAction(domain="light", service="turn_on", entity_id="light.den_downlight_phong_ngu_nguyen")],
             mode="stage2_basic",
+            server_origin="user_direct_ui",
         )
         assert res[0].verified and res[0].after_state == "on"
 
-        rb = await gw.rollback_entity("light.den_downlight_phong_ngu_nguyen", mode="stage2_basic")
-        assert rb is not None and rb.verified and rb.after_state == "off"
+        rb = await gate.execute_rollback(entity_id="light.den_downlight_phong_ngu_nguyen", mode="stage2_basic")
+        assert rb is not None and not isinstance(rb, list) and rb.verified and rb.after_state == "off"
 
         await mem.log_user_override("light.den_downlight_phong_ngu_nguyen", "on", "off", "test")
         overrides = await mem.get_recent_overrides()
@@ -321,8 +327,12 @@ async def test_smart_climate_policy_and_setpoint_verification() -> None:
                 "attributes": {"temperature": self.temp, "current_temperature": 26.5},
             }
 
+    from tests.helpers_gate import bind_test_gate, gate_execute
+
     gw = ActionGateway(MockACHA(), pe, ctx, verify_timeout_sec=1.0, verify_poll_interval_sec=0.05)
-    res = await gw.execute_plan(
+    gate = bind_test_gate(gw)
+    res = await gate_execute(
+        gate,
         [
             ProposedAction(
                 domain="climate",
@@ -333,6 +343,7 @@ async def test_smart_climate_policy_and_setpoint_verification() -> None:
             )
         ],
         mode="full_auto",
+        server_origin="user_direct_ui",
     )
     assert res[0].allowed and res[0].executed and res[0].verified
     assert res[0].before_state == "27.0°C"
@@ -467,8 +478,12 @@ async def test_smart_fan_small_vs_large_profile_policy_and_verification() -> Non
                 "attributes": {"percentage": self.pct, "percentage_step": 16.666666666666668},
             }
 
+    from tests.helpers_gate import bind_test_gate, gate_execute
+
     gw = ActionGateway(MockFanHA(), pe, ctx, verify_timeout_sec=1.0, verify_poll_interval_sec=0.05)
-    res = await gw.execute_plan(
+    gate = bind_test_gate(gw)
+    res = await gate_execute(
+        gate,
         [
             ProposedAction(
                 domain="fan",
@@ -479,6 +494,7 @@ async def test_smart_fan_small_vs_large_profile_policy_and_verification() -> Non
             )
         ],
         mode="full_auto",
+        server_origin="user_direct_ui",
     )
     assert res[0].allowed and res[0].executed and res[0].verified
     assert res[0].before_state == "mức 2 (33%)"

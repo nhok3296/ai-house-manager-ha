@@ -616,9 +616,9 @@ async def test_checks_10_11_12_13_security_electrical_automation_and_action_gate
         assert any("tủ lạnh" in m.get("message", "").lower() for m in zalo_msgs)
         assert states["cover.rem_pk"]["state"] == "open"
 
-        # Check 13: ActionGateway executes action & sends Zalo result notification
+        # Check 13: SingleAutonomyGate -> ActionGateway executes action & sends Zalo result notification
         zalo_msgs.clear()
-        exec_res = await sup.action_gateway.execute_plan(
+        gate_out = await sup.autonomy_gate.dispatch(
             [
                 ProposedAction(
                     domain="light",
@@ -628,8 +628,11 @@ async def test_checks_10_11_12_13_security_electrical_automation_and_action_gate
                     manager="api_gateway",
                 )
             ],
+            server_origin="user_direct_ui",
+            summary="Kiểm thử thông báo kết quả ActionGateway",
             mode="AUTO",
         )
+        exec_res = gate_out["exec_results"]
         assert len(exec_res) == 1 and exec_res[0].executed is True and exec_res[0].verified is True
         assert states["light.pk"]["state"] == "off"
         assert any("Đèn phòng khách" in m.get("message", "") for m in zalo_msgs)

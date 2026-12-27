@@ -315,10 +315,11 @@ class PlanningEngine:
         )
 
     async def rollback_plan(self, plan_id: str) -> dict[str, Any]:
-        """Roll back all executed actions associated with `plan_id` via ActionGateway."""
-        res = await self._sup.action_gateway.rollback_plan(plan_id, mode=self._sup.current_mode)
+        """Roll back all executed actions associated with `plan_id` via SingleAutonomyGate."""
+        res = await self._sup.autonomy_gate.execute_rollback(plan_id=plan_id, mode=self._sup.current_mode)
+        res_list = res if isinstance(res, list) else ([res] if res is not None else [])
         return {
             "plan_id": plan_id,
-            "rolled_back_count": sum(1 for r in res if r.allowed and r.executed),
-            "results": [r.to_dict() for r in res],
+            "rolled_back_count": sum(1 for r in res_list if r.allowed and r.executed),
+            "results": [r.to_dict() for r in res_list],
         }

@@ -14,6 +14,7 @@ from house_manager.config import load_yaml
 from house_manager.engines.action_gateway import ActionGateway
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.policy_engine import PolicyEngine, ProposedAction
+from tests.helpers_gate import bind_test_gate, gate_execute
 
 
 class FakeHAClient:
@@ -108,13 +109,16 @@ async def test_action_gateway_executes_and_verifies_light_in_stage2() -> None:
     ctx.load_all_states([{"entity_id": "light.phong_khach", "state": "off", "attributes": {}}])
     fake_ha = FakeHAClient()
     gw = ActionGateway(fake_ha, pe, ctx, verify_timeout_sec=1.0, verify_poll_interval_sec=0.05)
+    gate = bind_test_gate(gw)
 
-    results = await gw.execute_plan(
+    results = await gate_execute(
+        gate,
         [
             ProposedAction(domain="light", service="turn_on", entity_id="light.phong_khach", reason="Test"),
             ProposedAction(domain="modbus", service="write_register", data={"address": 8474, "value": 0}),
         ],
         mode="stage2_basic",
+        server_origin="user_direct_ui",
     )
     assert len(results) == 2
     assert results[0].allowed and results[0].executed and results[0].verified
