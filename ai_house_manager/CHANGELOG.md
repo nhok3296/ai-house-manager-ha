@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.4.0 — Chức năng Lọc & Xóa bớt Entity không cần thiết (Tiết kiệm Token AI & giảm nhiễu WebSocket)
+- **Bộ lọc Entity đa lớp (`house_manager/engines/entity_filter.py`) gắn trực tiếp vào `ContextEngine` & `EventEngine`**:
+  - **Chế độ 1 chạm "Chỉ giữ entity nhà đang dùng" (`profile_only`)**: tự động quét và chỉ giữ lại đúng các `entity_id` đang phục vụ phòng, điều hòa, quạt, đèn, rèm, cửa, năng lượng, thời tiết, camera AI Vision, loa TTS và tiện ích tự thêm — cắt giảm trực tiếp từ ~1.000+ entity xuống vài chục entity thật sự cần thiết để tiết kiệm tối đa token AI.
+  - **Chế độ "Bỏ tự động domain rác & chẩn đoán" (`smart_clean`)**: tự động loại `update`, `button`, `number`, `select`, `scene`, `script`, `device_tracker`, `remote`, `event`, `zone`, `sun`... cùng các cảm biến `entity_category: diagnostic/config` trong khi tự động bảo vệ các entity đang dùng trong cấu hình.
+  - **Xóa/khôi phục trực tiếp từng `entity_id`, từng nhóm `domain`, hoặc theo mẫu wildcard** (vd: `*_linkquality`, `*_rssi`, `*_update*`, `*classification*`).
+  - **Cắt nhiễu ngay tại cửa `EventEngine`**: mọi sự kiện WebSocket `state_changed` từ entity đã loại trừ bị bỏ qua ngay lập tức (`stats.filtered_out`), không làm bẩn cache ngữ cảnh và không đánh thức LLM ngoài ý muốn.
+  - **Bảo toàn đầy đủ tính năng Khám phá (`/setup/discover`) & Phục hồi tức thì**: giữ danh mục thô gọn nhẹ trong RAM (không bao giờ gửi lên LLM), lưu bền cấu hình `entity_filter` vào `settings.yaml` + SQLite và tự đồng bộ lại khi thêm tiện ích tự thêm mới.
+- **API & Giao diện Web UI trực quan**:
+  - Bổ sung `GET /entities/filter`, `POST /entities/filter`, `POST /entities/filter/bulk` và thống kê `total_ha_entity_count` / `entity_filter_stats` trong `/health`.
+  - Bổ sung thẻ **Lọc & Xóa bớt Entity không cần thiết (Tiết kiệm Token AI)** trong tab **Thiết lập Nhà** (tìm kiếm, lọc domain/trạng thái, 3 nút cấu hình nhanh 1 chạm kèm xem trước số lượng giảm, xóa/khôi phục hàng loạt và từng dòng) cùng nút tắt **Lọc bớt / `-X%`** ngay trên thẻ KPI `entities` ở trang Tổng quan.
+
 ## 3.3.0 — Gỡ bỏ hoàn toàn chức năng Giám sát Trạng thái Thiết bị (Device Status Monitoring)
 - **Xóa triệt để toàn bộ hệ thống Giám sát Trạng thái Thiết bị / Entity** (kể cả phần theo dõi offline/stale có sẵn từ `v3.0.0` lẫn toàn bộ cơ chế giám sát/sự cố/Zigbee-only của `v3.1.0`–`v3.2.0`):
   - **Xóa các module chuyên trách**: `incident_manager.py`, `notification_gateway.py` cùng toàn bộ test giám sát cũ.

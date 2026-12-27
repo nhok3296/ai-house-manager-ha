@@ -24,7 +24,8 @@ Repository Add-on chính thức cho **Home Assistant OS / Supervised**, giúp ch
   14. **Gợi ý tận dụng dư điện mặt trời** (09h–15h, tối đa 1 lần/ngày).
   15. **Phát nhắc giọng nói loa thông minh (TTS) + Đọc gương tin Zalo + Giờ ngủ trưa yên tĩnh (`nap_quiet_tts` 12:00–14:00)**: hạn chế loa trong giờ ngủ trưa, vẫn gửi đầy đủ qua Zalo.
 - **Trợ lý Chat Quản gia 2 chiều & Lịch sử minh bạch**: hiển thị rõ từng thiết bị/lệnh điều khiển và cột **Nguồn AI (`AI Chính` / `AI Dự phòng` / `Quy tắc` / `Thủ công`)** trên cả bảng Quyết định & Nhật ký Thực thi.
-- **Kiến trúc Quản gia AI Thế hệ mới (`v3.0.0`–`v3.3.0`)**:
+- **Kiến trúc Quản gia AI Thế hệ mới (`v3.0.0`–`v3.4.0`)**:
+  - **Lọc & Xóa bớt Entity tiết kiệm Token AI (`EntityFilter` + `/entities/filter`)**: hỗ trợ 1 chạm **Chỉ giữ entity nhà đang dùng (`profile_only`)**, tự loại domain rác & cảm biến `diagnostic/config`, lọc theo domain/wildcard hoặc xóa trực tiếp từng `entity_id` ngay trên Web UI — chặn luôn sự kiện nhiễu ngay tại cửa `EventEngine` và cắt giảm mạnh token gửi AI.
   - **Nhận thức tất định (`HomeStateModel` + `GET /home-state`)**: đếm chính xác thiết bị theo phạm vi quản lý (loại group/diagnostic), tách biệt thành viên ở nhà với hiện diện cấp phòng (hỗ trợ sẵn ESP32/BLE room tracking), chuẩn hóa năng lượng + trung bình công suất xả + kiểm tra hợp lệ dữ liệu điện trước khi lập kế hoạch (không quét/spam cảnh báo thiết bị offline/unknown/stale).
   - **Bộ nhớ 5 tầng (`MemoryEngine` + SQLite FTS5 có fallback `LIKE`)**: Short-term, Conversation (lưu bền lịch sử Chat qua F5/restart, `GET/DELETE /ai/chat/history`), Episodic, Semantic (chống trùng & hết hạn), Procedural, cùng `rollback_snapshots` bền qua restart.
   - **Suy luận đa bước, Công cụ & Đa mô hình**: `HARestClient.get_history()`, `ToolRegistry` (6 tool chỉ đọc chuẩn schema), `ModelRouter` 3 tầng (`fast`/`reasoning`/`vision` + thống kê token/chi phí), `ReasoningEngine` (ReAct ≤ 3 bước + fallback cục bộ khi LLM offline).

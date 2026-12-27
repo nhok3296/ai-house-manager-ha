@@ -8,14 +8,25 @@ import time
 from collections import deque
 from typing import Any
 
+from house_manager.engines.entity_filter import EntityFilter
 from house_manager.engines.home_state_model import HomeStateModel, _safe_float, _to_watts
 
 
 class ContextEngine:
     """Builds and updates the unified house context from Home Assistant states."""
 
-    def __init__(self, house_profile: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        house_profile: dict[str, Any] | None = None,
+        entity_filter_config: dict[str, Any] | None = None,
+        referenced_entities: set[str] | None = None,
+    ) -> None:
+        self._all_states: dict[str, dict[str, Any]] = {}
         self._states: dict[str, dict[str, Any]] = {}
+        self._entity_filter = EntityFilter(
+            config=entity_filter_config,
+            referenced_entities=referenced_entities,
+        )
         self._last_full_sync: float = 0.0
         self._recent_actions: list[dict[str, Any]] = []
         self._house_profile: dict[str, Any] = house_profile or {}
@@ -31,6 +42,134 @@ class ContextEngine:
     @property
     def entity_count(self) -> int:
         return len(self._states)
+
+    @property
+    def total_ha_entity_count(self) -> int:
+        return len(self._all_states)
+
+    @property
+    def entity_filter(self) -> EntityFilter:
+        return self._entity_filter
+
+    def should_track_entity(self, entity_id: str, state_obj: dict[str, Any] | None = None) -> bool:
+        return self._entity_filter.should_track(entity_id, state_obj)
+
+    def record_raw_state_only(self, entity_id: str, state_obj: dict[str, Any]) -> None:
+        """Keep lightweight HA catalog updated for filtered-out entities without touching tracked states or snapshot cache."""
+        if entity_id and isinstance(state_obj, dict):
+            self._all_states[entity_id] = state_obj
+
+    def configure_entity_filter(
+        self,
+        filter_config: dict[str, Any] | None = None,
+        *,
+        referenced_entities: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Update entity filter rules and immediately recompute tracked states from the raw HA catalog."""
+        self._entity_filter.update(config=filter_config, referenced_entities=referenced_entities)
+        self._reapply_entity_filter()
+        return self.get_entity_filter_stats()
+
+    def _reapply_entity_filter(self) -> None:
+        new_tracked: dict[str, dict[str, Any]] = {}
+        for eid, item in self._all_states.items():
+            if self._entity_filter.should_track(eid, item):
+                new_tracked[eid] = item
+        self._states = new_tracked
+        self._invalidate_snapshot_cache()
+
+    def get_all_raw_states(self) -> dict[str, dict[str, Any]]:
+        """Return unfiltered HA states catalog (used by Setup Auto-Discovery & Entity Filter UI)."""
+        return dict(self._all_states)
+
+    def get_entity_filter_stats(self) -> dict[str, Any]:
+        total = len(self._all_states)
+        tracked = len(self._states)
+        excluded = max(0, total - tracked)
+        saved_pct = int(round((excluded / total) * 100.0)) if total else 0
+        return {
+            "active": self._entity_filter.is_active(),
+            "mode": self._entity_filter.config["mode"],
+            "total_ha_entities": total,
+            "tracked_count": tracked,
+            "excluded_count": excluded,
+            "referenced_count": sum(1 for eid in self._all_states if self._entity_filter.is_referenced(eid)),
+            "saved_pct": saved_pct,
+        }
+
+    def get_entity_filter_overview(
+        self,
+        *,
+        query: str = "",
+        domain: str = "",
+        status: str = "all",
+        limit: int = 150,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Build full filter overview with domain breakdown, preview savings, and paginated entity rows."""
+        q_l = str(query or "").strip().lower()
+        dom_l = str(domain or "").strip().lower()
+        st_l = str(status or "all").strip().lower()
+
+        domain_counts: dict[str, dict[str, int]] = {}
+        matched: list[dict[str, Any]] = []
+
+        for eid, obj in sorted(self._all_states.items()):
+            dom = eid.split(".", 1)[0].lower() if "." in eid else "unknown"
+            attrs = obj.get("attributes") or {}
+            name = str(attrs.get("friendly_name") or eid)
+            cat = str(attrs.get("entity_category") or "").strip().lower()
+            tracked, reason = self._entity_filter.evaluate(eid, obj)
+            is_ref = self._entity_filter.is_referenced(eid)
+
+            dc = domain_counts.setdefault(dom, {"domain": dom, "total": 0, "tracked": 0, "excluded": 0})
+            dc["total"] += 1
+            if tracked:
+                dc["tracked"] += 1
+            else:
+                dc["excluded"] += 1
+
+            if dom_l and dom != dom_l:
+                continue
+            if st_l == "tracked" and not tracked:
+                continue
+            if st_l == "excluded" and tracked:
+                continue
+            if st_l == "referenced" and not is_ref:
+                continue
+            if q_l and q_l not in eid.lower() and q_l not in name.lower():
+                continue
+
+            matched.append(
+                {
+                    "entity_id": eid,
+                    "name": name,
+                    "domain": dom,
+                    "state": str(obj.get("state") or ""),
+                    "entity_category": cat,
+                    "tracked": tracked,
+                    "referenced": is_ref,
+                    "reason": reason,
+                }
+            )
+
+        # Surface removable tracked entities first, then referenced tracked entities, then excluded entities
+        matched.sort(key=lambda x: (not x["tracked"], x["referenced"], x["entity_id"]))
+        domains_sorted = sorted(domain_counts.values(), key=lambda x: (-x["total"], x["domain"]))
+        safe_offset = max(0, int(offset))
+        safe_limit = max(1, min(int(limit), 500))
+        page = matched[safe_offset : safe_offset + safe_limit]
+
+        return {
+            "config": self._entity_filter.config,
+            "stats": self.get_entity_filter_stats(),
+            "preview_profile_only": self._entity_filter.preview_profile_only_stats(self._all_states),
+            "domains": domains_sorted,
+            "matched_total": len(matched),
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "entities": page,
+        }
 
     @property
     def last_full_sync(self) -> float:
@@ -77,25 +216,35 @@ class ContextEngine:
         self._battery_power_history.append((now_ts, watts))
 
     def load_all_states(self, states: list[dict[str, Any]]) -> None:
-        """Replace internal state cache from HA /api/states."""
+        """Replace internal state cache from HA /api/states (applying EntityFilter into active _states)."""
         now_ts = time.time()
-        new_map: dict[str, dict[str, Any]] = {}
+        raw_map: dict[str, dict[str, Any]] = {}
+        tracked_map: dict[str, dict[str, Any]] = {}
         for item in states:
             eid = item.get("entity_id")
             if eid:
-                new_map[eid] = item
-        self._states = new_map
+                raw_map[eid] = item
+                if self._entity_filter.should_track(eid, item):
+                    tracked_map[eid] = item
+        self._all_states = raw_map
+        self._states = tracked_map
         self._last_full_sync = now_ts
         soc_eid = self._battery_soc_entity_id()
-        if soc_eid and soc_eid in new_map:
-            self._record_soc_sample(_safe_float(new_map[soc_eid].get("state")), now_ts)
+        if soc_eid and soc_eid in tracked_map:
+            self._record_soc_sample(_safe_float(tracked_map[soc_eid].get("state")), now_ts)
         bp_eid = self._battery_power_entity_id()
-        if bp_eid and bp_eid in new_map:
-            self._record_battery_power_sample(new_map[bp_eid], now_ts)
+        if bp_eid and bp_eid in tracked_map:
+            self._record_battery_power_sample(tracked_map[bp_eid], now_ts)
         self._invalidate_snapshot_cache()
 
     async def update_state(self, entity_id: str, state_obj: dict[str, Any]) -> None:
-        """Update a single entity state from WebSocket state_changed."""
+        """Update a single entity state from WebSocket state_changed (drops excluded entities from active cache)."""
+        self._all_states[entity_id] = state_obj
+        if not self._entity_filter.should_track(entity_id, state_obj):
+            if entity_id in self._states:
+                self._states.pop(entity_id, None)
+                self._invalidate_snapshot_cache()
+            return
         now_ts = time.time()
         self._states[entity_id] = state_obj
         soc_eid = self._battery_soc_entity_id()

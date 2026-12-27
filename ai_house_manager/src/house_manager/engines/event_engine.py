@@ -76,15 +76,27 @@ class EventEngine:
         self._batch_task: asyncio.Task[None] | None = None
         self._batch_callbacks: list[BatchCallback] = []
         self._state_listeners: list[Callable[[str, dict[str, Any]], Awaitable[None]]] = []
+        self._entity_filter_checker: Callable[[str, dict[str, Any]], bool] | None = None
+        self._raw_state_recorder: Callable[[str, dict[str, Any]], None] | None = None
 
         self.stats = {
             "received": 0,
             "deduplicated": 0,
             "noise_dropped": 0,
+            "filtered_out": 0,
             "important_queued": 0,
             "batches_dispatched": 0,
             "batch_overflow_dropped": 0,
         }
+
+    def set_entity_filter(
+        self,
+        checker: Callable[[str, dict[str, Any]], bool] | None,
+        raw_recorder: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> None:
+        """Attach entity filter predicate to drop excluded HA entities before state/event processing."""
+        self._entity_filter_checker = checker
+        self._raw_state_recorder = raw_recorder
 
     def on_batch(self, callback: BatchCallback) -> None:
         self._batch_callbacks.append(callback)
@@ -136,6 +148,13 @@ class EventEngine:
         old_state_obj = data.get("old_state")
 
         if not entity_id or not isinstance(new_state_obj, dict):
+            return None
+
+        # Drop entities excluded by user EntityFilter immediately (saves CPU, WebSocket churn & LLM tokens)
+        if self._entity_filter_checker is not None and not self._entity_filter_checker(entity_id, new_state_obj):
+            if self._raw_state_recorder is not None:
+                self._raw_state_recorder(entity_id, new_state_obj)
+            self.stats["filtered_out"] += 1
             return None
 
         # Always update Context Engine with the latest raw state

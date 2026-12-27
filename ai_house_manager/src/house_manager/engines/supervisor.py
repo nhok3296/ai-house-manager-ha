@@ -14,6 +14,11 @@ from house_manager.engines.approval_queue import ApprovalQueue
 from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
 from house_manager.engines.butler_voice import ButlerVoiceEngine
 from house_manager.engines.context_engine import ContextEngine
+from house_manager.engines.entity_filter import (
+    DEFAULT_ENTITY_FILTER_CONFIG,
+    collect_referenced_entities,
+    normalize_entity_filter_config,
+)
 from house_manager.engines.event_engine import EventEngine, NormalizedEvent
 from house_manager.engines.home_state_model import HomeStateModel
 from house_manager.engines.learning_engine import LearningEngine
@@ -129,6 +134,59 @@ class Supervisor:
         self.approval_queue.on_resolution(self.learning_engine.record_approval_feedback)
         self.planning_engine = PlanningEngine(self)
         self.proactive_engine = ProactiveEngine(self)
+        self.apply_entity_filter()
+
+    def collect_referenced_entities(self) -> set[str]:
+        """Collect all entity_ids actively referenced by house_profile, settings, and custom utilities."""
+        custom_items = self.utilities.list_custom_utilities() if hasattr(self, "utilities") else []
+        return collect_referenced_entities(
+            house_profile=self.config.house_profile,
+            settings=self.config.settings,
+            custom_utilities=custom_items,
+        )
+
+    def apply_entity_filter(self, filter_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Apply entity_filter rules to ContextEngine & EventEngine using live referenced entities."""
+        cfg = filter_cfg if filter_cfg is not None else self.config.settings.get("entity_filter")
+        refs = self.collect_referenced_entities()
+        stats = self.context_engine.configure_entity_filter(cfg, referenced_entities=refs)
+        if hasattr(self.event_engine, "set_entity_filter"):
+            self.event_engine.set_entity_filter(
+                self.context_engine.should_track_entity,
+                self.context_engine.record_raw_state_only,
+            )
+        return stats
+
+    async def save_entity_filter(self, filter_cfg: dict[str, Any]) -> dict[str, Any]:
+        """Persist entity_filter to settings.yaml & SQLite and apply immediately without restart."""
+        import yaml as _yaml
+
+        normalized = normalize_entity_filter_config(filter_cfg)
+        self.config.settings["entity_filter"] = normalized
+        try:
+            cfg_dir = self.config.config_dir
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "settings.yaml").write_text(
+                _yaml.safe_dump(self.config.settings, allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.warning("Could not write entity_filter to settings.yaml: %s", exc)
+        if hasattr(self.memory_engine, "save_house_profile"):
+            try:
+                await self.memory_engine.save_house_profile("entity_filter", normalized)
+            except Exception as exc:
+                logger.debug("Could not persist entity_filter to SQLite: %s", exc)
+        stats = self.apply_entity_filter(normalized)
+        logger.info(
+            "Updated entity_filter: mode=%s tracked=%d/%d (excluded=%d, -%d%%)",
+            normalized["mode"],
+            stats["tracked_count"],
+            stats["total_ha_entities"],
+            stats["excluded_count"],
+            stats["saved_pct"],
+        )
+        return stats
 
     @property
     def current_mode(self) -> str:
@@ -269,6 +327,17 @@ class Supervisor:
                 except Exception as exc:
                     logger.debug("Could not restore provider_config for %s: %s", p_name, exc)
 
+        # Restore persisted entity_filter from SQLite if settings.yaml still holds inactive defaults
+        try:
+            saved_ef = await self.memory_engine.get_house_profile("entity_filter")
+            cur_ef = normalize_entity_filter_config(self.config.settings.get("entity_filter"))
+            if isinstance(saved_ef, dict) and cur_ef == DEFAULT_ENTITY_FILTER_CONFIG:
+                restored_ef = normalize_entity_filter_config(saved_ef)
+                self.config.settings["entity_filter"] = restored_ef
+                logger.info("Restored persisted entity_filter from SQLite: mode=%s", restored_ef["mode"])
+        except Exception:
+            pass
+
     async def reload_house_config(self, *, sync_feature_toggles_from_settings: bool = False) -> None:
         """Hot-reload settings.yaml, policies.yaml, and house_profile.yaml from CONFIG_DIR without restart."""
         from house_manager.config import load_yaml
@@ -325,6 +394,7 @@ class Supervisor:
         )
         if sync_feature_toggles_from_settings:
             await self.utilities._persist_feature_toggles()
+        self.apply_entity_filter()
         logger.info("Hot-reloaded house_profile, settings, and policies from %s", cfg_dir)
 
     def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
@@ -369,6 +439,7 @@ class Supervisor:
             await self.memory_engine.save_house_profile("default", self.config.house_profile)
         await self.restore_runtime_overrides()
         await self.utilities.load_persisted_state()
+        self.apply_entity_filter()
         self.action_gateway.attach_memory(self.memory_engine)
         if self.notifier is not None:
             self.notifier.attach_context(self.context_engine)
@@ -555,7 +626,17 @@ class Supervisor:
             self.context_engine.load_all_states(states)
             self._last_ha_sync_ok = True
             self._ha_sync_failed = False
-            logger.info("Synced %d entities from Home Assistant.", len(states))
+            ef_stats = self.context_engine.get_entity_filter_stats()
+            if ef_stats.get("excluded_count", 0) > 0:
+                logger.info(
+                    "Synced %d/%d entities from Home Assistant (filtered out %d, -%d%%).",
+                    ef_stats["tracked_count"],
+                    ef_stats["total_ha_entities"],
+                    ef_stats["excluded_count"],
+                    ef_stats["saved_pct"],
+                )
+            else:
+                logger.info("Synced %d entities from Home Assistant.", len(states))
             return True
         except Exception as exc:
             self._last_ha_sync_ok = False
@@ -1763,6 +1844,8 @@ class Supervisor:
             "ai_healthy": self._last_ai_ok,
             "zalo_enabled": self.notifier.enabled if self.notifier is not None else False,
             "entity_count": self.context_engine.entity_count,
+            "total_ha_entity_count": self.context_engine.total_ha_entity_count,
+            "entity_filter_stats": self.context_engine.get_entity_filter_stats(),
             "event_stats": self.event_engine.stats,
             "sqlite_integrity": self._sqlite_integrity,
             "bg_task_errors": self._bg_task_errors,

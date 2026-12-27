@@ -185,6 +185,24 @@ class VoicePreviewRequest(BaseModel):
     style: str | None = None
 
 
+class EntityFilterUpdateRequest(BaseModel):
+    mode: str | None = None
+    auto_exclude_noise_domains: bool | None = None
+    auto_exclude_diagnostic: bool | None = None
+    excluded_domains: list[str] | None = None
+    excluded_entities: list[str] | None = None
+    excluded_patterns: list[str] | None = None
+    included_entities: list[str] | None = None
+
+
+class EntityFilterBulkRequest(BaseModel):
+    action: str  # exclude_entities | restore_entities | exclude_domain | restore_domain | add_pattern | remove_pattern | apply_preset
+    entity_ids: list[str] = Field(default_factory=list)
+    domain: str | None = None
+    pattern: str | None = None
+    preset: str | None = None
+
+
 @router.get("/", response_class=HTMLResponse)
 async def dashboard_ui() -> HTMLResponse:
     web_index = _resolve_web_index()
@@ -1125,6 +1143,7 @@ async def create_custom_utility(body: CustomUtilityRequest, request: Request) ->
         item = await sup.utilities.create_custom_utility(body.model_dump(exclude_none=True))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    sup.apply_entity_filter()
     return {"item": item, "status": sup.utilities.get_status()}
 
 
@@ -1135,6 +1154,7 @@ async def update_custom_utility(uid: str, body: CustomUtilityRequest, request: R
         item = await sup.utilities.update_custom_utility(uid, body.model_dump(exclude_none=True))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    sup.apply_entity_filter()
     return {"item": item, "status": sup.utilities.get_status()}
 
 
@@ -1165,6 +1185,7 @@ async def delete_custom_utility(uid: str, request: Request) -> dict[str, Any]:
         await sup.utilities.delete_custom_utility(uid)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    sup.apply_entity_filter()
     return {"deleted": uid, "status": sup.utilities.get_status()}
 
 
@@ -1191,6 +1212,7 @@ async def upsert_camera_occupancy_zone(body: CameraOccupancyZoneRequest, request
         zone = await sup.utilities.upsert_camera_occupancy_zone(body.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    sup.apply_entity_filter()
     return {"zone": zone, "status": sup.utilities.get_status()}
 
 
@@ -1201,6 +1223,7 @@ async def delete_camera_occupancy_zone(zone_id: str, request: Request) -> dict[s
         await sup.utilities.delete_camera_occupancy_zone(zone_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    sup.apply_entity_filter()
     return {"deleted": zone_id, "status": sup.utilities.get_status()}
 
 
@@ -1352,11 +1375,126 @@ def _discover_ha_entities(states: dict[str, dict[str, Any]]) -> dict[str, list[d
 @router.get("/setup/discover")
 async def setup_discover(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    states = getattr(sup.context_engine, "_states", {}) or {}
+    states = (
+        sup.context_engine.get_all_raw_states()
+        if hasattr(sup.context_engine, "get_all_raw_states")
+        else (getattr(sup.context_engine, "_states", {}) or {})
+    )
     return {
         "total_entities": len(states),
+        "tracked_entities": sup.context_engine.entity_count,
         "discovered": _discover_ha_entities(states),
     }
+
+
+# --- Entity Filter & Token-Saving Management APIs ---
+@router.get("/entities/filter")
+async def get_entity_filter_overview(
+    request: Request,
+    q: str = "",
+    domain: str = "",
+    status: str = "all",
+    limit: int = 150,
+    offset: int = 0,
+) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return sup.context_engine.get_entity_filter_overview(
+        query=q,
+        domain=domain,
+        status=status,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/entities/filter")
+async def update_entity_filter(body: EntityFilterUpdateRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    cur = sup.context_engine.entity_filter.config
+    updates = body.model_dump(exclude_none=True)
+    merged = {**cur, **updates}
+    await sup.save_entity_filter(merged)
+    return sup.context_engine.get_entity_filter_overview(limit=150)
+
+
+@router.post("/entities/filter/bulk")
+async def bulk_update_entity_filter(body: EntityFilterBulkRequest, request: Request) -> dict[str, Any]:
+    from house_manager.engines.entity_filter import DEFAULT_ENTITY_FILTER_CONFIG
+
+    sup = request.app.state.supervisor
+    cfg = sup.context_engine.entity_filter.config
+    act = str(body.action or "").strip().lower()
+
+    excl_e = set(cfg.get("excluded_entities") or [])
+    incl_e = set(cfg.get("included_entities") or [])
+    excl_d = set(cfg.get("excluded_domains") or [])
+    excl_p = list(cfg.get("excluded_patterns") or [])
+
+    if act == "exclude_entities":
+        for raw_eid in body.entity_ids:
+            eid = str(raw_eid or "").strip().lower()
+            if "." in eid:
+                excl_e.add(eid)
+                incl_e.discard(eid)
+        cfg["excluded_entities"] = sorted(excl_e)
+        cfg["included_entities"] = sorted(incl_e)
+    elif act == "restore_entities":
+        from house_manager.engines.entity_filter import EntityFilter
+
+        raw_map = sup.context_engine.get_all_raw_states()
+        for raw_eid in body.entity_ids:
+            eid = str(raw_eid or "").strip().lower()
+            if "." in eid:
+                excl_e.discard(eid)
+        probe_cfg = {**cfg, "excluded_entities": sorted(excl_e), "included_entities": sorted(incl_e)}
+        probe_ef = EntityFilter(probe_cfg, referenced_entities=sup.context_engine.entity_filter.referenced_entities)
+        for raw_eid in body.entity_ids:
+            eid = str(raw_eid or "").strip().lower()
+            if "." in eid and not probe_ef.should_track(eid, raw_map.get(eid)):
+                incl_e.add(eid)
+        cfg["excluded_entities"] = sorted(excl_e)
+        cfg["included_entities"] = sorted(incl_e)
+    elif act == "exclude_domain":
+        dom = str(body.domain or "").strip().lower().rstrip(".")
+        if not dom:
+            raise HTTPException(status_code=400, detail="Thiếu tên domain cần loại trừ")
+        excl_d.add(dom)
+        cfg["excluded_domains"] = sorted(excl_d)
+    elif act == "restore_domain":
+        dom = str(body.domain or "").strip().lower().rstrip(".")
+        if not dom:
+            raise HTTPException(status_code=400, detail="Thiếu tên domain cần khôi phục")
+        excl_d.discard(dom)
+        cfg["excluded_domains"] = sorted(excl_d)
+    elif act == "add_pattern":
+        pat = str(body.pattern or "").strip().lower()
+        if not pat:
+            raise HTTPException(status_code=400, detail="Thiếu mẫu wildcard (vd: *_linkquality)")
+        if pat not in excl_p:
+            excl_p.append(pat)
+        cfg["excluded_patterns"] = excl_p
+    elif act == "remove_pattern":
+        pat = str(body.pattern or "").strip().lower()
+        cfg["excluded_patterns"] = [p for p in excl_p if p != pat]
+    elif act == "apply_preset":
+        preset = str(body.preset or "").strip().lower()
+        if preset == "profile_only":
+            cfg["mode"] = "profile_only"
+            cfg["auto_exclude_noise_domains"] = True
+            cfg["auto_exclude_diagnostic"] = True
+        elif preset == "smart_clean":
+            cfg["mode"] = "exclude_list"
+            cfg["auto_exclude_noise_domains"] = True
+            cfg["auto_exclude_diagnostic"] = True
+        elif preset == "track_all":
+            cfg = dict(DEFAULT_ENTITY_FILTER_CONFIG)
+        else:
+            raise HTTPException(status_code=400, detail=f"Preset không hợp lệ: {preset}")
+    else:
+        raise HTTPException(status_code=400, detail=f"Hành động lọc không hợp lệ: {act}")
+
+    await sup.save_entity_filter(cfg)
+    return sup.context_engine.get_entity_filter_overview(limit=150)
 
 
 @router.get("/setup/config")
@@ -1418,7 +1556,11 @@ async def setup_save_config(body: HouseSetupSaveRequest, request: Request) -> di
 async def setup_auto_generate(request: Request) -> dict[str, Any]:
     """Auto-build a working starter house_profile & settings from live HA entities for any new home."""
     sup = request.app.state.supervisor
-    states = getattr(sup.context_engine, "_states", {}) or {}
+    states = (
+        sup.context_engine.get_all_raw_states()
+        if hasattr(sup.context_engine, "get_all_raw_states")
+        else (getattr(sup.context_engine, "_states", {}) or {})
+    )
     disc = _discover_ha_entities(states)
 
     members = {p["entity_id"]: p["name"] for p in disc["persons"]}

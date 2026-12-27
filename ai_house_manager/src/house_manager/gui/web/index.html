@@ -1498,7 +1498,10 @@
                 </span>
                 <span class="badge badge-purple" id="kpi-ai-prov">--</span>
               </div>
-              <div class="kpi-value" style="font-size:20px;" id="kpi-ha-ent">-- entities</div>
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                <div class="kpi-value" style="font-size:20px;" id="kpi-ha-ent">-- entities</div>
+                <button class="btn btn-sm" id="btn-kpi-filter-ent" style="padding:3px 9px; font-size:11px; min-height:28px;" title="Lọc bớt entity không cần thiết để tiết kiệm token AI">Lọc bớt</button>
+              </div>
               <div class="kpi-sub" style="margin-top:8px;">
                 <span id="kpi-season">Thời tiết địa phương</span>
                 <span class="mono" id="kpi-uptime">0m</span>
@@ -2028,6 +2031,101 @@
 
         <!-- VIEW 4B: MULTI-HOME SETUP -->
         <section class="view-panel" id="view-setup">
+          <!-- ENTITY FILTER & TOKEN SAVER CARD -->
+          <div class="card" id="entity-filter-card">
+            <div class="card-head">
+              <span class="card-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+                Lọc &amp; Xóa bớt Entity không cần thiết (Tiết kiệm Token AI)
+              </span>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;" id="ef-stats-badges">
+                <span class="badge badge-muted mono" id="ef-stat-total">Tổng HA: --</span>
+                <span class="badge badge-green mono" id="ef-stat-tracked">Theo dõi: --</span>
+                <span class="badge badge-amber mono" id="ef-stat-excluded">Đã bỏ: --</span>
+                <span class="badge badge-purple mono" id="ef-stat-saved">-0%</span>
+              </div>
+            </div>
+            <div style="font-size:12.5px; color:var(--text-secondary); line-height:1.55; margin-bottom:12px;">
+              Bỏ theo dõi các <code>entity_id</code> không cần thiết giúp giảm mạnh <strong>token gửi AI</strong>, giảm nhiễu WebSocket và tăng tốc độ phản hồi.
+              Mọi entity đang được sử dụng trong <strong>phòng, điều hòa, quạt, đèn, năng lượng, cửa, camera, loa TTS và tiện ích</strong> đều được gắn nhãn <strong>Đang dùng</strong> và bảo vệ tự động.
+            </div>
+
+            <!-- 1-Click Presets -->
+            <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+              <button class="btn btn-sm btn-primary" id="btn-ef-preset-profile" title="Chỉ giữ lại đúng các entity đang khai báo trong cấu hình nhà & tiện ích">
+                ⚡ Chỉ giữ entity nhà đang dùng <span id="ef-preview-profile" class="mono" style="opacity:0.9;"></span>
+              </button>
+              <button class="btn btn-sm btn-purple" id="btn-ef-preset-smart" title="Giữ các thiết bị chính, tự bỏ domain rác (update, button, number, select, scene, device_tracker...) & entity chẩn đoán">
+                🧹 Bỏ tự động domain rác &amp; chẩn đoán
+              </button>
+              <button class="btn btn-sm" id="btn-ef-preset-all" title="Khôi phục theo dõi lại toàn bộ entity trên Home Assistant">
+                🔄 Theo dõi tất cả
+              </button>
+            </div>
+
+            <!-- Auto-exclude checkboxes & wildcard pattern input -->
+            <div class="setup-form-grid" style="margin-bottom:10px;">
+              <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--text-primary); cursor:pointer; padding:8px 10px; border-radius:var(--radius-sm); background:rgba(15,23,42,0.55); border:1px solid var(--border-subtle);">
+                <input type="checkbox" id="chk-ef-noise"/>
+                <span>Tự bỏ domain rác (<code>update</code>, <code>button</code>, <code>number</code>, <code>select</code>, <code>scene</code>, <code>device_tracker</code>...)</span>
+              </label>
+              <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--text-primary); cursor:pointer; padding:8px 10px; border-radius:var(--radius-sm); background:rgba(15,23,42,0.55); border:1px solid var(--border-subtle);">
+                <input type="checkbox" id="chk-ef-diag"/>
+                <span>Tự bỏ cảm biến chẩn đoán / cấu hình (<code>diagnostic</code>, <code>config</code>)</span>
+              </label>
+            </div>
+
+            <!-- Pattern exclusion bar -->
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px;">
+              <input id="inp-ef-pattern" class="select mono" style="flex:1; min-width:210px;" placeholder="Thêm mẫu bỏ nhanh (vd: *_linkquality, *_rssi, *_update*, *classification*)"/>
+              <button class="btn btn-sm btn-sky" id="btn-ef-add-pattern">+ Thêm mẫu loại trừ</button>
+            </div>
+            <div id="ef-patterns-list" class="dev-pills" style="margin-bottom:10px;"></div>
+
+            <!-- Domain quick toggle chips -->
+            <div style="font-size:11.5px; color:var(--text-muted); margin-bottom:6px;">
+              Lọc nhanh theo nhóm Domain (bấm để <strong>bỏ</strong> hoặc <strong>khôi phục</strong> cả nhóm — không ảnh hưởng entity Đang dùng):
+            </div>
+            <div id="ef-domains-bar" class="dev-pills" style="margin-bottom:12px;"></div>
+
+            <!-- Search & Bulk Filter Controls -->
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px;">
+              <input id="inp-ef-search" class="select" style="flex:1; min-width:190px;" placeholder="Tìm theo tên hoặc entity_id (vd: tv, battery, frigate, sensor...)"/>
+              <select id="sel-ef-domain" class="select" style="min-width:130px;">
+                <option value="">Tất cả domain</option>
+              </select>
+              <select id="sel-ef-status" class="select" style="min-width:140px;">
+                <option value="all">Tất cả trạng thái</option>
+                <option value="tracked">Đang theo dõi</option>
+                <option value="excluded">Đã bỏ theo dõi</option>
+                <option value="referenced">Đang dùng trong cấu hình</option>
+              </select>
+              <button class="btn btn-sm btn-danger" id="btn-ef-exclude-visible" title="Bỏ theo dõi toàn bộ entity không bắt buộc đang hiển thị trong danh sách lọc">Bỏ đang lọc</button>
+              <button class="btn btn-sm" id="btn-ef-restore-visible" title="Khôi phục theo dõi các entity đang hiển thị trong danh sách lọc">Khôi phục đang lọc</button>
+            </div>
+
+            <div class="table-wrap" style="max-height:380px; overflow-y:auto;">
+              <table class="audit-table">
+                <thead>
+                  <tr>
+                    <th>Entity / Tên hiển thị</th>
+                    <th style="width:110px;">Domain</th>
+                    <th style="width:105px;">Giá trị</th>
+                    <th style="width:165px;">Trạng thái lọc</th>
+                    <th style="width:110px;">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="tbl-ef-entities">
+                  <tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Đang tải danh sách entity...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:8px; flex-wrap:wrap;">
+              <span id="ef-list-meta" style="font-size:12px; color:var(--text-muted);">--</span>
+              <button class="btn btn-sm" id="btn-ef-load-more" style="display:none;">Xem thêm entity</button>
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-head">
               <span class="card-label">
@@ -3730,7 +3828,22 @@
         gBadge.textContent = offgrid ? 'OFF-GRID' : 'Grid OK';
         gBadge.className = 'badge ' + (offgrid ? 'badge-red' : 'badge-green');
 
-        $('kpi-ha-ent').textContent = `${h.entity_count || 0} entities`;
+        const efStats = h.entity_filter_stats || {};
+        const trackedEnt = Number(h.entity_count || 0);
+        const totalHaEnt = Number(h.total_ha_entity_count || trackedEnt);
+        if (efStats.excluded_count > 0 && totalHaEnt > trackedEnt) {
+          $('kpi-ha-ent').textContent = `${trackedEnt} / ${totalHaEnt} entities`;
+          if ($('btn-kpi-filter-ent')) {
+            $('btn-kpi-filter-ent').textContent = `-${efStats.saved_pct || 0}%`;
+            $('btn-kpi-filter-ent').title = `Đang theo dõi ${trackedEnt}/${totalHaEnt} entity (đã bỏ ${efStats.excluded_count} entity thừa) — bấm để chỉnh`;
+          }
+        } else {
+          $('kpi-ha-ent').textContent = `${trackedEnt} entities`;
+          if ($('btn-kpi-filter-ent')) {
+            $('btn-kpi-filter-ent').textContent = 'Lọc bớt';
+            $('btn-kpi-filter-ent').title = 'Lọc bớt entity không cần thiết để tiết kiệm token AI';
+          }
+        }
         $('kpi-ai-prov').textContent = fb ? `${h.ai_active_provider} (backup)` : (h.ai_active_provider || '9router');
         $('kpi-season').textContent = (ctx.season || {}).name || (STATE.meta.house_name || 'Ngôi nhà thông minh');
         $('kpi-uptime').textContent = fmtUptime(h.uptime_sec);
@@ -3931,9 +4044,282 @@
           `Năng lượng: ${(d.energy_sensors || []).length}`,
         ];
         $('setup-discovery-summary').innerHTML = pills.map(t => `<span class="badge badge-sky">${esc(t)}</span>`).join('');
+        await loadEntityFilter(true);
       } catch (e) {
         showToast('Không tải được cấu hình nhà: ' + e.message, 'err');
       }
+    }
+
+    // --- Entity Filter & Token Saver UI ---
+    const EF_STATE = {
+      data: null,
+      limit: 100,
+      searchTimer: null,
+    };
+
+    const EF_REASON_LABELS = {
+      referenced: 'Đang dùng trong cấu hình',
+      included_override: 'Giữ lại thủ công',
+      tracked: 'Đang theo dõi',
+      excluded_entity: 'Đã xóa thủ công',
+      not_in_house_profile: 'Không có trong cấu hình nhà',
+    };
+
+    function fmtFilterReason(reason) {
+      if (!reason) return '';
+      if (EF_REASON_LABELS[reason]) return EF_REASON_LABELS[reason];
+      if (reason.startsWith('excluded_domain:')) return 'Bỏ nhóm ' + reason.split(':')[1];
+      if (reason.startsWith('excluded_pattern:')) return 'Khớp mẫu ' + reason.split(':')[1];
+      if (reason.startsWith('noise_domain:')) return 'Domain rác (' + reason.split(':')[1] + ')';
+      if (reason.startsWith('entity_category:')) return 'Chẩn đoán (' + reason.split(':')[1] + ')';
+      return reason;
+    }
+
+    function renderEntityFilter(data) {
+      if (!data) return;
+      EF_STATE.data = data;
+      const st = data.stats || {};
+      const cfg = data.config || {};
+      const prev = data.preview_profile_only || {};
+
+      if ($('ef-stat-total')) $('ef-stat-total').textContent = `Tổng HA: ${st.total_ha_entities ?? 0}`;
+      if ($('ef-stat-tracked')) $('ef-stat-tracked').textContent = `Theo dõi: ${st.tracked_count ?? 0}`;
+      if ($('ef-stat-excluded')) $('ef-stat-excluded').textContent = `Đã bỏ: ${st.excluded_count ?? 0}`;
+      if ($('ef-stat-saved')) $('ef-stat-saved').textContent = `Tiết kiệm -${st.saved_pct ?? 0}%`;
+
+      if ($('ef-preview-profile')) {
+        $('ef-preview-profile').textContent = prev.total_ha_entities
+          ? `(→ ${prev.tracked_count}/${prev.total_ha_entities}, -${prev.saved_pct}%)`
+          : '';
+      }
+
+      if ($('chk-ef-noise')) $('chk-ef-noise').checked = Boolean(cfg.auto_exclude_noise_domains);
+      if ($('chk-ef-diag')) $('chk-ef-diag').checked = Boolean(cfg.auto_exclude_diagnostic);
+
+      // Highlight active preset button
+      const isProfileOnly = cfg.mode === 'profile_only';
+      const isSmart = !isProfileOnly && Boolean(cfg.auto_exclude_noise_domains) && Boolean(cfg.auto_exclude_diagnostic);
+      if ($('btn-ef-preset-profile')) {
+        $('btn-ef-preset-profile').style.boxShadow = isProfileOnly ? '0 0 0 2px rgba(99,102,241,0.7)' : '';
+      }
+      if ($('btn-ef-preset-smart')) {
+        $('btn-ef-preset-smart').style.boxShadow = isSmart ? '0 0 0 2px rgba(168,85,247,0.7)' : '';
+      }
+
+      // Pattern pills
+      const pats = cfg.excluded_patterns || [];
+      if ($('ef-patterns-list')) {
+        $('ef-patterns-list').innerHTML = pats.length
+          ? pats.map(p => `<span class="badge badge-amber mono" style="display:inline-flex; align-items:center; gap:6px;">${esc(p)} <button type="button" style="background:none; border:none; color:inherit; cursor:pointer; font-weight:700; padding:0;" onclick="efRemovePattern('${esc(p)}')" title="Gỡ mẫu này">✕</button></span>`).join('')
+          : '<span style="font-size:11.5px; color:var(--text-muted);">Chưa có mẫu wildcard loại trừ nào.</span>';
+      }
+
+      // Domain chips + dropdown options
+      const doms = data.domains || [];
+      const exclDoms = new Set(cfg.excluded_domains || []);
+      if ($('ef-domains-bar')) {
+        $('ef-domains-bar').innerHTML = doms.map(d => {
+          const isExcl = exclDoms.has(d.domain) || (d.tracked === 0 && d.total > 0);
+          const cls = isExcl ? 'badge-amber' : 'badge-sky';
+          const actLabel = exclDoms.has(d.domain) ? 'Khôi phục' : 'Bỏ nhóm';
+          return `<button type="button" class="badge ${cls} mono" style="cursor:pointer; border:1px solid rgba(148,163,184,0.25);" onclick="efToggleDomain('${esc(d.domain)}', ${exclDoms.has(d.domain) ? 'false' : 'true'})" title="${esc(actLabel)} domain ${esc(d.domain)}">${esc(d.domain)} (${d.tracked}/${d.total}) ${exclDoms.has(d.domain) ? '+' : '✕'}</button>`;
+        }).join('');
+      }
+      if ($('sel-ef-domain')) {
+        const curDom = $('sel-ef-domain').value;
+        $('sel-ef-domain').innerHTML = '<option value="">Tất cả domain</option>' +
+          doms.map(d => `<option value="${esc(d.domain)}">${esc(d.domain)} (${d.tracked}/${d.total})</option>`).join('');
+        $('sel-ef-domain').value = curDom;
+      }
+
+      // Entities table
+      const rows = data.entities || [];
+      const tbody = $('tbl-ef-entities');
+      if (tbody) {
+        if (!rows.length) {
+          tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Không có entity nào khớp bộ lọc.</td></tr>';
+        } else {
+          tbody.innerHTML = rows.map(item => {
+            const stBadge = item.tracked
+              ? (item.referenced
+                ? '<span class="badge badge-sky">Đang dùng</span>'
+                : '<span class="badge badge-green">Đang theo dõi</span>')
+              : `<span class="badge badge-muted">Đã bỏ</span>`;
+            const reasonTxt = fmtFilterReason(item.reason);
+            const actionBtn = item.tracked
+              ? `<button class="btn btn-sm btn-danger" style="padding:3px 9px; font-size:11px; min-height:30px;" onclick="efToggleOne('${esc(item.entity_id)}', false, ${item.referenced ? 'true' : 'false'})">Xóa / Bỏ</button>`
+              : `<button class="btn btn-sm" style="padding:3px 9px; font-size:11px; min-height:30px; background:rgba(34,197,94,0.16); border-color:rgba(34,197,94,0.45); color:#86efac;" onclick="efToggleOne('${esc(item.entity_id)}', true, false)">Khôi phục</button>`;
+            return `<tr>
+              <td data-label="Entity">
+                <div style="font-weight:600; color:var(--text-primary); word-break:break-word;">${esc(item.name || item.entity_id)}</div>
+                <div class="mono" style="font-size:11px; color:var(--text-muted); word-break:break-all;">${esc(item.entity_id)}</div>
+              </td>
+              <td data-label="Domain"><span class="badge badge-muted mono">${esc(item.domain)}</span></td>
+              <td data-label="Giá trị"><span class="mono" style="font-size:11.5px;">${esc(String(item.state || '').slice(0, 24))}</span></td>
+              <td data-label="Trạng thái">
+                ${stBadge}
+                <div style="font-size:10.5px; color:var(--text-muted); margin-top:2px;">${esc(reasonTxt)}</div>
+              </td>
+              <td data-label="Thao tác">${actionBtn}</td>
+            </tr>`;
+          }).join('');
+        }
+      }
+
+      const matchedTotal = Number(data.matched_total ?? rows.length);
+      if ($('ef-list-meta')) {
+        $('ef-list-meta').textContent = `Hiển thị ${rows.length} / ${matchedTotal} entity khớp bộ lọc.`;
+      }
+      if ($('btn-ef-load-more')) {
+        $('btn-ef-load-more').style.display = rows.length < matchedTotal ? 'inline-flex' : 'none';
+      }
+    }
+
+    async function loadEntityFilter(resetLimit = false) {
+      if (resetLimit) EF_STATE.limit = 100;
+      try {
+        const params = new URLSearchParams({
+          q: ($('inp-ef-search') ? $('inp-ef-search').value.trim() : ''),
+          domain: ($('sel-ef-domain') ? $('sel-ef-domain').value : ''),
+          status: (($('sel-ef-status') && $('sel-ef-status').value) || 'all'),
+          limit: String(EF_STATE.limit),
+          offset: '0',
+        });
+        const res = await api('/entities/filter?' + params.toString());
+        renderEntityFilter(res);
+      } catch (e) {
+        showToast('Không tải được danh sách lọc entity: ' + e.message, 'err');
+      }
+    }
+
+    async function efBulkAction(payload, toastMsg) {
+      try {
+        await api('/entities/filter/bulk', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        if (toastMsg) showToast(toastMsg, 'ok');
+        await loadEntityFilter(false);
+        await pollAll(true);
+      } catch (e) {
+        showToast('Lỗi cập nhật bộ lọc entity: ' + e.message, 'err');
+      }
+    }
+
+    window.efToggleOne = async function(entityId, restore, isReferenced = false) {
+      if (!restore && isReferenced) {
+        if (!confirm(`Entity '${entityId}' đang được dùng trong cấu hình nhà/tiện ích. Bạn vẫn chắc chắn muốn bỏ theo dõi?`)) return;
+      }
+      await efBulkAction(
+        { action: restore ? 'restore_entities' : 'exclude_entities', entity_ids: [entityId] },
+        restore ? `Đã khôi phục theo dõi ${entityId}` : `Đã bỏ theo dõi ${entityId}`
+      );
+    };
+
+    window.efToggleDomain = async function(domain, exclude) {
+      await efBulkAction(
+        { action: exclude ? 'exclude_domain' : 'restore_domain', domain },
+        exclude ? `Đã bỏ theo dõi nhóm domain '${domain}' (vẫn giữ entity đang dùng)` : `Đã khôi phục nhóm domain '${domain}'`
+      );
+    };
+
+    window.efRemovePattern = async function(pattern) {
+      await efBulkAction({ action: 'remove_pattern', pattern }, `Đã gỡ mẫu loại trừ ${pattern}`);
+    };
+
+    if ($('btn-kpi-filter-ent')) {
+      $('btn-kpi-filter-ent').addEventListener('click', () => {
+        const setupNav = document.querySelector('.nav-item[data-view="setup"]');
+        if (setupNav) setupNav.click();
+        setTimeout(() => {
+          const card = $('entity-filter-card');
+          if (card && typeof card.scrollIntoView === 'function') card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 80);
+      });
+    }
+    if ($('btn-ef-preset-profile')) {
+      $('btn-ef-preset-profile').addEventListener('click', () =>
+        efBulkAction({ action: 'apply_preset', preset: 'profile_only' }, 'Đã bật chế độ Chỉ giữ entity nhà đang dùng — tiết kiệm token tối đa!')
+      );
+    }
+    if ($('btn-ef-preset-smart')) {
+      $('btn-ef-preset-smart').addEventListener('click', () =>
+        efBulkAction({ action: 'apply_preset', preset: 'smart_clean' }, 'Đã bật lọc tự động domain rác & cảm biến chẩn đoán!')
+      );
+    }
+    if ($('btn-ef-preset-all')) {
+      $('btn-ef-preset-all').addEventListener('click', () =>
+        efBulkAction({ action: 'apply_preset', preset: 'track_all' }, 'Đã khôi phục theo dõi toàn bộ entity trên Home Assistant.')
+      );
+    }
+    if ($('chk-ef-noise')) {
+      $('chk-ef-noise').addEventListener('change', async function() {
+        try {
+          await api('/entities/filter', { method: 'POST', body: JSON.stringify({ auto_exclude_noise_domains: this.checked }) });
+          await loadEntityFilter(false);
+          await pollAll(true);
+        } catch (e) { showToast('Lỗi cập nhật lọc: ' + e.message, 'err'); }
+      });
+    }
+    if ($('chk-ef-diag')) {
+      $('chk-ef-diag').addEventListener('change', async function() {
+        try {
+          await api('/entities/filter', { method: 'POST', body: JSON.stringify({ auto_exclude_diagnostic: this.checked }) });
+          await loadEntityFilter(false);
+          await pollAll(true);
+        } catch (e) { showToast('Lỗi cập nhật lọc: ' + e.message, 'err'); }
+      });
+    }
+    if ($('btn-ef-add-pattern')) {
+      $('btn-ef-add-pattern').addEventListener('click', async () => {
+        const raw = ($('inp-ef-pattern') ? $('inp-ef-pattern').value : '').trim();
+        if (!raw) return;
+        const parts = raw.split(/[,\s]+/).map(s => s.trim()).filter(Boolean);
+        for (const p of parts) {
+          await api('/entities/filter/bulk', { method: 'POST', body: JSON.stringify({ action: 'add_pattern', pattern: p }) });
+        }
+        if ($('inp-ef-pattern')) $('inp-ef-pattern').value = '';
+        showToast(`Đã thêm ${parts.length} mẫu loại trừ!`, 'ok');
+        await loadEntityFilter(false);
+        await pollAll(true);
+      });
+    }
+    if ($('inp-ef-search')) {
+      $('inp-ef-search').addEventListener('input', () => {
+        clearTimeout(EF_STATE.searchTimer);
+        EF_STATE.searchTimer = setTimeout(() => loadEntityFilter(true), 220);
+      });
+    }
+    if ($('sel-ef-domain')) $('sel-ef-domain').addEventListener('change', () => loadEntityFilter(true));
+    if ($('sel-ef-status')) $('sel-ef-status').addEventListener('change', () => loadEntityFilter(true));
+    if ($('btn-ef-load-more')) {
+      $('btn-ef-load-more').addEventListener('click', () => {
+        EF_STATE.limit = Math.min(500, EF_STATE.limit + 150);
+        loadEntityFilter(false);
+      });
+    }
+    if ($('btn-ef-exclude-visible')) {
+      $('btn-ef-exclude-visible').addEventListener('click', async () => {
+        const rows = (EF_STATE.data && EF_STATE.data.entities) || [];
+        const targets = rows.filter(r => r.tracked && !r.referenced).map(r => r.entity_id);
+        if (!targets.length) {
+          showToast('Không có entity phụ nào đang hiển thị để bỏ (các entity Đang dùng được tự động bảo vệ).', 'warn');
+          return;
+        }
+        if (!confirm(`Bỏ theo dõi ${targets.length} entity không bắt buộc đang hiển thị?`)) return;
+        await efBulkAction({ action: 'exclude_entities', entity_ids: targets }, `Đã bỏ theo dõi ${targets.length} entity!`);
+      });
+    }
+    if ($('btn-ef-restore-visible')) {
+      $('btn-ef-restore-visible').addEventListener('click', async () => {
+        const rows = (EF_STATE.data && EF_STATE.data.entities) || [];
+        const targets = rows.filter(r => !r.tracked).map(r => r.entity_id);
+        if (!targets.length) {
+          showToast('Không có entity nào đã bỏ trong danh sách đang hiển thị.', 'warn');
+          return;
+        }
+        await efBulkAction({ action: 'restore_entities', entity_ids: targets }, `Đã khôi phục ${targets.length} entity!`);
+      });
     }
 
     async function refreshMetaAndUI() {

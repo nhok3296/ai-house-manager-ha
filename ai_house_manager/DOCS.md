@@ -8,6 +8,7 @@
 Sau khi bật Add-on và mở mục **Quản gia AI** trên thanh sidebar → chọn tab **Thiết lập Nhà**:
 - **Với ngôi nhà mới**: bấm **Quét & Tự cấu hình từ HA** — Quản gia sẽ tự động nhận diện thành viên (`person.*`), điều hòa (`climate.*`), cửa (`binary_sensor.*`), camera (`camera.*`), thời tiết (`weather.*`), loa (`media_player.*`), TTS (`tts.*`), robot hút bụi (`vacuum.*`) và cảm biến năng lượng (nếu có).
 - **Với ngôi nhà đã có file cấu hình `.json`** (hoặc muốn sao lưu/di chuyển sang máy HA khác): bấm **Nhập cấu hình (.json)** để nạp toàn bộ `house_profile`, `settings`, `policies` và **áp dụng nóng ngay lập tức** không cần khởi động lại Add-on.
+- **Lọc & Xóa bớt Entity không cần thiết (Tiết kiệm Token AI)**: ngay đầu tab **Thiết lập Nhà** (hoặc bấm nút **Lọc bớt** trên thẻ KPI `entities` ở trang Tổng quan), bạn có thể bấm **1 chạm "Chỉ giữ entity nhà đang dùng"** (`profile_only`), bật **tự bỏ domain rác & chẩn đoán**, bỏ nguyên nhóm domain, thêm mẫu wildcard (`*_linkquality`, `*_rssi`, ...) hoặc xóa/khôi phục từng `entity_id` — giúp giảm từ hàng nghìn entity xuống vài chục entity thật sự cần thiết để tiết kiệm token và giảm tải WebSocket/CPU.
 
 ## 3. Cấu hình Nguồn AI (`9Router`, `AI Proxy Router`, `Ollama`)
 - **AI Proxy Router** (từ repo `https://github.com/trankhanhduy2929-beep/my_hass_addon_public`):

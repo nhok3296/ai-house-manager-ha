@@ -1,6 +1,6 @@
 app:
   name: "AI House Manager"
-  version: "3.3.0"
+  version: "3.4.0"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"
@@ -12,6 +12,16 @@ home_assistant:
   ws_reconnect_max_sec: 60
   ws_heartbeat_sec: 30
   verify_ssl: false
+
+entity_filter:
+  # exclude_list: giữ tất cả trừ các entity/domain/mẫu bị loại | profile_only: chỉ giữ entity dùng trong cấu hình nhà & tiện ích
+  mode: "exclude_list"
+  auto_exclude_noise_domains: false
+  auto_exclude_diagnostic: false
+  excluded_domains: []
+  excluded_entities: []
+  excluded_patterns: []
+  included_entities: []
 
 event_engine:
   dedup_window_sec: 5
