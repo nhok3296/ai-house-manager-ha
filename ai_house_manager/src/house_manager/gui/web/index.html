@@ -2141,17 +2141,6 @@
             </div>
             <div class="toggle-row">
               <div>
-                <div class="toggle-title">Giám sát tính khả dụng thiết bị Zigbee</div>
-                <div class="toggle-desc">Mặc định Tắt để tránh phiền (bỏ qua hoàn toàn Android TV, nút bấm, cảm biến phụ &amp; unknown). Chỉ bật nếu muốn nhận báo khi thiết bị Zigbee ngoại tuyến.</div>
-                <div id="zigbee-mon-status" style="font-size:12px; color:var(--text-secondary); margin-top:4px; display:none;"></div>
-              </div>
-              <select class="select" id="sel-monitoring-mode" style="min-width:190px;">
-                <option value="off">Tắt hẳn (Mặc định)</option>
-                <option value="zigbee_only">Chỉ kiểm tra Zigbee</option>
-              </select>
-            </div>
-            <div class="toggle-row">
-              <div>
                 <div class="toggle-title">AI tự sinh ngữ cảnh nói chuyện tự nhiên (Zalo &amp; Loa)</div>
                 <div class="toggle-desc">Dùng AI biến tấu câu nói mềm mại theo khung giờ, thời tiết và tránh lặp khuôn mỗi lần báo cáo</div>
               </div>
@@ -4123,45 +4112,6 @@
       }
     };
 
-    async function refreshZigbeeMonitorStatus(mode) {
-      const el = $('zigbee-mon-status');
-      if (!el) return;
-      if (mode !== 'zigbee_only') {
-        el.style.display = 'none';
-        el.textContent = '';
-        return;
-      }
-      el.style.display = 'block';
-      try {
-        const ov = await api('/monitoring/overview');
-        const off = ov.zigbee_offline_entities || [];
-        if (!off.length) {
-          el.innerHTML = '<span class="badge badge-green">Tất cả thiết bị Zigbee đang trực tuyến</span>';
-        } else {
-          const names = off.slice(0, 5).map(x => esc(x.name || x.entity_id)).join(', ');
-          el.innerHTML = `<span class="badge badge-amber">${off.length} thiết bị Zigbee ngoại tuyến: ${names}${off.length > 5 ? ` (+${off.length - 5})` : ''}</span>`;
-        }
-      } catch {
-        el.textContent = '';
-      }
-    }
-
-    if ($('sel-monitoring-mode')) {
-      $('sel-monitoring-mode').addEventListener('change', async function() {
-        const mode = this.value || 'off';
-        this.disabled = true;
-        try {
-          await api('/monitoring/config', { method: 'POST', body: JSON.stringify({ monitoring_mode: mode }) });
-          showToast(mode === 'zigbee_only' ? 'Đã bật chỉ giám sát tính khả dụng Zigbee.' : 'Đã tắt hẳn giám sát thiết bị.', 'ok');
-          await refreshZigbeeMonitorStatus(mode);
-        } catch (e) {
-          showToast('Lỗi đổi chế độ giám sát: ' + e.message, 'err');
-        } finally {
-          this.disabled = false;
-        }
-      });
-    }
-
     async function init() {
       try {
         STATE.meta = await api('/gui/meta');
@@ -4179,9 +4129,6 @@
         if ($('app-build-badge') && (binfo.version || STATE.meta.version)) {
           $('app-build-badge').textContent = `v${binfo.version || STATE.meta.version} (${binfo.commit_sha || '--'})`;
         }
-        const monMode = STATE.meta.monitoring_mode === 'zigbee_only' ? 'zigbee_only' : 'off';
-        if ($('sel-monitoring-mode')) $('sel-monitoring-mode').value = monMode;
-        if (monMode === 'zigbee_only') refreshZigbeeMonitorStatus(monMode);
         $('chk-autostart').checked = Boolean(STATE.meta.autostart);
         $('chk-minimized').checked = Boolean(STATE.meta.start_minimized);
         $('chk-zalo').checked = Boolean(STATE.meta.zalo_enabled);

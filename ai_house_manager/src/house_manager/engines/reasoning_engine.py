@@ -207,13 +207,6 @@ class ReasoningEngine:
             gaps.append("Mất kết nối tới Home Assistant")
         if fresh.get("is_stale_snapshot"):
             gaps.append("Dữ liệu snapshot toàn nhà đang cũ (stale)")
-        dh = home_ctx.get("device_health") or {}
-        if dh.get("stale_check_status") in ("failed", "expired", "partial"):
-            gaps.append(f"Kiểm tra stale cảm biến chưa hoàn tất ({dh.get('stale_check_status')})")
-        for off in (dh.get("critical_offline_entities") or [])[:5]:
-            gaps.append(f"Thiết bị trọng yếu offline: {off.get('name') or off.get('entity_id')}")
-        for st in (dh.get("stale_entities") or [])[:5]:
-            gaps.append(f"Cảm biến đứng số (stale): {st.get('name') or st.get('entity_id')}")
         for obs in observations:
             res = obs.get("result")
             if isinstance(res, str) and ("error" in res.lower() or "không" in res.lower() or "failed" in res.lower()):
@@ -423,7 +416,6 @@ class ReasoningEngine:
                 deterministic_fallback=True,
             )
 
-        dh = home_ctx.get("device_health") or {}
         pres = home_ctx.get("presence") or {}
         ec = home_ctx.get("exact_counts") or {}
         en_ctx = home_ctx.get("energy") or {}
@@ -480,17 +472,17 @@ class ReasoningEngine:
             if soc is None or pv_kw is None or load_kw is None:
                 missing_fields = [name for name, val in (("battery_soc", soc), ("pv_power", pv_kw), ("load_power", load_kw)) if val is None]
                 missing_data.extend(missing_fields)
-            if not pred.get("soc_fresh", True) or not pred.get("battery_power_fresh", True) or (dh.get("stale_entities") or []):
-                missing_data.append("energy_telemetry_stale_or_unverified")
-                root = "Dữ liệu cảm biến điện năng (SOC/công suất) đang thiếu hoặc bị đứng số (stale) — chưa đủ tin cậy để kết luận hay cắt tải tự động."
+            if not pred.get("soc_fresh", True) or not pred.get("battery_power_fresh", True):
+                missing_data.append("energy_telemetry_unreliable")
+                root = "Dữ liệu cảm biến điện năng (SOC/công suất) đang thiếu hoặc không đủ mới — chưa đủ tin cậy để kết luận hay cắt tải tự động."
                 return ReasoningResult(
                     question=question,
                     root_cause=root,
                     analysis=root,
                     risk_level="medium",
                     confidence=0.45,
-                    evidence=evidence or ["stale_or_missing_energy_telemetry"],
-                    recommendations=["Kiểm tra kết nối cảm biến inverter trên Home Assistant trước khi đưa ra quyết định điều khiển."],
+                    evidence=evidence or ["unreliable_energy_telemetry"],
+                    recommendations=["Chưa thực hiện cắt tải tự động khi dữ liệu SOC/công suất chưa hợp lệ."],
                     missing_data=list(dict.fromkeys(missing_data)),
                     tool_trace=tool_trace,
                     deterministic_fallback=True,
@@ -540,13 +532,10 @@ class ReasoningEngine:
 
         # Multi-issue / cross-anomaly aggregation (handles concurrent multi-events honestly!)
         findings: list[tuple[str, str]] = []
-        if (dh.get("critical_offline_entities") or []) or (dh.get("stale_entities") or []):
-            off_names = [o.get("name") for o in (dh.get("critical_offline_entities") or [])]
-            stale_names = [s.get("name") for s in (dh.get("stale_entities") or [])]
-            if off_names:
-                findings.append(("high", f"Thiết bị trọng yếu mất kết nối: {', '.join(off_names)}"))
-            if stale_names:
-                findings.append(("medium", f"Cảm biến telemetry đứng số (stale): {', '.join(stale_names)}"))
+        if en_ctx.get("inverter_fault"):
+            findings.append(("critical", f"Inverter báo mã lỗi thực tế: {en_ctx.get('inverter_fault')}"))
+        if en_ctx.get("offgrid_shed"):
+            findings.append(("high", "Hệ thống đang chạy ở chế độ mất điện lưới (off-grid)"))
 
         for item in anom.get("ac_ineffective_cooling") or []:
             doors = [d.get("name") for d in (item.get("open_doors_in_room") or [])]

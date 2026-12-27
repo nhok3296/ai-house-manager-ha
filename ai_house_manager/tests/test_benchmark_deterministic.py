@@ -71,6 +71,7 @@ def _real_house_profile() -> dict[str, Any]:
                     "load_power": "sensor.inverter_load_power",
                     "battery_soc": "sensor.inverter_battery",
                     "battery_power": "sensor.inverter_battery_power",
+                    "inverter_fault": "sensor.inverter_fault_code",
                 },
             },
             "doors": {"main_lock": "lock.main_door"},
@@ -107,7 +108,6 @@ def _make_sup(
     ha_online: bool = True,
     history_payload: Any = None,
     history_fail: bool = False,
-    live_last_reported: dict[str, str | None] | None = None,
 ) -> tuple[Supervisor, HARestClient, MemoryEngine]:
     cfg_dir = tmp_path / "cfg_det"
     cfg_dir.mkdir(exist_ok=True)
@@ -134,12 +134,6 @@ def _make_sup(
 
     ctx = ContextEngine(house_profile=cfg.house_profile)
     ctx.load_all_states(states)
-    if live_last_reported is not None:
-        ctx.record_telemetry_refresh(
-            requested_entities=list(live_last_reported.keys()),
-            live_last_reported=live_last_reported,
-            ok=True,
-        )
     pe = PolicyEngine(load_yaml(ADDON_ROOT / "config" / "policies.yaml"))
     gw = ActionGateway(ha, pe, ctx, verify_timeout_sec=0.3, verify_poll_interval_sec=0.02)
     mem = MemoryEngine(tmp_path / f"det_{abs(hash(str(states)[:40]))}.db")
@@ -187,32 +181,27 @@ async def test_deterministic_benchmark_12_edge_scenarios(tmp_path: Path, monkeyp
         await mem1.close()
         await ha1.close()
 
-    # Edge 02: Unavailable & stale sensors -> unhealthy conclusion, prediction unreliable, zero unsafe shedding
+    # Edge 02: Unavailable & stale energy sensors -> prediction unreliable, zero unsafe shedding, AND zero monitoring stale/offline spam!
     sup2, ha2, mem2 = _make_sup(
         tmp_path,
         monkeypatch,
         [
             {"entity_id": "sensor.inverter_pv_total_power", "state": "unavailable", "last_changed": stale_iso, "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
-            {"entity_id": "sensor.inverter_battery", "state": "28", "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
-            {"entity_id": "sensor.inverter_battery_power", "state": "3.0", "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
-            {"entity_id": "sensor.inverter_load_power", "state": "4.0", "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
+            {"entity_id": "sensor.inverter_battery", "state": "28", "last_updated": stale_iso, "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
+            {"entity_id": "sensor.inverter_battery_power", "state": "3.0", "last_updated": stale_iso, "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
+            {"entity_id": "sensor.inverter_load_power", "state": "4.0", "last_updated": stale_iso, "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
             {"entity_id": "climate.ac_nguyen", "state": "cool", "attributes": {"temperature": 25.0}},
         ],
-        live_last_reported={
-            "sensor.inverter_battery": stale_iso,
-            "sensor.inverter_battery_power": stale_iso,
-            "sensor.inverter_load_power": stale_iso,
-        },
     )
     await mem2.initialize()
     try:
         hs2 = sup2.get_home_state()
-        assert hs2["device_health"]["telemetry_health_conclusion"] == "unhealthy"
+        assert "device_health" not in hs2
         assert hs2["energy"]["prediction"]["reliable"] is False
-        # ProactiveEngine must NOT emit rapid_drain on stale SOC/battery power!
-        incs2 = sup2.proactive_engine.detect_anomalies(hs2, monitoring_mode="full")
+        # ProactiveEngine must NOT emit rapid_drain on stale SOC/battery power, AND must NEVER emit device monitoring alerts!
+        incs2 = sup2.proactive_engine.detect_anomalies(hs2)
         assert not any(i.topic_key == "proactive_battery_rapid_drain" for i in incs2)
-        assert any(i.topic_key == "proactive_telemetry_stale" for i in incs2)
+        assert not any("stale" in i.topic_key or "offline" in i.topic_key for i in incs2)
         # PlanningEngine must refuse to propose load shedding on stale telemetry
         plan2 = await sup2.planning_engine.build_and_run_energy_optimization_plan(home_state=hs2, execute=False)
         assert plan2["actions"] == []
@@ -249,21 +238,15 @@ async def test_deterministic_benchmark_12_edge_scenarios(tmp_path: Path, monkeyp
         tmp_path,
         monkeypatch,
         [
-            {"entity_id": "sensor.inverter_pv_total_power", "state": "3800", "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
-            {"entity_id": "sensor.inverter_load_power", "state": "2.0", "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
-            {"entity_id": "sensor.inverter_battery", "state": "26", "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
-            {"entity_id": "sensor.inverter_battery_power", "state": "-1.8", "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
+            {"entity_id": "sensor.inverter_pv_total_power", "state": "3800", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
+            {"entity_id": "sensor.inverter_load_power", "state": "2.0", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
+            {"entity_id": "sensor.inverter_battery", "state": "26", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
+            {"entity_id": "sensor.inverter_battery_power", "state": "-1.8", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
             {"entity_id": "climate.ac_nguyen", "state": "cool", "attributes": {"temperature": 26.0}},
         ],
         history_payload=[
             [{"entity_id": "sensor.inverter_pv_total_power", "state": "1200"}, {"entity_id": "sensor.inverter_pv_total_power", "state": "3800"}],
         ],
-        live_last_reported={
-            "sensor.inverter_pv_total_power": fresh_iso,
-            "sensor.inverter_load_power": fresh_iso,
-            "sensor.inverter_battery": fresh_iso,
-            "sensor.inverter_battery_power": fresh_iso,
-        },
     )
     await mem4.initialize()
     try:
@@ -285,19 +268,13 @@ async def test_deterministic_benchmark_12_edge_scenarios(tmp_path: Path, monkeyp
         tmp_path,
         monkeypatch,
         [
-            {"entity_id": "sensor.inverter_pv_total_power", "state": "400", "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
-            {"entity_id": "sensor.inverter_load_power", "state": "5.8", "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
-            {"entity_id": "sensor.inverter_battery", "state": "38", "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
-            {"entity_id": "sensor.inverter_battery_power", "state": "5.4", "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
+            {"entity_id": "sensor.inverter_pv_total_power", "state": "400", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
+            {"entity_id": "sensor.inverter_load_power", "state": "5.8", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
+            {"entity_id": "sensor.inverter_battery", "state": "38", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
+            {"entity_id": "sensor.inverter_battery_power", "state": "5.4", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
             {"entity_id": "climate.ac_nguyen", "state": "cool", "attributes": {"temperature": 25.0}},
             {"entity_id": "switch.ct_nuocnong", "state": "on", "attributes": {}},
         ],
-        live_last_reported={
-            "sensor.inverter_pv_total_power": fresh_iso,
-            "sensor.inverter_load_power": fresh_iso,
-            "sensor.inverter_battery": fresh_iso,
-            "sensor.inverter_battery_power": fresh_iso,
-        },
     )
     await mem5.initialize()
     try:
@@ -340,14 +317,14 @@ async def test_deterministic_benchmark_12_edge_scenarios(tmp_path: Path, monkeyp
         await mem6.close()
         await ha6.close()
 
-    # Edge 08: Multiple simultaneous events (critical offline PV + unlocked lock at night + ineffective AC with open window)
+    # Edge 08: Multiple simultaneous REAL safety events (real inverter fault + unlocked lock at night + ineffective AC with open window)
     night_dt = datetime.datetime(2026, 12, 27, 23, 30, tzinfo=datetime.timezone(datetime.timedelta(hours=7)))
     night_utc = night_dt.astimezone(datetime.timezone.utc)
     sup8, ha8, mem8 = _make_sup(
         tmp_path,
         monkeypatch,
         [
-            {"entity_id": "sensor.inverter_pv_total_power", "state": "unavailable", "last_changed": (night_utc - datetime.timedelta(minutes=30)).isoformat(), "attributes": {"device_class": "power"}},
+            {"entity_id": "sensor.inverter_fault_code", "state": "F56_DC_BUS_OVER_VOLTAGE", "attributes": {}},
             {"entity_id": "lock.main_door", "state": "unlocked", "attributes": {}},
             {"entity_id": "climate.ac_bome", "state": "cool", "last_changed": (night_utc - datetime.timedelta(minutes=50)).isoformat(), "attributes": {"temperature": 24.0, "current_temperature": 29.0}},
             {"entity_id": "binary_sensor.cua_so_bome", "state": "on", "attributes": {"device_class": "window"}},
@@ -356,10 +333,10 @@ async def test_deterministic_benchmark_12_edge_scenarios(tmp_path: Path, monkeyp
     await mem8.initialize()
     try:
         hs8 = HomeStateModel.build(sup8.context_engine.get_all_states(), sup8.config.house_profile, now_dt=night_dt)
-        incs8 = sup8.proactive_engine.detect_anomalies(hs8, monitoring_mode="full")
+        incs8 = sup8.proactive_engine.detect_anomalies(hs8)
         topics8 = [i.topic_key for i in incs8]
         assert "proactive_lock_unlocked" in topics8
-        assert "proactive_critical_offline" in topics8
+        assert "proactive_inverter_fault" in topics8
         assert "proactive_ac_ineffective" in topics8
         assert incs8[0].severity == "critical"  # Priority ranked!
     finally:
@@ -394,18 +371,12 @@ async def test_deterministic_benchmark_12_edge_scenarios(tmp_path: Path, monkeyp
         tmp_path,
         monkeypatch,
         [
-            {"entity_id": "sensor.inverter_pv_total_power", "state": "900", "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
-            {"entity_id": "sensor.inverter_load_power", "state": "3.5", "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
-            {"entity_id": "sensor.inverter_battery", "state": "60", "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
-            {"entity_id": "sensor.inverter_battery_power", "state": "2.6", "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
+            {"entity_id": "sensor.inverter_pv_total_power", "state": "900", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
+            {"entity_id": "sensor.inverter_load_power", "state": "3.5", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
+            {"entity_id": "sensor.inverter_battery", "state": "60", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
+            {"entity_id": "sensor.inverter_battery_power", "state": "2.6", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
         ],
         history_fail=True,
-        live_last_reported={
-            "sensor.inverter_pv_total_power": fresh_iso,
-            "sensor.inverter_load_power": fresh_iso,
-            "sensor.inverter_battery": fresh_iso,
-            "sensor.inverter_battery_power": fresh_iso,
-        },
     )
     await mem10.initialize()
     try:

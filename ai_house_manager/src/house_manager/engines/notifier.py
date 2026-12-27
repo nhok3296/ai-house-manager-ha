@@ -17,21 +17,26 @@ CAMERA_LABELS: dict[str, str] = {}
 
 FRIENDLY_OVERRIDES: dict[str, str] = {}
 
-# Monitoring scenarios MUST ONLY be dispatched via IncidentManager -> NotificationGateway (_via_gateway=True)
-_MONITORING_SCENARIO_PREFIXES: tuple[str, ...] = (
-    "incident_",
+# Device Status Monitoring was completely removed in v3.3.0 — permanently block any accidental
+# unknown/unavailable/offline/stale monitoring notifications from ever being sent to Zalo!
+_FORBIDDEN_DEVICE_MONITORING_SCENARIOS: tuple[str, ...] = (
     "proactive_critical_offline",
     "proactive_device_offline",
     "proactive_integration_offline",
     "proactive_telemetry_stale",
-    "monitoring_",
+    "incident_unavailable",
+    "incident_integration_disconnected",
+    "incident_stale_telemetry",
+    "incident_unknown",
+    "incident_never_had_data",
+    "device_monitoring",
 )
 
 
-def _is_monitoring_dispatch(scenario: str, topic_key: str | None) -> bool:
+def _is_forbidden_device_monitoring_dispatch(scenario: str, topic_key: str | None) -> bool:
     sc = str(scenario or "").strip().lower()
     tk = str(topic_key or "").strip().lower()
-    return any(sc.startswith(p) for p in _MONITORING_SCENARIO_PREFIXES) or tk.startswith(("inc:", "inc_rec:"))
+    return any(sc.startswith(p) or tk.startswith(p) for p in _FORBIDDEN_DEVICE_MONITORING_SCENARIOS)
 
 
 class ZaloNotifier:
@@ -115,16 +120,11 @@ class ZaloNotifier:
         now_dt: datetime.datetime | None = None,
         topic_key: str | None = None,
         dedup_sec: float | None = None,
-        _via_gateway: bool = False,
     ) -> bool:
-        """Send a natural butler message to Zalo through Home Assistant (with topic_key dedup & optional speaker mirror).
-
-        Monitoring scenarios are strictly blocked unless invoked via NotificationGateway (`_via_gateway=True`).
-        """
-        if _is_monitoring_dispatch(scenario, topic_key) and not _via_gateway:
-            logger.error(
-                "BLOCKED direct monitoring Zalo bypass attempt (must go through IncidentManager -> NotificationGateway): "
-                "scenario=%s topic_key=%s title=%s",
+        """Send a natural butler message to Zalo through Home Assistant (with topic_key dedup & optional speaker mirror)."""
+        if _is_forbidden_device_monitoring_dispatch(scenario, topic_key):
+            logger.warning(
+                "Blocked removed Device Monitoring Zalo dispatch: scenario=%s topic_key=%s title=%s",
                 scenario,
                 topic_key,
                 title,

@@ -50,9 +50,13 @@ async def test_proactive_direct_zalo_when_llm_offline_planning_and_learning_anti
         "binary_sensor.cua_so_bome": {"entity_id": "binary_sensor.cua_so_bome", "state": "on", "attributes": {"device_class": "window", "friendly_name": "Cửa sổ Bố Mẹ"}},
         "sensor.inverter_pv_total_power": {
             "entity_id": "sensor.inverter_pv_total_power",
-            "state": "unavailable",
-            "last_changed": (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=25)).isoformat(),
-            "attributes": {"friendly_name": "Công suất PV", "device_class": "power"},
+            "state": "600",
+            "attributes": {"friendly_name": "Công suất PV", "unit_of_measurement": "W", "device_class": "power"},
+        },
+        "sensor.inverter_fault_code": {
+            "entity_id": "sensor.inverter_fault_code",
+            "state": "F24_INVERTER_OVERLOAD",
+            "attributes": {"friendly_name": "Mã lỗi Inverter"},
         },
         "sensor.inverter_battery": {"entity_id": "sensor.inverter_battery", "state": "36", "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
         "sensor.inverter_battery_power": {"entity_id": "sensor.inverter_battery_power", "state": "3.2", "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
@@ -98,6 +102,7 @@ async def test_proactive_direct_zalo_when_llm_offline_planning_and_learning_anti
                     "load_power": "sensor.inverter_load_power",
                     "battery_soc": "sensor.inverter_battery",
                     "battery_power": "sensor.inverter_battery_power",
+                    "inverter_fault": "sensor.inverter_fault_code",
                 },
             },
         },
@@ -135,19 +140,18 @@ async def test_proactive_direct_zalo_when_llm_offline_planning_and_learning_anti
 
     monkeypatch.setattr(brain, "_call_provider", _dead_llm)
     sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw, mem, notifier=notifier)  # type: ignore[arg-type]
-    await sup.incident_manager.update_config({"monitoring_mode": "full"})
     sup._last_ha_sync_ok = True
     sup.set_mode("AUTO")
 
     try:
-        # 1. ProactiveEngine detects critical inverter offline + AC ineffective cooling w/ open window
+        # 1. ProactiveEngine detects REAL inverter fault + AC ineffective cooling w/ open window
         #    AND delivers direct Zalo alerts EVEN THOUGH LLM is 100% dead!
         scan = await sup.proactive_engine.scan_and_act()
         topics = {i["topic_key"] for i in scan["incidents"]}
-        assert "proactive_critical_offline" in topics
+        assert "proactive_inverter_fault" in topics
         assert "proactive_ac_ineffective" in topics
         assert len(zalo_messages) >= 2
-        assert any("Công suất PV" in m.get("message", "") or "inverter_pv_total_power" in m.get("message", "") for m in zalo_messages)
+        assert any("F24_INVERTER_OVERLOAD" in m.get("message", "") or "inverter" in m.get("message", "").lower() for m in zalo_messages)
         assert any("Cửa sổ Bố Mẹ" in m.get("message", "") for m in zalo_messages)
 
         # Second scan immediately after -> anti-spam cooldown suppresses duplicate alerts!
@@ -207,7 +211,7 @@ async def test_proactive_direct_zalo_when_llm_offline_planning_and_learning_anti
             await sup.approval_queue.reject(it["id"], reason="Đang đọc sách")
         assert await sup.learning_engine.is_suggestion_suppressed("light.turn_off", "light.pk") is True
 
-        # 5. EventEngine preserves critical inverter unavailable transition & AC setpoint attribute change!
+        # 5. EventEngine drops unavailable/unknown noise while preserving real electrical danger & AC setpoint changes!
         ev_eng = EventEngine()
         ev_off = await ev_eng.process_raw_event(
             {
@@ -219,7 +223,18 @@ async def test_proactive_direct_zalo_when_llm_offline_planning_and_learning_anti
                 },
             }
         )
-        assert ev_off is not None and ev_off.new_state == "unavailable"
+        assert ev_off is None
+        ev_shed = await ev_eng.process_raw_event(
+            {
+                "event_type": "state_changed",
+                "data": {
+                    "entity_id": "input_boolean.offgrid_load_shed",
+                    "old_state": {"state": "off", "attributes": {}},
+                    "new_state": {"state": "on", "attributes": {"friendly_name": "Cắt tải mất điện lưới"}},
+                },
+            }
+        )
+        assert ev_shed is not None and ev_shed.severity == "critical"
         ev_sp = await ev_eng.process_raw_event(
             {
                 "event_type": "state_changed",

@@ -1,6 +1,6 @@
 app:
   name: "AI House Manager"
-  version: "3.2.0"
+  version: "3.3.0"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"
@@ -74,94 +74,6 @@ supervisor:
   climate_user_override_respect_sec: 1800
   security_deterrent_auto_off_sec: 300
   manager_min_interval_sec: 180
-
-monitoring:
-  config_schema_version: 3
-  # off (mặc định - tắt giám sát thiết bị để tránh phiền) | zigbee_only (chỉ kiểm tra tính khả dụng thiết bị Zigbee) | full
-  monitoring_mode: "off"
-  default_cooldown_sec: 21600
-  escalation_after_sec: 21600
-  max_escalations: 3
-  offline_threshold_min: 15
-  telemetry_thresholds_min:
-    periodic_telemetry: 15
-    environment: 120
-    load_dependent: null
-    event_driven: null
-  domain_severity:
-    lock: "critical"
-    alarm_control_panel: "critical"
-    camera: "critical"
-    binary_sensor: "informational"
-    sensor: "informational"
-    climate: "informational"
-    light: "informational"
-    fan: "informational"
-    switch: "informational"
-    cover: "informational"
-    media_player: "informational"
-    weather: "informational"
-  excluded_patterns:
-    - id: "excl_last_camera"
-      pattern: "*last_camera*"
-      match_on: "both"
-      scope: "no_zalo"
-      reason: "Cảm biến sự kiện camera (Last Camera) — hiển thị dashboard, không gửi Zalo"
-      enabled: true
-    - id: "excl_last_camera_name"
-      pattern: "*last camera*"
-      match_on: "name"
-      scope: "no_zalo"
-      reason: "Cảm biến sự kiện camera (Last Camera) — hiển thị dashboard, không gửi Zalo"
-      enabled: true
-    - id: "excl_object_classification"
-      pattern: "*object_classification*"
-      match_on: "both"
-      scope: "no_zalo"
-      reason: "Cảm biến phân loại đối tượng AI (Object Classification) — không gửi Zalo"
-      enabled: true
-    - id: "excl_object_classification_name"
-      pattern: "*object classification*"
-      match_on: "name"
-      scope: "no_zalo"
-      reason: "Cảm biến phân loại đối tượng AI (Object Classification) — không gửi Zalo"
-      enabled: true
-    - id: "excl_classification_suffix"
-      pattern: "*_classification*"
-      match_on: "entity_id"
-      scope: "no_zalo"
-      reason: "Cảm biến phân loại đối tượng AI — không gửi Zalo"
-      enabled: true
-    - id: "excl_aux_battery_voltage"
-      pattern: "*_battery_voltage*"
-      match_on: "both"
-      scope: "non_core_only"
-      reason: "Cảm biến điện áp pin phụ — chỉ hiển thị dashboard, không gửi Zalo"
-      enabled: true
-    - id: "excl_aux_voltage"
-      pattern: "sensor.*_voltage*"
-      match_on: "entity_id"
-      scope: "non_core_only"
-      reason: "Cảm biến điện áp phụ (ngoài hệ thống inverter chính) — không gửi Zalo"
-      enabled: true
-    - id: "excl_aux_battery"
-      pattern: "sensor.*_battery*"
-      match_on: "entity_id"
-      scope: "non_core_only"
-      reason: "Cảm biến pin thiết bị phụ (cửa/cảm biến rời) — không gửi Zalo"
-      enabled: true
-    - id: "excl_load_power"
-      pattern: "sensor.*_power"
-      match_on: "entity_id"
-      scope: "non_core_only"
-      reason: "Cảm biến công suất thiết bị phụ thuộc tải — không báo stale & không gửi Zalo"
-      enabled: true
-    - id: "excl_load_current"
-      pattern: "sensor.*_current"
-      match_on: "entity_id"
-      scope: "non_core_only"
-      reason: "Cảm biến dòng điện thiết bị phụ thuộc tải — không báo stale & không gửi Zalo"
-      enabled: true
 
 notifications:
   enabled: true

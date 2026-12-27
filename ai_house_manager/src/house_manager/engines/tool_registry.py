@@ -103,14 +103,6 @@ class ToolRegistry:
         )
         self.register(
             ToolSpec(
-                name="get_device_health",
-                description="Kiểm tra danh sách thiết bị offline (unavailable/unknown >= 15p) và cảm biến telemetry bị đóng băng (stale qua /api/template).",
-                parameters={"type": "object", "properties": {}, "required": []},
-            ),
-            self._tool_get_device_health,
-        )
-        self.register(
-            ToolSpec(
                 name="inspect_camera",
                 description="Chụp và phân tích hình ảnh hiện tại của 1 camera đã cấu hình trong camera_map (chỉ đọc, không bật còi/đèn).",
                 parameters={
@@ -288,13 +280,6 @@ class ToolRegistry:
             limit=limit,
         )
         return {"count": len(hits), "results": hits}
-
-    async def _tool_get_device_health(self, _args: dict[str, Any]) -> dict[str, Any]:
-        hs = self._sup.get_home_state()
-        return {
-            "data_freshness": hs.get("data_freshness"),
-            "device_health": hs.get("device_health"),
-        }
 
     async def _tool_inspect_camera(self, args: dict[str, Any]) -> dict[str, Any]:
         cam_key = str(args.get("camera_key") or "").strip()

@@ -15,12 +15,10 @@ from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
 from house_manager.engines.butler_voice import ButlerVoiceEngine
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.event_engine import EventEngine, NormalizedEvent
-from house_manager.engines.home_state_model import HomeStateModel, select_telemetry_entities_for_template
-from house_manager.engines.incident_manager import IncidentManager
+from house_manager.engines.home_state_model import HomeStateModel
 from house_manager.engines.learning_engine import LearningEngine
 from house_manager.engines.memory_engine import MemoryEngine
 from house_manager.engines.model_router import ModelRouter
-from house_manager.engines.notification_gateway import NotificationGateway
 from house_manager.engines.notifier import CAMERA_LABELS, ZaloNotifier
 from house_manager.version import APP_VERSION, get_build_commit, get_build_info
 from house_manager.engines.planning_engine import PlanningEngine
@@ -130,16 +128,6 @@ class Supervisor:
         self.learning_engine = LearningEngine(self.memory_engine, min_occurrences=3, min_distinct_days=2)
         self.approval_queue.on_resolution(self.learning_engine.record_approval_feedback)
         self.planning_engine = PlanningEngine(self)
-        self.notification_gateway = NotificationGateway(
-            notifier=self.notifier,
-            memory_engine=self.memory_engine,
-        )
-        self.incident_manager = IncidentManager(
-            self.memory_engine,
-            notifier=self.notifier,
-            base_config=config.settings.get("monitoring"),
-            notification_gateway=self.notification_gateway,
-        )
         self.proactive_engine = ProactiveEngine(self)
 
     @property
@@ -332,7 +320,6 @@ class Supervisor:
 
         self.voice_engine.reload_config(self.config.settings.get("butler_voice"))
         self.utilities.reload_config(self.config.settings.get("butler_utilities"))
-        self.incident_manager.reload_base_config(self.config.settings.get("monitoring"))
         await self.utilities.load_persisted_state(
             restore_feature_toggles=not sync_feature_toggles_from_settings
         )
@@ -376,7 +363,6 @@ class Supervisor:
             await self.approval_queue.recover_interrupted()
         await self.learning_engine.initialize()
         await self.planning_engine.initialize()
-        await self.incident_manager.initialize()
         if hasattr(self.memory_engine, "prune_old_records"):
             await self.memory_engine.prune_old_records()
         if self.config.house_profile:
@@ -570,77 +556,13 @@ class Supervisor:
             self._last_ha_sync_ok = True
             self._ha_sync_failed = False
             logger.info("Synced %d entities from Home Assistant.", len(states))
-            await self.refresh_telemetry_last_reported()
             return True
         except Exception as exc:
             self._last_ha_sync_ok = False
             self._ha_sync_failed = True
-            self.context_engine.clear_live_last_reported(f"Mất kết nối HA REST: {exc}")
             logger.error("Failed to sync HA states: %s", exc)
             await self.memory_engine.log_anomaly("supervisor", "high", f"Mất kết nối HA REST: {exc}")
             return False
-
-    async def _refresh_monitoring_metadata(self, extra_eids: list[str] | None = None) -> None:
-        """Enrich HA integration/config_entry/area metadata for uncached telemetry/unavailable/unknown entities."""
-        if not hasattr(self.ha_rest, "fetch_entity_monitoring_metadata"):
-            return
-        try:
-            all_st = self.context_engine.get_all_states()
-            cached_meta = self.context_engine._entity_metadata
-            meta_targets = [eid for eid in (extra_eids or []) if eid not in cached_meta] + [
-                eid
-                for eid, obj in all_st.items()
-                if str(obj.get("state") or "").strip().lower() in ("unavailable", "unknown")
-                and eid not in cached_meta
-            ]
-            if meta_targets:
-                meta_map = await self.ha_rest.fetch_entity_monitoring_metadata(meta_targets[:80])
-                if meta_map:
-                    self.context_engine.update_entity_metadata(meta_map)
-        except Exception as exc:
-            logger.debug("Optional monitoring metadata refresh skipped: %s", exc)
-
-    async def refresh_telemetry_last_reported(self) -> dict[str, Any]:
-        """Query live in-memory `last_reported` via POST /api/template for continuous telemetry sensors.
-
-        Never retains old cached timestamps when a refresh fails; records ok/partial/failed status explicitly.
-        """
-        eids = select_telemetry_entities_for_template(
-            self.context_engine.get_all_states(),
-            self.config.house_profile,
-            monitoring_config=self.incident_manager.config,
-        )
-        if not hasattr(self.ha_rest, "fetch_last_reported"):
-            return self.context_engine.record_telemetry_refresh(
-                requested_entities=eids,
-                live_last_reported=None,
-                ok=False,
-                error="HARestClient không hỗ trợ fetch_last_reported",
-            )
-        if not eids:
-            await self._refresh_monitoring_metadata([])
-            return self.context_engine.record_telemetry_refresh(
-                requested_entities=[],
-                live_last_reported={},
-                ok=True,
-            )
-        try:
-            mapping = await self.ha_rest.fetch_last_reported(eids)
-            res = self.context_engine.record_telemetry_refresh(
-                requested_entities=eids,
-                live_last_reported=mapping,
-                ok=True,
-            )
-            await self._refresh_monitoring_metadata(eids)
-            return res
-        except Exception as exc:
-            logger.debug("Telemetry last_reported template refresh failed: %s", exc)
-            return self.context_engine.record_telemetry_refresh(
-                requested_entities=eids,
-                live_last_reported=None,
-                ok=False,
-                error=str(exc),
-            )
 
     def get_home_state(self) -> dict[str, Any]:
         """Return deterministic full-house state computed in Python by HomeStateModel."""
@@ -649,49 +571,7 @@ class Supervisor:
             room_guests=getattr(self.utilities, "_room_guests", None),
             ha_connected=ha_connected,
             energy_limits=self.config.settings.get("energy_limits"),
-            monitoring_config=self.incident_manager.config,
         )
-
-    async def get_monitoring_overview(self) -> dict[str, Any]:
-        """Return full monitoring dashboard payload: build info, open incidents, recovery history, exclusions, decisions & rules."""
-        hs = self.get_home_state()
-        dh = hs.get("device_health") or {}
-        open_inc = await self.incident_manager.list_incidents(status="open", limit=100)
-        resolved_inc = await self.incident_manager.list_incidents(status="resolved", limit=60)
-        recent_decisions = await self.notification_gateway.list_recent_decisions(limit=50)
-        by_sev = {"critical": 0, "warning": 0, "informational": 0}
-        for inc in open_inc:
-            sev = str(inc.get("severity") or "warning").lower()
-            if sev in by_sev:
-                by_sev[sev] += 1
-        return {
-            "build_info": get_build_info(
-                db_path=self.config.db_file,
-                config_dir=self.config.config_dir,
-                is_ha_addon=self.config.is_ha_addon,
-            ),
-            "open_incidents": open_inc,
-            "recovery_history": resolved_inc,
-            "notification_decisions": recent_decisions,
-            "open_counts": {**by_sev, "total": len(open_inc)},
-            "offline_entities": dh.get("offline_entities") or [],
-            "stale_entities": dh.get("stale_entities") or [],
-            "zigbee_offline_entities": dh.get("zigbee_offline_entities") or [],
-            "zigbee_offline_count": int(dh.get("zigbee_offline_count") or 0),
-            "unknown_entities": dh.get("unknown_entities") or [],
-            "nonexistent_entities": dh.get("nonexistent_entities") or [],
-            "excluded_entities": (dh.get("excluded_entities") or [])[:200],
-            "excluded_total": int(dh.get("excluded_count") or 0),
-            "telemetry_health": {
-                "conclusion": dh.get("telemetry_health_conclusion"),
-                "stale_check_status": dh.get("stale_check_status"),
-                "stale_checked_at": dh.get("stale_checked_at"),
-                "stale_check_error": dh.get("stale_check_error"),
-                "unchecked_entities": dh.get("unchecked_telemetry_entities") or [],
-            },
-            "config": self.incident_manager.config,
-            "stats": self.incident_manager.get_stats(),
-        }
 
     def _extract_camera_keys_from_batch(self, batch: list[NormalizedEvent]) -> tuple[list[str], bool]:
         """Identify camera keys triggered by person detection and whether non-camera security events exist.
@@ -1737,12 +1617,10 @@ class Supervisor:
         interval = float(sup_cfg.get("health_check_interval_sec", 30))
         ai_health_interval = float(sup_cfg.get("ai_health_check_interval_sec", 180))
         stale_threshold = float(sup_cfg.get("ha_stale_threshold_sec", 120))
-        telemetry_lr_interval = float(sup_cfg.get("telemetry_last_reported_interval_sec", 300))
         proactive_interval = float(sup_cfg.get("proactive_scan_interval_sec", 300))
         report_interval = float(sup_cfg.get("periodic_report_interval_sec", 1800))
         climate_interval = float(sup_cfg.get("climate_optimize_interval_sec", 600))
         last_ai_health = time.time()
-        last_telemetry_lr = time.time()
         last_proactive_scan = time.time()
         last_report = time.time()
         last_climate_opt = time.time()
@@ -1760,10 +1638,6 @@ class Supervisor:
             if self.ha_ws.connected and age is not None and age > stale_threshold:
                 logger.warning("HA WebSocket stale (%.0fs); triggering REST re-sync.", age)
                 await self.sync_ha_states()
-                last_telemetry_lr = time.time()
-            elif (time.time() - last_telemetry_lr) >= telemetry_lr_interval and self._last_ha_sync_ok:
-                last_telemetry_lr = time.time()
-                await self.refresh_telemetry_last_reported()
 
             # 2. Check AI Brain health periodically (every 3 min, skipped if a recent AI call already succeeded)
             now_hc = time.time()

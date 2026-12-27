@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.3.0 — Gỡ bỏ hoàn toàn chức năng Giám sát Trạng thái Thiết bị (Device Status Monitoring)
+- **Xóa triệt để toàn bộ hệ thống Giám sát Trạng thái Thiết bị / Entity** (kể cả phần theo dõi offline/stale có sẵn từ `v3.0.0` lẫn toàn bộ cơ chế giám sát/sự cố/Zigbee-only của `v3.1.0`–`v3.2.0`):
+  - **Xóa các module chuyên trách**: `incident_manager.py`, `notification_gateway.py` cùng toàn bộ test giám sát cũ.
+  - **`HomeStateModel` & `ContextEngine`**: loại bỏ hoàn toàn `device_health`, `offline_entities`, `unknown_entities`, `stale_entities`, `zigbee_offline_entities`, `_offline_first_seen`, `_ever_valid_entities`, `_entity_metadata`, `_live_last_reported`, `_telemetry_check`, `select_telemetry_entities_for_template()`, `record_telemetry_refresh()`, `clear_live_last_reported()`. Giữ nguyên 100% nhận thức nhà (đếm thiết bị chính xác, hiện diện cấp phòng, trạng thái thiết bị cho Chat/AI, năng lượng, lịch sử SOC/công suất pin và kiểm tra độ mới cục bộ trước khi tối ưu tải mà không phát cảnh báo thiết bị).
+  - **`Supervisor` & `HARestClient`**: xóa hoàn toàn `_refresh_monitoring_metadata()`, `refresh_telemetry_last_reported()`, `get_monitoring_overview()`, vòng polling `telemetry_lr_interval` trong `_watchdog_loop()`, `fetch_last_reported()`, `fetch_entity_monitoring_metadata()`.
+  - **`ProactiveEngine`, `EventEngine`, `ToolRegistry`, `ReasoningEngine`, `AIBrain` & `ZaloNotifier`**: xóa `proactive_critical_offline`, `proactive_telemetry_stale`, `get_device_health` tool, nhánh `is_critical_infra` cho `unavailable`, và giữ rào chắn vĩnh viễn ngăn không cho bất kỳ luồng AI/Proactive nào gửi cảnh báo Zalo vì `unknown`/`unavailable`/`offline`/`stale`.
+  - **API, Web UI, Cấu hình & SQLite**: xóa toàn bộ 7 endpoint `/monitoring/*`, xóa toàn bộ bảng/tùy chọn giám sát khỏi Web UI (`monitoring_mode`, `zigbee_only`), xóa khối `monitoring:` khỏi `settings.yaml`, và tự động `DROP TABLE IF EXISTS monitoring_incidents; DROP TABLE IF EXISTS monitoring_notification_log; DELETE FROM house_profile WHERE key = 'monitoring_config';` khi khởi động `MemoryEngine`.
+- **Bảo toàn 100% toàn bộ năng lực Quản gia AI, An ninh & An toàn Điện**:
+  - Frigate Security Events, AI Vision camera, cảnh báo xâm nhập, đèn răn đe, khóa cửa ban đêm.
+  - Cảnh báo lỗi inverter (`proactive_inverter_fault`), mất điện lưới/cắt tải off-grid, pin xả nhanh (`proactive_battery_rapid_drain`), tải cao (`proactive_high_load`), pin yếu/đầy.
+  - Toàn bộ Chat & Voice, Bộ nhớ 5 tầng (`MemoryEngine`), `ReasoningEngine`, `PlanningEngine`, `LearningEngine`, `ToolRegistry` (6 công cụ đọc/chẩn đoán), `ModelRouter`, `ApprovalQueue`, `ActionGateway` (gồm báo kết quả thực thi Zalo), và `ButlerUtilitiesEngine` (tủ lạnh, mưa, rèm, robot, phòng trống, giờ ngủ trưa).
+
 ## 3.2.0 — Dọn sạch giao diện Giám sát & Chuyển sang Tắt mặc định / Chỉ Zigbee
 - **Gỡ bỏ hoàn toàn 5 bảng "Giám sát Thiết bị & Sự cố Đang mở"** cồng kềnh khỏi tab **Lịch sử** (không còn 50 dòng Info/Excluded/Rules làm rối mắt, và ngừng gọi `/monitoring/overview` mỗi 5 giây trong `pollAll()` giúp giao diện mượt và nhẹ hơn).
 - **Mặc định TẮT giám sát thiết bị (`monitoring_mode: "off"`, tự động migrate schema v3 & đóng âm thầm toàn bộ sự cố cũ)**:

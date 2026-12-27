@@ -159,19 +159,9 @@ class EventEngine:
             self.stats["noise_dropped"] += 1
             return None
 
-        # Ignore transient unavailable/unknown disconnects on non-critical sensors (e.g. online rain APIs),
-        # but NEVER drop offline transitions on critical infrastructure (inverter, PV, battery, lock, camera_server)!
-        eid_lower = entity_id.lower()
-        is_cam_server_health = "camera_server" in eid_lower and not any(
-            k in eid_lower for k in ("occupancy", "motion", "person", "car", "motorcycle", "dog", "cat", "detected")
-        )
-        is_critical_infra = (
-            is_cam_server_health
-            or "offgrid_load_shed" in eid_lower
-            or any(k in eid_lower for k in ("inverter_", "battery_soc", "pv_total_power"))
-            or eid_lower.startswith("lock.")
-        )
-        if not is_critical_infra and (
+        # Drop all unavailable/unknown transitions as noise — Device Status Monitoring is removed;
+        # real security/safety events use explicit states (unlocked, jammed, on, fault code, low SOC).
+        if (
             new_val in ("unavailable", "unknown", None)
             or old_val in ("unavailable", "unknown", None)
         ):

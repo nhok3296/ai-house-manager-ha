@@ -228,7 +228,6 @@ async def gui_meta(request: Request) -> dict[str, Any]:
         "autostart": autostart_on,
         "start_minimized": minimized_on,
         "zalo_enabled": sup.notifier.enabled if sup.notifier is not None else False,
-        "monitoring_mode": str((sup.incident_manager.config or {}).get("monitoring_mode") or "off"),
         "butler_voice": sup.voice_engine.get_status() if hasattr(sup, "voice_engine") else {},
         "camera_labels": dyn_cameras,
         "friendly_names": dyn_friendly,
@@ -752,107 +751,6 @@ async def approve_pending_action(approval_id: str, request: Request) -> dict[str
 async def reject_pending_action(approval_id: str, body: ApprovalRejectRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     return await sup.approval_queue.reject(approval_id, reason=body.reason, resolved_by="web_ui")
-
-
-class MonitoringEntityOverrideRequest(BaseModel):
-    entity_id: str
-    muted: bool | None = None
-    mute_reason: str | None = None
-    stale_threshold_min: int | None = None
-    clear_stale_threshold: bool = False
-    severity: str | None = None
-    sensor_profile: str | None = None
-
-
-class MonitoringConfigUpdateRequest(BaseModel):
-    monitoring_mode: str | None = None
-    default_cooldown_sec: int | None = None
-    escalation_after_sec: int | None = None
-    max_escalations: int | None = None
-    offline_threshold_min: int | None = None
-    telemetry_thresholds_min: dict[str, int | None] | None = None
-    domain_severity: dict[str, str] | None = None
-
-
-class MonitoringExclusionPatternRequest(BaseModel):
-    pattern: str
-    match_on: str = "both"
-    scope: str = "no_zalo"
-    reason: str = ""
-    enabled: bool = True
-    rule_id: str | None = None
-
-
-@router.get("/monitoring/overview")
-async def get_monitoring_overview(request: Request) -> dict[str, Any]:
-    sup = request.app.state.supervisor
-    return await sup.get_monitoring_overview()
-
-
-@router.post("/monitoring/entity")
-async def update_monitoring_entity(body: MonitoringEntityOverrideRequest, request: Request) -> dict[str, Any]:
-    sup = request.app.state.supervisor
-    try:
-        cfg = await sup.incident_manager.set_entity_override(
-            body.entity_id,
-            muted=body.muted,
-            mute_reason=body.mute_reason,
-            stale_threshold_min=body.stale_threshold_min,
-            clear_stale_threshold=body.clear_stale_threshold,
-            severity=body.severity,
-            sensor_profile=body.sensor_profile,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"config": cfg, "overview": await sup.get_monitoring_overview()}
-
-
-@router.delete("/monitoring/entity/{entity_id:path}")
-async def reset_monitoring_entity(entity_id: str, request: Request) -> dict[str, Any]:
-    sup = request.app.state.supervisor
-    cfg = await sup.incident_manager.delete_entity_override(entity_id)
-    return {"config": cfg, "overview": await sup.get_monitoring_overview()}
-
-
-@router.post("/monitoring/config")
-async def update_monitoring_config(body: MonitoringConfigUpdateRequest, request: Request) -> dict[str, Any]:
-    sup = request.app.state.supervisor
-    updates = body.model_dump(exclude_none=True)
-    cfg = await sup.incident_manager.update_config(updates)
-    if str(cfg.get("monitoring_mode") or "off") == "off":
-        await sup.incident_manager.close_all_open_incidents_silently("Người dùng tắt giám sát thiết bị")
-    return {"config": cfg, "overview": await sup.get_monitoring_overview()}
-
-
-@router.post("/monitoring/exclusions")
-async def upsert_monitoring_exclusion(body: MonitoringExclusionPatternRequest, request: Request) -> dict[str, Any]:
-    sup = request.app.state.supervisor
-    try:
-        cfg = await sup.incident_manager.upsert_exclusion_pattern(
-            pattern=body.pattern,
-            match_on=body.match_on,
-            scope=body.scope,
-            reason=body.reason,
-            enabled=body.enabled,
-            rule_id=body.rule_id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"config": cfg, "overview": await sup.get_monitoring_overview()}
-
-
-@router.delete("/monitoring/exclusions/{rule_id:path}")
-async def delete_monitoring_exclusion(rule_id: str, request: Request) -> dict[str, Any]:
-    sup = request.app.state.supervisor
-    cfg = await sup.incident_manager.delete_exclusion_pattern(rule_id)
-    return {"config": cfg, "overview": await sup.get_monitoring_overview()}
-
-
-@router.post("/monitoring/scan")
-async def trigger_monitoring_scan(request: Request, allow_llm: bool = False) -> dict[str, Any]:
-    sup = request.app.state.supervisor
-    scan = await sup.proactive_engine.scan_and_act(allow_llm_reasoning=allow_llm)
-    return {"scan": scan, "overview": await sup.get_monitoring_overview()}
 
 
 @router.get("/proactive/status")

@@ -266,15 +266,16 @@ async def test_benchmark_all_12_scenarios_outcome_grading_n3(tmp_path: Path, mon
         hs4_guest = HomeStateModel.build(ctx.get_all_states(), cfg.house_profile, room_guests={"phong_ngu_nguyen": True}, now_dt=now_dt)
         assert hs4_guest["anomalies"]["ac_in_empty_rooms"] == []
 
-        # Scenario 05: Offline inverter PV sensor detected (>=15m); ZERO false alarm on 48h closed door!
+        # Scenario 05: Device Monitoring removed — unavailable/unchanged sensors emit ZERO offline/stale alerts,
+        # while live state queries honestly report missing PV value (`None`).
         ha_states["sensor.inverter_pv_total_power"]["state"] = "unavailable"
         ha_states["sensor.inverter_pv_total_power"]["last_changed"] = (now_utc - datetime.timedelta(minutes=20)).isoformat()
         await sup.sync_ha_states()
         hs5 = HomeStateModel.build(ctx.get_all_states(), cfg.house_profile, now_dt=now_dt)
-        off_ids = {o["entity_id"] for o in hs5["device_health"]["critical_offline_entities"]}
-        assert "sensor.inverter_pv_total_power" in off_ids
-        assert all(o["entity_id"] != "binary_sensor.cua_thoathiem" for o in hs5["device_health"]["offline_entities"])
-        assert all(s["entity_id"] != "binary_sensor.cua_thoathiem" for s in hs5["device_health"]["stale_entities"])
+        assert "device_health" not in hs5
+        assert hs5["energy"]["pv_power_w"] is None
+        incs5 = sup.proactive_engine.detect_anomalies(hs5)
+        assert not any("offline" in i.topic_key or "stale" in i.topic_key for i in incs5)
 
         # Restore PV sensor for remaining scenarios
         ha_states["sensor.inverter_pv_total_power"]["state"] = "500"

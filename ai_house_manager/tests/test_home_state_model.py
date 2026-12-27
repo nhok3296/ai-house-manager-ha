@@ -21,7 +21,7 @@ from house_manager.engines.action_gateway import ActionGateway
 from house_manager.engines.ai_brain import AIBrain
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.event_engine import EventEngine
-from house_manager.engines.home_state_model import HomeStateModel, select_telemetry_entities_for_template
+from house_manager.engines.home_state_model import HomeStateModel
 from house_manager.engines.memory_engine import MemoryEngine
 from house_manager.engines.notifier import ZaloNotifier
 from house_manager.engines.policy_engine import PolicyEngine, ProposedAction
@@ -296,116 +296,37 @@ def test_exact_device_counts_managed_scope_group_dedup_and_consistency() -> None
     assert hs_generic["device_counts"]["lights"]["on"] == 1
 
 
-def test_telemetry_health_ok_partial_failed_expired_and_no_stale_cache_retention() -> None:
-    """Regression #3: distinguish ok/partial/failed/not_run/expired, wipe old last_reported on failure, never lie healthy."""
+def test_no_device_health_monitoring_and_honest_connection_freshness() -> None:
+    """Device Status Monitoring is completely removed: no device_health block, no stale_check_status, honest HA freshness."""
     hp = _sample_house_profile()
     day_dt = datetime.datetime(2026, 12, 27, 14, 0, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=7)))
     day_utc = day_dt.astimezone(datetime.timezone.utc)
     now_epoch = day_dt.timestamp()
-    fresh_iso = (day_utc - datetime.timedelta(minutes=2)).isoformat()
-    stale_iso = (day_utc - datetime.timedelta(minutes=40)).isoformat()
 
     states_list = [
-        {"entity_id": "sensor.inverter_pv_total_power", "state": "1200", "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
-        {"entity_id": "sensor.inverter_battery", "state": "65", "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
-        {"entity_id": "sensor.outdoor_temp", "state": "28.5", "attributes": {"unit_of_measurement": "°C", "device_class": "temperature"}},
+        {"entity_id": "sensor.inverter_pv_total_power", "state": "unavailable", "last_changed": (day_utc - datetime.timedelta(hours=2)).isoformat(), "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
+        {"entity_id": "sensor.inverter_battery", "state": "unknown", "last_changed": (day_utc - datetime.timedelta(hours=3)).isoformat(), "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
+        {"entity_id": "sensor.outdoor_temp", "state": "28.5", "last_updated": (day_utc - datetime.timedelta(hours=5)).isoformat(), "attributes": {"unit_of_measurement": "°C", "device_class": "temperature"}},
         {"entity_id": "binary_sensor.cua_thoathiem", "state": "off", "last_changed": (day_utc - datetime.timedelta(hours=48)).isoformat(), "attributes": {"device_class": "door"}},
-        {"entity_id": "input_button.thay_loi_loc", "state": "unknown", "last_changed": (day_utc - datetime.timedelta(hours=10)).isoformat(), "attributes": {}},
     ]
     ctx = ContextEngine(house_profile=hp)
     ctx.load_all_states(states_list)
 
-    # 1. Before any refresh -> status == "not_run", conclusion == "unknown" (NEVER "healthy"!)
-    hs_not_run = ctx.build_home_state(ha_connected=True, now_dt=day_dt)
-    assert hs_not_run["device_health"]["stale_check_status"] == "not_run"
-    assert hs_not_run["device_health"]["telemetry_health_conclusion"] == "unknown"
-    assert len(hs_not_run["device_health"]["unchecked_telemetry_entities"]) == 3
+    hs = ctx.build_home_state(ha_connected=True, now_dt=day_dt, now_ts=now_epoch)
+    assert "device_health" not in hs
+    assert "stale_check_status" not in hs["data_freshness"]
+    assert hs["data_freshness"]["ha_connected"] is True
+    assert hs["energy"]["pv_power_w"] is None
+    assert hs["energy"]["battery_soc_pct"] is None
+    assert hs["energy"]["prediction"]["reliable"] is False
 
-    # 2. Full success (all 3 sensors fresh) -> status == "ok", conclusion == "healthy"
-    req = ["sensor.inverter_pv_total_power", "sensor.inverter_battery", "sensor.outdoor_temp"]
-    ctx.record_telemetry_refresh(
-        requested_entities=req,
-        live_last_reported={e: fresh_iso for e in req},
-        ok=True,
-        now_ts=now_epoch - 10.0,
-    )
-    hs_ok = ctx.build_home_state(ha_connected=True, now_dt=day_dt)
-    assert hs_ok["device_health"]["stale_check_status"] == "ok"
-    assert hs_ok["device_health"]["telemetry_health_conclusion"] == "healthy"
-    assert hs_ok["device_health"]["unchecked_telemetry_entities"] == []
+    llm_ctx = HomeStateModel.to_llm_context(hs)
+    assert "device_health" not in llm_ctx
 
-    # 3. Partial refresh (sensor.outdoor_temp returned None) -> status == "partial", conclusion == "degraded_partial"
-    ctx.record_telemetry_refresh(
-        requested_entities=req,
-        live_last_reported={
-            "sensor.inverter_pv_total_power": fresh_iso,
-            "sensor.inverter_battery": fresh_iso,
-            "sensor.outdoor_temp": None,
-        },
-        ok=True,
-        now_ts=now_epoch - 5.0,
-    )
-    hs_partial = ctx.build_home_state(ha_connected=True, now_dt=day_dt)
-    assert hs_partial["device_health"]["stale_check_status"] == "partial"
-    assert hs_partial["device_health"]["telemetry_health_conclusion"] == "degraded_partial"
-    assert hs_partial["device_health"]["unchecked_telemetry_entities"] == ["sensor.outdoor_temp"]
-
-    # 4. Prior refresh had a stale timestamp, then next refresh FAILS -> old timestamps MUST BE WIPED!
-    ctx.record_telemetry_refresh(
-        requested_entities=req,
-        live_last_reported={
-            "sensor.inverter_pv_total_power": stale_iso,
-            "sensor.inverter_battery": fresh_iso,
-            "sensor.outdoor_temp": fresh_iso,
-        },
-        ok=True,
-        now_ts=now_epoch - 5.0,
-    )
-    assert ctx.build_home_state(ha_connected=True, now_dt=day_dt)["device_health"]["stale_count"] == 1
-
-    ctx.record_telemetry_refresh(
-        requested_entities=req,
-        live_last_reported=None,
-        ok=False,
-        error="HA 502 Bad Gateway",
-        now_ts=now_epoch,
-    )
-    hs_failed = ctx.build_home_state(ha_connected=True, now_dt=day_dt)
-    assert ctx._live_last_reported == {}  # old last_reported completely wiped!
-    assert hs_failed["device_health"]["stale_check_status"] == "failed"
-    assert hs_failed["device_health"]["stale_count"] == 0
-    assert hs_failed["device_health"]["telemetry_health_conclusion"] == "unknown"
-    assert "502" in (hs_failed["device_health"]["stale_check_error"] or "")
-
-    # 4b. Expired telemetry check (> 600s old) -> status == "expired", conclusion == "unknown", old data ignored!
-    ctx.record_telemetry_refresh(
-        requested_entities=req,
-        live_last_reported={e: fresh_iso for e in req},
-        ok=True,
-        now_ts=now_epoch - 700.0,
-    )
-    hs_expired = ctx.build_home_state(ha_connected=True, now_dt=day_dt)
-    assert hs_expired["device_health"]["stale_check_status"] == "expired"
-    assert hs_expired["device_health"]["telemetry_health_conclusion"] == "unknown"
-    assert hs_expired["energy"]["prediction"]["reliable"] is False
-
-    # 5. Nighttime PV = 0 W exemption still holds when refresh is ok, while stale battery is caught
-    night_dt = datetime.datetime(2026, 12, 27, 22, 30, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=7)))
-    night_utc = night_dt.astimezone(datetime.timezone.utc)
-    night_stale = (night_utc - datetime.timedelta(minutes=40)).isoformat()
-    night_fresh = (night_utc - datetime.timedelta(minutes=2)).isoformat()
-    hs_night = HomeStateModel.build(
-        {
-            "sensor.inverter_pv_total_power": {"entity_id": "sensor.inverter_pv_total_power", "state": "0", "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
-            "sensor.inverter_battery": {"entity_id": "sensor.inverter_battery", "state": "65", "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
-        },
-        hp,
-        live_last_reported={"sensor.inverter_pv_total_power": night_stale, "sensor.inverter_battery": night_fresh},
-        telemetry_check={"status": "ok", "checked_at": night_dt.timestamp(), "requested_entities": ["sensor.inverter_pv_total_power", "sensor.inverter_battery"]},
-        now_dt=night_dt,
-    )
-    assert hs_night["device_health"]["stale_count"] == 0
-    assert hs_night["device_health"]["telemetry_health_conclusion"] == "healthy"
+    hs_disc = ctx.build_home_state(ha_connected=False, now_dt=day_dt, now_ts=now_epoch)
+    assert hs_disc["data_freshness"]["ha_connected"] is False
+    assert hs_disc["data_freshness"]["is_stale_snapshot"] is True
+    assert hs_disc["energy"]["prediction"]["reliable"] is False
 
 
 def test_energy_prediction_freshness_rolling_avg_missing_negative_and_below_reserve() -> None:
@@ -417,21 +338,13 @@ def test_energy_prediction_freshness_rolling_avg_missing_negative_and_below_rese
     fresh_iso = (now_utc - datetime.timedelta(minutes=1)).isoformat()
     stale_iso = (now_utc - datetime.timedelta(minutes=30)).isoformat()
 
-    def _base_states(soc: Any = "58", bp_kw: Any = "4.5") -> dict[str, dict[str, Any]]:
+    def _base_states(soc: Any = "58", bp_kw: Any = "4.5", *, soc_ts: str = fresh_iso, bp_ts: str = fresh_iso) -> dict[str, dict[str, Any]]:
         return {
-            "sensor.inverter_pv_total_power": {"entity_id": "sensor.inverter_pv_total_power", "state": "500", "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
-            "sensor.inverter_load_power": {"entity_id": "sensor.inverter_load_power", "state": "5.0", "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
-            "sensor.inverter_battery": {"entity_id": "sensor.inverter_battery", "state": str(soc), "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
-            "sensor.inverter_battery_power": {"entity_id": "sensor.inverter_battery_power", "state": str(bp_kw), "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
+            "sensor.inverter_pv_total_power": {"entity_id": "sensor.inverter_pv_total_power", "state": "500", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
+            "sensor.inverter_load_power": {"entity_id": "sensor.inverter_load_power", "state": "5.0", "last_updated": fresh_iso, "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
+            "sensor.inverter_battery": {"entity_id": "sensor.inverter_battery", "state": str(soc), "last_updated": soc_ts, "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
+            "sensor.inverter_battery_power": {"entity_id": "sensor.inverter_battery_power", "state": str(bp_kw), "last_updated": bp_ts, "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
         }
-
-    ok_lr = {
-        "sensor.inverter_pv_total_power": fresh_iso,
-        "sensor.inverter_load_power": fresh_iso,
-        "sensor.inverter_battery": fresh_iso,
-        "sensor.inverter_battery_power": fresh_iso,
-    }
-    ok_tc = {"status": "ok", "checked_at": now_epoch - 5.0, "requested_entities": list(ok_lr.keys())}
 
     # 1. Rolling average discharge power smooths a momentary 4.5 kW kettle spike!
     #    Earlier charging (-1000 W) at -12m is ignored; contiguous discharge run: 1500, 1500, 1500, 4500 -> avg = 2250 W!
@@ -446,8 +359,6 @@ def test_energy_prediction_freshness_rolling_avg_missing_negative_and_below_rese
     hs_avg = HomeStateModel.build(
         _base_states(soc="58", bp_kw="4.5"),
         hp,
-        live_last_reported=ok_lr,
-        telemetry_check=ok_tc,
         soc_history=soc_hist,
         battery_power_history=bp_hist,
         ha_connected=True,
@@ -466,8 +377,6 @@ def test_energy_prediction_freshness_rolling_avg_missing_negative_and_below_rese
     hs_chg = HomeStateModel.build(
         _base_states(soc="58", bp_kw="-2.0"),
         hp,
-        live_last_reported=ok_lr,
-        telemetry_check=ok_tc,
         ha_connected=True,
         last_sync_ts=now_epoch - 10.0,
         now_dt=now_dt,
@@ -480,8 +389,6 @@ def test_energy_prediction_freshness_rolling_avg_missing_negative_and_below_rese
     hs_low = HomeStateModel.build(
         _base_states(soc="12", bp_kw="2.0"),
         hp,
-        live_last_reported=ok_lr,
-        telemetry_check=ok_tc,
         ha_connected=True,
         last_sync_ts=now_epoch - 10.0,
         now_dt=now_dt,
@@ -493,8 +400,6 @@ def test_energy_prediction_freshness_rolling_avg_missing_negative_and_below_rese
     hs_neg = HomeStateModel.build(
         _base_states(soc="-5", bp_kw="2.0"),
         hp,
-        live_last_reported=ok_lr,
-        telemetry_check=ok_tc,
         ha_connected=True,
         last_sync_ts=now_epoch - 10.0,
         now_dt=now_dt,
@@ -506,8 +411,6 @@ def test_energy_prediction_freshness_rolling_avg_missing_negative_and_below_rese
     hs_miss = HomeStateModel.build(
         states_missing,
         hp,
-        live_last_reported=ok_lr,
-        telemetry_check=ok_tc,
         ha_connected=True,
         last_sync_ts=now_epoch - 10.0,
         now_dt=now_dt,
@@ -515,14 +418,10 @@ def test_energy_prediction_freshness_rolling_avg_missing_negative_and_below_rese
     assert hs_miss["energy"]["estimated_hours_to_reserve"] is None
     assert hs_miss["energy"]["prediction"]["reliable"] is False
 
-    # 5. Stale SOC/battery_power OR failed telemetry check OR HA disconnected -> NO prediction!
-    stale_lr = dict(ok_lr)
-    stale_lr["sensor.inverter_battery"] = stale_iso
+    # 5. Stale SOC/battery_power timestamp OR HA disconnected -> NO prediction (safety gating without device alerts)!
     hs_stale = HomeStateModel.build(
-        _base_states(soc="58", bp_kw="2.0"),
+        _base_states(soc="58", bp_kw="2.0", soc_ts=stale_iso),
         hp,
-        live_last_reported=stale_lr,
-        telemetry_check=ok_tc,
         soc_history=soc_hist,
         ha_connected=True,
         last_sync_ts=now_epoch - 10.0,
@@ -536,8 +435,6 @@ def test_energy_prediction_freshness_rolling_avg_missing_negative_and_below_rese
     hs_disc = HomeStateModel.build(
         _base_states(soc="58", bp_kw="2.0"),
         hp,
-        live_last_reported=ok_lr,
-        telemetry_check=ok_tc,
         ha_connected=False,
         last_sync_ts=now_epoch - 10.0,
         now_dt=now_dt,
@@ -547,22 +444,14 @@ def test_energy_prediction_freshness_rolling_avg_missing_negative_and_below_rese
 
 
 @pytest.mark.asyncio
-async def test_ha_rest_render_template_fetch_last_reported_and_injection_guard() -> None:
+async def test_ha_rest_render_template_works_and_monitoring_methods_removed() -> None:
     captured_templates: list[str] = []
 
     async def _handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST" and request.url.path == "/api/template"
         body = json.loads(request.content.decode("utf-8"))
         captured_templates.append(body["template"])
-        return httpx.Response(
-            200,
-            text=json.dumps(
-                {
-                    "sensor.inverter_pv_total_power": "2026-12-27T07:00:00+00:00",
-                    "sensor.inverter_battery": None,
-                }
-            ),
-        )
+        return httpx.Response(200, text="26.5")
 
     ha = HARestClient("http://ha.local:8123", "tok")
     ha._client = httpx.AsyncClient(
@@ -571,25 +460,14 @@ async def test_ha_rest_render_template_fetch_last_reported_and_injection_guard()
         transport=httpx.MockTransport(_handler),
     )
     try:
-        res = await ha.fetch_last_reported(
-            [
-                "sensor.inverter_pv_total_power",
-                "sensor.inverter_battery",
-                "sensor.bad'}}{{1+1}}",  # injection attempt MUST be stripped!
-                "not_an_entity",
-            ]
-        )
-        assert res == {
-            "sensor.inverter_pv_total_power": "2026-12-27T07:00:00+00:00",
-            "sensor.inverter_battery": None,
-        }
+        assert not hasattr(ha, "fetch_last_reported")
+        assert not hasattr(ha, "fetch_entity_monitoring_metadata")
+        rendered = await ha.render_template("{{ states('sensor.room_temp') }}")
+        assert rendered == "26.5"
         assert len(captured_templates) == 1
-        assert "1+1" not in captured_templates[0]
-        assert "last_reported.isoformat()" in captured_templates[0]
     finally:
         await ha.close()
 
-    # Transport / HTTP error MUST propagate so Supervisor records status="failed" and clears old cache!
     async def _fail_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, text="Internal Server Error")
 
@@ -601,7 +479,7 @@ async def test_ha_rest_render_template_fetch_last_reported_and_injection_guard()
     )
     try:
         with pytest.raises(httpx.HTTPStatusError):
-            await ha_err.fetch_last_reported(["sensor.inverter_pv_total_power"])
+            await ha_err.render_template("{{ 1 }}")
     finally:
         await ha_err.close()
 
@@ -631,9 +509,9 @@ async def test_integration_chat_multi_action_auth_killswitch_ha_disconnect_and_w
         "light.pk": {"entity_id": "light.pk", "state": "on", "attributes": {"friendly_name": "Đèn phòng khách"}},
         "light.bep": {"entity_id": "light.bep", "state": "on", "attributes": {"friendly_name": "Đèn bếp"}},
         "lock.main_door": {"entity_id": "lock.main_door", "state": "locked", "attributes": {"friendly_name": "Khóa cửa chính"}},
-        "sensor.inverter_pv_total_power": {"entity_id": "sensor.inverter_pv_total_power", "state": "1200", "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
-        "sensor.inverter_battery": {"entity_id": "sensor.inverter_battery", "state": "60", "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
-        "sensor.inverter_battery_power": {"entity_id": "sensor.inverter_battery_power", "state": "1.6", "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
+        "sensor.inverter_pv_total_power": {"entity_id": "sensor.inverter_pv_total_power", "state": "1200", "last_updated": now_iso, "attributes": {"unit_of_measurement": "W", "device_class": "power"}},
+        "sensor.inverter_battery": {"entity_id": "sensor.inverter_battery", "state": "60", "last_updated": now_iso, "attributes": {"unit_of_measurement": "%", "device_class": "battery"}},
+        "sensor.inverter_battery_power": {"entity_id": "sensor.inverter_battery_power", "state": "1.6", "last_updated": now_iso, "attributes": {"unit_of_measurement": "kW", "device_class": "power"}},
     }
 
     async def _ha_handler(request: httpx.Request) -> httpx.Response:
@@ -713,12 +591,11 @@ async def test_integration_chat_multi_action_auth_killswitch_ha_disconnect_and_w
     sup.set_mode("stage2_basic")
 
     try:
-        # Initial sync succeeds + /api/template populates live_last_reported -> healthy!
+        # Initial sync succeeds -> HA connected, no device_health monitoring block, prediction reliable!
         assert await sup.sync_ha_states() is True
         hs_init = sup.get_home_state()
         assert hs_init["data_freshness"]["ha_connected"] is True
-        assert hs_init["device_health"]["stale_check_status"] == "ok"
-        assert hs_init["device_health"]["telemetry_health_conclusion"] == "healthy"
+        assert "device_health" not in hs_init
         assert hs_init["energy"]["prediction"]["reliable"] is True
 
         # 1. Security bucket isolation: fill 'ai' bucket (2/2) -> security_manager (LLM) blocked,
@@ -812,14 +689,10 @@ async def test_integration_chat_multi_action_auth_killswitch_ha_disconnect_and_w
         assert "tắt đèn phòng khách" in res_partial["reply"].lower()
         assert "bị chặn" in res_partial["reply"].lower() and "khóa cửa chính" in res_partial["reply"].lower()
 
-        # 5. Template refresh failure wipes old last_reported (never retains stale cache!)
-        template_online = False
-        await sup.refresh_telemetry_last_reported()
-        hs_tpl_fail = sup.get_home_state()
-        assert hs_tpl_fail["device_health"]["stale_check_status"] == "failed"
-        assert hs_tpl_fail["device_health"]["telemetry_health_conclusion"] == "unknown"
-        assert hs_tpl_fail["energy"]["prediction"]["reliable"] is False
-        template_online = True
+        # 5. Supervisor has no Device Monitoring polling methods
+        assert not hasattr(sup, "refresh_telemetry_last_reported")
+        assert not hasattr(sup, "_refresh_monitoring_metadata")
+        assert not hasattr(sup, "incident_manager")
 
         # 6. HA disconnect -> Chat execution failure reported honestly + HomeState marks disconnected
         ha_online = False
@@ -838,7 +711,6 @@ async def test_integration_chat_multi_action_auth_killswitch_ha_disconnect_and_w
         assert await sup.sync_ha_states() is False
         hs_off = sup.get_home_state()
         assert hs_off["data_freshness"]["ha_connected"] is False
-        assert hs_off["device_health"]["telemetry_health_conclusion"] == "unknown"
         assert hs_off["energy"]["prediction"]["reliable"] is False
 
         async def _fake_chat_fail_ha(msg, hctx, history=None):
@@ -863,8 +735,6 @@ async def test_integration_chat_multi_action_auth_killswitch_ha_disconnect_and_w
         await ws.simulate_reconnect()
         hs_rec = sup.get_home_state()
         assert hs_rec["data_freshness"]["ha_connected"] is True
-        assert hs_rec["device_health"]["stale_check_status"] == "ok"
-        assert hs_rec["device_health"]["telemetry_health_conclusion"] == "healthy"
         assert hs_rec["energy"]["prediction"]["reliable"] is True
     finally:
         await sup.stop()

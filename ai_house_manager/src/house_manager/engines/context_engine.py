@@ -21,22 +21,8 @@ class ContextEngine:
         self._house_profile: dict[str, Any] = house_profile or {}
         self._snapshot_cache: dict[str, Any] | None = None
         self._snapshot_cache_ts: float = 0.0
-        self._live_last_reported: dict[str, str | None] = {}
-        self._telemetry_check: dict[str, Any] = {
-            "status": "not_run",
-            "checked_at": None,
-            "requested_entities": [],
-            "unchecked_entities": [],
-            "error": None,
-        }
         self._soc_history: deque[tuple[float, float]] = deque(maxlen=120)
         self._battery_power_history: deque[tuple[float, float]] = deque(maxlen=120)
-        self._offline_first_seen: dict[str, float] = {}
-        # Track entities that have EVER reported a valid non-unknown/non-unavailable value
-        # so we can distinguish `never_had_data` from `unknown` accurately!
-        self._ever_valid_entities: set[str] = set()
-        # Optional HA registry/integration metadata fetched via /api/template (config_entry_id, integration, device_id, area)
-        self._entity_metadata: dict[str, dict[str, Any]] = {}
 
     def _invalidate_snapshot_cache(self) -> None:
         self._snapshot_cache = None
@@ -90,25 +76,6 @@ class ContextEngine:
                 return
         self._battery_power_history.append((now_ts, watts))
 
-    def _track_offline_entity(self, entity_id: str, state_obj: dict[str, Any], now_ts: float) -> None:
-        st_val = str(state_obj.get("state") or "").strip().lower()
-        if st_val in ("unavailable", "unknown"):
-            self._offline_first_seen.setdefault(entity_id, now_ts)
-        else:
-            self._offline_first_seen.pop(entity_id, None)
-            if st_val not in ("", "none"):
-                self._ever_valid_entities.add(entity_id)
-
-    def update_entity_metadata(self, mapping: dict[str, dict[str, Any]]) -> None:
-        if isinstance(mapping, dict):
-            self._entity_metadata.update(mapping)
-
-    def get_entity_metadata(self) -> dict[str, dict[str, Any]]:
-        return dict(self._entity_metadata)
-
-    def get_ever_valid_entities(self) -> set[str]:
-        return set(self._ever_valid_entities)
-
     def load_all_states(self, states: list[dict[str, Any]]) -> None:
         """Replace internal state cache from HA /api/states."""
         now_ts = time.time()
@@ -117,9 +84,6 @@ class ContextEngine:
             eid = item.get("entity_id")
             if eid:
                 new_map[eid] = item
-                self._track_offline_entity(eid, item, now_ts)
-        # Drop offline markers for entities no longer present
-        self._offline_first_seen = {k: v for k, v in self._offline_first_seen.items() if k in new_map}
         self._states = new_map
         self._last_full_sync = now_ts
         soc_eid = self._battery_soc_entity_id()
@@ -134,7 +98,6 @@ class ContextEngine:
         """Update a single entity state from WebSocket state_changed."""
         now_ts = time.time()
         self._states[entity_id] = state_obj
-        self._track_offline_entity(entity_id, state_obj, now_ts)
         soc_eid = self._battery_soc_entity_id()
         if soc_eid and entity_id == soc_eid:
             self._record_soc_sample(_safe_float(state_obj.get("state")), now_ts)
@@ -142,88 +105,6 @@ class ContextEngine:
         if bp_eid and entity_id == bp_eid:
             self._record_battery_power_sample(state_obj, now_ts)
         self._invalidate_snapshot_cache()
-
-    def record_telemetry_refresh(
-        self,
-        *,
-        requested_entities: list[str],
-        live_last_reported: dict[str, str | None] | None,
-        ok: bool,
-        error: str | None = None,
-        now_ts: float | None = None,
-    ) -> dict[str, Any]:
-        """Record outcome of a /api/template refresh — NEVER retains old timestamps when refresh fails."""
-        ts = float(now_ts) if now_ts is not None else time.time()
-        req = [str(e).strip() for e in requested_entities if str(e).strip()]
-        if not ok:
-            self._live_last_reported = {}
-            self._telemetry_check = {
-                "status": "failed",
-                "checked_at": ts,
-                "requested_entities": req,
-                "unchecked_entities": list(req),
-                "error": error or "Không đọc được last_reported từ HA /api/template",
-            }
-            return dict(self._telemetry_check)
-
-        if not req:
-            self._live_last_reported = {}
-            self._telemetry_check = {
-                "status": "not_applicable",
-                "checked_at": ts,
-                "requested_entities": [],
-                "unchecked_entities": [],
-                "error": None,
-            }
-            return dict(self._telemetry_check)
-
-        raw = live_last_reported if isinstance(live_last_reported, dict) else {}
-        fresh: dict[str, str | None] = {
-            e: str(raw[e]).strip()
-            for e in req
-            if raw.get(e) is not None and str(raw.get(e)).strip()
-        }
-        unchecked = [e for e in req if e not in fresh]
-        self._live_last_reported = fresh
-        if not fresh:
-            status = "failed"
-            err = error or "HA /api/template không trả về last_reported hợp lệ cho cảm biến nào"
-        elif unchecked:
-            status = "partial"
-            err = None
-        else:
-            status = "ok"
-            err = None
-        self._telemetry_check = {
-            "status": status,
-            "checked_at": ts,
-            "requested_entities": req,
-            "unchecked_entities": unchecked,
-            "error": err,
-        }
-        return dict(self._telemetry_check)
-
-    def clear_live_last_reported(self, reason: str = "Mất kết nối Home Assistant") -> None:
-        """Invalidate cached last_reported timestamps immediately when HA disconnects."""
-        req = list(self._telemetry_check.get("requested_entities") or [])
-        self._live_last_reported = {}
-        self._telemetry_check = {
-            "status": "failed",
-            "checked_at": time.time(),
-            "requested_entities": req,
-            "unchecked_entities": req,
-            "error": reason,
-        }
-
-    def update_live_last_reported(self, mapping: dict[str, str | None]) -> None:
-        """Store live `last_reported` timestamps obtained from HA POST /api/template."""
-        if not isinstance(mapping, dict):
-            return
-        self.record_telemetry_refresh(
-            requested_entities=list(mapping.keys()),
-            live_last_reported=mapping,
-            ok=True,
-        )
 
     def get_soc_history(self) -> list[tuple[float, float]]:
         return list(self._soc_history)
@@ -237,7 +118,6 @@ class ContextEngine:
         room_guests: dict[str, bool] | None = None,
         ha_connected: bool = True,
         energy_limits: dict[str, Any] | None = None,
-        monitoring_config: dict[str, Any] | None = None,
         now_dt: datetime.datetime | None = None,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
@@ -246,16 +126,10 @@ class ContextEngine:
             self._states,
             self._house_profile,
             room_guests=room_guests,
-            live_last_reported=self._live_last_reported,
-            telemetry_check=self._telemetry_check,
             soc_history=list(self._soc_history),
             battery_power_history=list(self._battery_power_history),
             ha_connected=ha_connected,
             last_sync_ts=self._last_full_sync,
-            offline_first_seen=self._offline_first_seen,
-            ever_valid_entities=self._ever_valid_entities,
-            entity_metadata=self._entity_metadata,
-            monitoring_config=monitoring_config,
             energy_limits=energy_limits,
             now_dt=now_dt,
             now_ts=now_ts,
