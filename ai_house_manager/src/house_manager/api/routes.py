@@ -635,6 +635,13 @@ async def rollback_action(entity_id: str, request: Request) -> dict[str, Any]:
     return {"result": res.to_dict()}
 
 
+@router.get("/home-state")
+async def get_home_state(request: Request) -> dict[str, Any]:
+    """Return deterministic full-house state computed in Python by HomeStateModel."""
+    sup = request.app.state.supervisor
+    return sup.get_home_state()
+
+
 @router.post("/sync")
 async def sync_states(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor

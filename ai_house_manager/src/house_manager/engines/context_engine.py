@@ -5,7 +5,10 @@ from __future__ import annotations
 import copy
 import datetime
 import time
+from collections import deque
 from typing import Any
+
+from house_manager.engines.home_state_model import HomeStateModel, _safe_float
 
 
 class ContextEngine:
@@ -18,6 +21,9 @@ class ContextEngine:
         self._house_profile: dict[str, Any] = house_profile or {}
         self._snapshot_cache: dict[str, Any] | None = None
         self._snapshot_cache_ts: float = 0.0
+        self._live_last_reported: dict[str, str | None] = {}
+        self._soc_history: deque[tuple[float, float]] = deque(maxlen=120)
+        self._offline_first_seen: dict[str, float] = {}
 
     def _invalidate_snapshot_cache(self) -> None:
         self._snapshot_cache = None
@@ -31,21 +37,93 @@ class ContextEngine:
     def last_full_sync(self) -> float:
         return self._last_full_sync
 
+    def _battery_soc_entity_id(self) -> str:
+        return str(
+            ((self._house_profile.get("house") or {}).get("energy_system") or {})
+            .get("key_entities", {})
+            .get("battery_soc")
+            or ""
+        ).strip()
+
+    def _record_soc_sample(self, soc_val: float | None, now_ts: float) -> None:
+        if soc_val is None or not (0.0 <= soc_val <= 100.0):
+            return
+        if self._soc_history:
+            last_ts, last_val = self._soc_history[-1]
+            # Sample at most once per 60s when unchanged, or immediately when SOC changes after >= 15s
+            if (now_ts - last_ts) < 15.0:
+                return
+            if abs(soc_val - last_val) < 0.05 and (now_ts - last_ts) < 300.0:
+                return
+        self._soc_history.append((now_ts, soc_val))
+
+    def _track_offline_entity(self, entity_id: str, state_obj: dict[str, Any], now_ts: float) -> None:
+        st_val = str(state_obj.get("state") or "").strip().lower()
+        if st_val in ("unavailable", "unknown"):
+            self._offline_first_seen.setdefault(entity_id, now_ts)
+        else:
+            self._offline_first_seen.pop(entity_id, None)
+
     def load_all_states(self, states: list[dict[str, Any]]) -> None:
         """Replace internal state cache from HA /api/states."""
+        now_ts = time.time()
         new_map: dict[str, dict[str, Any]] = {}
         for item in states:
             eid = item.get("entity_id")
             if eid:
                 new_map[eid] = item
+                self._track_offline_entity(eid, item, now_ts)
+        # Drop offline markers for entities no longer present
+        self._offline_first_seen = {k: v for k, v in self._offline_first_seen.items() if k in new_map}
         self._states = new_map
-        self._last_full_sync = time.time()
+        self._last_full_sync = now_ts
+        soc_eid = self._battery_soc_entity_id()
+        if soc_eid and soc_eid in new_map:
+            self._record_soc_sample(_safe_float(new_map[soc_eid].get("state")), now_ts)
         self._invalidate_snapshot_cache()
 
     async def update_state(self, entity_id: str, state_obj: dict[str, Any]) -> None:
         """Update a single entity state from WebSocket state_changed."""
+        now_ts = time.time()
         self._states[entity_id] = state_obj
+        self._track_offline_entity(entity_id, state_obj, now_ts)
+        soc_eid = self._battery_soc_entity_id()
+        if soc_eid and entity_id == soc_eid:
+            self._record_soc_sample(_safe_float(state_obj.get("state")), now_ts)
         self._invalidate_snapshot_cache()
+
+    def update_live_last_reported(self, mapping: dict[str, str | None]) -> None:
+        """Store live `last_reported` timestamps obtained from HA POST /api/template."""
+        if not isinstance(mapping, dict):
+            return
+        self._live_last_reported = {str(k): (str(v) if v else None) for k, v in mapping.items()}
+
+    def get_soc_history(self) -> list[tuple[float, float]]:
+        return list(self._soc_history)
+
+    def build_home_state(
+        self,
+        *,
+        room_guests: dict[str, bool] | None = None,
+        ha_connected: bool = True,
+        energy_limits: dict[str, Any] | None = None,
+        now_dt: datetime.datetime | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Compute deterministic full-house state facts in Python via HomeStateModel."""
+        return HomeStateModel.build(
+            self._states,
+            self._house_profile,
+            room_guests=room_guests,
+            live_last_reported=self._live_last_reported,
+            soc_history=list(self._soc_history),
+            ha_connected=ha_connected,
+            last_sync_ts=self._last_full_sync,
+            offline_first_seen=self._offline_first_seen,
+            energy_limits=energy_limits,
+            now_dt=now_dt,
+            now_ts=now_ts,
+        )
 
     def get_state(self, entity_id: str) -> dict[str, Any] | None:
         return self._states.get(entity_id)

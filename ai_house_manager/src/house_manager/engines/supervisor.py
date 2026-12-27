@@ -14,6 +14,7 @@ from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
 from house_manager.engines.butler_voice import ButlerVoiceEngine
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.event_engine import EventEngine, NormalizedEvent
+from house_manager.engines.home_state_model import HomeStateModel, select_telemetry_entities_for_template
 from house_manager.engines.memory_engine import MemoryEngine
 from house_manager.engines.notifier import CAMERA_LABELS, ZaloNotifier
 from house_manager.engines.policy_engine import ProposedAction
@@ -473,12 +474,41 @@ class Supervisor:
             self.context_engine.load_all_states(states)
             self._last_ha_sync_ok = True
             logger.info("Synced %d entities from Home Assistant.", len(states))
+            await self.refresh_telemetry_last_reported()
             return True
         except Exception as exc:
             self._last_ha_sync_ok = False
             logger.error("Failed to sync HA states: %s", exc)
             await self.memory_engine.log_anomaly("supervisor", "high", f"Mất kết nối HA REST: {exc}")
             return False
+
+    async def refresh_telemetry_last_reported(self) -> dict[str, str | None]:
+        """Query live in-memory `last_reported` via POST /api/template for continuous telemetry sensors."""
+        if not hasattr(self.ha_rest, "fetch_last_reported"):
+            return {}
+        eids = select_telemetry_entities_for_template(
+            self.context_engine.get_all_states(),
+            self.config.house_profile,
+        )
+        if not eids:
+            return {}
+        try:
+            mapping = await self.ha_rest.fetch_last_reported(eids)
+            if mapping:
+                self.context_engine.update_live_last_reported(mapping)
+            return mapping
+        except Exception as exc:
+            logger.debug("Telemetry last_reported template refresh skipped: %s", exc)
+            return {}
+
+    def get_home_state(self) -> dict[str, Any]:
+        """Return deterministic full-house state computed in Python by HomeStateModel."""
+        ha_connected = bool(self._last_ha_sync_ok or getattr(self.ha_ws, "connected", False))
+        return self.context_engine.build_home_state(
+            room_guests=getattr(self.utilities, "_room_guests", None),
+            ha_connected=ha_connected,
+            energy_limits=self.config.settings.get("energy_limits"),
+        )
 
     def _extract_camera_keys_from_batch(self, batch: list[NormalizedEvent]) -> tuple[list[str], bool]:
         """Identify camera keys triggered by person detection and whether non-camera security events exist.
@@ -1035,6 +1065,7 @@ class Supervisor:
             raise ValueError("Tin nhắn không được để trống")
 
         snap = self.context_engine.build_snapshot()
+        home_state = self.get_home_state()
         util_st = self.utilities.get_status()
         learned = (
             await self.memory_engine.get_learned_preferences()
@@ -1090,6 +1121,7 @@ class Supervisor:
             "local_time": snap.get("local_time"),
             "season": (snap.get("season") or {}).get("name"),
             "weather": (snap.get("climate_details") or {}).get("weather") or {},
+            "home_state": HomeStateModel.to_llm_context(home_state),
             "members": members_ctx,
             "energy": compact_energy,
             "active_devices": [
@@ -1134,6 +1166,7 @@ class Supervisor:
                 ai_meta=chat_ai_meta,
             )
             exec_dicts = [r.to_dict() for r in exec_res]
+            reply = self._reconcile_chat_reply_with_execution(reply, exec_res)
             await self.memory_engine.log_decision(
                 {
                     "manager": "butler_chat",
@@ -1222,7 +1255,7 @@ class Supervisor:
                         service="turn_off",
                         entity_id=entity_id,
                         reason="Khu vực bên ngoài đã yên tĩnh và an toàn sau 5 phút nên em tắt đèn lại ạ.",
-                        manager="security_manager",
+                        manager="security_deterrent_auto_off",
                         expected_state="off",
                     )
                 ],
@@ -1235,14 +1268,74 @@ class Supervisor:
         finally:
             self._security_auto_off_tasks.pop(entity_id, None)
 
+    def _reconcile_chat_reply_with_execution(self, llm_reply: str, exec_res: list[Any]) -> str:
+        """Ensure chat reply honestly reflects blocked or failed actions instead of claiming false success."""
+        if not exec_res:
+            return llm_reply
+        succeeded = [r for r in exec_res if r.allowed and r.executed]
+        blocked = [r for r in exec_res if not r.allowed]
+        failed = [r for r in exec_res if r.allowed and not r.executed]
+        if not blocked and not failed:
+            return llm_reply
+
+        friendly_map = (self.config.house_profile.get("house") or {}).get("friendly_names") or {}
+
+        def _label(res_item: Any) -> str:
+            eid = getattr(res_item, "entity_id", None)
+            if eid:
+                if self.notifier is not None:
+                    resolved = self.notifier.resolve_device_name(eid)
+                    if resolved and resolved != eid:
+                        return resolved
+                if eid in friendly_map and str(friendly_map[eid]).strip():
+                    return str(friendly_map[eid]).strip()
+                st_obj = self.context_engine.get_state(eid)
+                fn = ((st_obj or {}).get("attributes") or {}).get("friendly_name")
+                if fn and str(fn).strip():
+                    return str(fn).strip()
+                return str(eid)
+            return str(getattr(res_item, "service", "thiết bị"))
+
+        def _action_phrase(res_item: Any) -> str:
+            svc = str(getattr(res_item, "service", "") or "").lower()
+            name = _label(res_item)
+            if svc.endswith(".turn_off"):
+                return f"tắt {name}"
+            if svc.endswith(".turn_on"):
+                return f"bật {name}"
+            if svc.endswith(".open_cover"):
+                return f"mở {name}"
+            if svc.endswith(".close_cover"):
+                return f"đóng {name}"
+            if svc.endswith(".set_temperature") or svc.endswith(".set_hvac_mode") or svc.endswith(".set_percentage"):
+                return f"chỉnh {name}"
+            return name
+
+        issue_lines: list[str] = []
+        for r in blocked:
+            issue_lines.append(f"• {_label(r)}: bị chặn — {r.policy_reason}")
+        for r in failed:
+            issue_lines.append(f"• {_label(r)}: thực thi thất bại — {r.error or r.policy_reason}")
+
+        if not succeeded:
+            return "Dạ em chưa thể thực hiện lệnh này ạ:\n" + "\n".join(issue_lines)
+
+        ok_phrases = ", ".join(_action_phrase(r) for r in succeeded)
+        return (
+            f"Dạ em đã thực hiện được: {ok_phrases}.\n"
+            f"Tuy nhiên các lệnh sau chưa thể thực hiện:\n" + "\n".join(issue_lines)
+        )
+
     async def _watchdog_loop(self) -> None:
         sup_cfg = self.config.settings.get("supervisor", {})
         interval = float(sup_cfg.get("health_check_interval_sec", 30))
         ai_health_interval = float(sup_cfg.get("ai_health_check_interval_sec", 180))
         stale_threshold = float(sup_cfg.get("ha_stale_threshold_sec", 120))
+        telemetry_lr_interval = float(sup_cfg.get("telemetry_last_reported_interval_sec", 300))
         report_interval = float(sup_cfg.get("periodic_report_interval_sec", 1800))
         climate_interval = float(sup_cfg.get("climate_optimize_interval_sec", 600))
         last_ai_health = time.time()
+        last_telemetry_lr = time.time()
         last_report = time.time()
         last_climate_opt = time.time()
         last_db_prune = time.time()
@@ -1259,6 +1352,10 @@ class Supervisor:
             if self.ha_ws.connected and age is not None and age > stale_threshold:
                 logger.warning("HA WebSocket stale (%.0fs); triggering REST re-sync.", age)
                 await self.sync_ha_states()
+                last_telemetry_lr = time.time()
+            elif (time.time() - last_telemetry_lr) >= telemetry_lr_interval and self._last_ha_sync_ok:
+                last_telemetry_lr = time.time()
+                await self.refresh_telemetry_last_reported()
 
             # 2. Check AI Brain health periodically (every 3 min, skipped if a recent AI call already succeeded)
             now_hc = time.time()

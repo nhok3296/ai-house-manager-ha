@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from typing import Any, Callable
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+_SAFE_ENTITY_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 
 # Services allowed even when Emergency Kill Switch is ON (notifications/alerts/camera snapshot/manual maint mark)
 _KILL_SWITCH_EXEMPT_DOMAINS: frozenset[str] = frozenset({"zalo_bot", "notify", "tts", "input_button"})
@@ -197,6 +201,68 @@ class HARestClient:
             except Exception:
                 pass
         return await self.get_camera_snapshot(camera_entity_id), photo_path
+
+    async def render_template(self, template: str) -> str:
+        """Render a Home Assistant Jinja2 template via POST /api/template with stale-socket retry."""
+        for attempt in range(2):
+            client = await self._get_client()
+            try:
+                resp = await client.post("/api/template", json={"template": template})
+                resp.raise_for_status()
+                return resp.text
+            except (httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                if attempt == 0:
+                    logger.debug("Retrying HA render_template after transient %s", type(exc).__name__)
+                    await self.close()
+                    continue
+                raise
+        return ""
+
+    async def fetch_last_reported(self, entity_ids: list[str]) -> dict[str, str | None]:
+        """Fetch live in-memory `last_reported` ISO timestamps via POST /api/template.
+
+        Workaround for home-assistant/core#181392 where REST /api/states may return a stale
+        `last_reported` value when an entity's state and attributes have not changed.
+        """
+        clean_eids: list[str] = []
+        seen: set[str] = set()
+        for raw in entity_ids:
+            eid = str(raw or "").strip().lower()
+            if eid and eid not in seen and _SAFE_ENTITY_ID_RE.match(eid):
+                seen.add(eid)
+                clean_eids.append(eid)
+        if not clean_eids:
+            return {}
+
+        eids_json = json.dumps(clean_eids, ensure_ascii=True)
+        template = (
+            f"{{%- set eids = {eids_json} -%}}"
+            "{%- set ns = namespace(items=[]) -%}"
+            "{%- for eid in eids -%}"
+            "{%- set st = states[eid] -%}"
+            "{%- if st is not none and st.last_reported is defined and st.last_reported is not none -%}"
+            "{%- set ns.items = ns.items + [(eid, st.last_reported.isoformat())] -%}"
+            "{%- else -%}"
+            "{%- set ns.items = ns.items + [(eid, none)] -%}"
+            "{%- endif -%}"
+            "{%- endfor -%}"
+            "{{ dict(ns.items) | tojson }}"
+        )
+        try:
+            raw_text = (await self.render_template(template)).strip()
+            if not raw_text:
+                return {}
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                return {}
+            return {
+                eid: (str(parsed[eid]).strip() if parsed.get(eid) else None)
+                for eid in clean_eids
+                if eid in parsed
+            }
+        except Exception as exc:
+            logger.debug("Could not fetch live last_reported via /api/template: %s", exc)
+            return {}
 
     async def get_image_entity_bytes(self, image_entity_id: str) -> bytes | None:
         """Fetch raw image bytes from a Frigate/HA image.* entity via entity_picture."""

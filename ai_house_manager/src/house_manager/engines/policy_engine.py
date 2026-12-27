@@ -68,12 +68,12 @@ IMMUTABLE_PROTECTED_PATTERNS: tuple[str, ...] = (
 NOTIFICATION_ONLY_DOMAINS: frozenset[str] = frozenset({"notify", "zalo_bot", "tts"})
 
 # Managers isolated from the autonomous AI rate-limit bucket so runaway AI loops
-# can NEVER starve security actions, direct user commands, or preset household rules.
+# (including LLM-driven security_manager) can NEVER starve deterministic security deterrent actions,
+# direct user commands, or preset household rules.
 SECURITY_RATE_LIMIT_MANAGERS: frozenset[str] = frozenset(
     {
         "security_vision_deterrent",
         "security_deterrent_auto_off",
-        "security_manager",
     }
 )
 USER_RATE_LIMIT_MANAGERS: frozenset[str] = frozenset(
