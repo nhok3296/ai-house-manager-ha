@@ -114,6 +114,7 @@ def _build_env(
     notifier = ZaloNotifier(ha, enabled=True, dedup_sec=5.0)
     notifier.attach_context(ctx)
     sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem, notifier=notifier)  # type: ignore[arg-type]
+    sup.incident_manager._config["monitoring_mode"] = "full"
     sup._last_ha_sync_ok = True
     return sup, ha, mem, zalo_log
 
@@ -500,20 +501,21 @@ async def test_4_5_6_7_8_integration_grouping_recovery_no_repeat_escalation_rest
 
 
 def test_monitoring_admin_ui_elements_present_in_index_html() -> None:
-    """Verify Web UI exposes open incidents, recovery history, per-entity rules, and excluded entity reasons."""
+    """Verify v3.2.0 cleaned up bloated monitoring cards from History tab and exposed clean Zigbee-only selector in Settings."""
     html = (ADDON_ROOT / "src" / "house_manager" / "gui" / "web" / "index.html").read_text(encoding="utf-8")
-    for marker in (
+    for removed in (
         'id="monitoring-incidents-card"',
-        'id="tbl-open-incidents"',
         'id="monitoring-rules-card"',
-        'id="tbl-recovery-history"',
-        'id="tbl-excluded-entities"',
-        'id="sel-mon-excl-cat"',
-        "/monitoring/overview",
-        "/monitoring/entity",
-        "/monitoring/config",
-        "/monitoring/scan",
-        "renderMonitoringOverview",
-        "muteMonitoringEntity",
+        'id="monitoring-history-card"',
+        'id="monitoring-excluded-card"',
+        'id="monitoring-decisions-card"',
     ):
-        assert marker in html, f"Missing UI element/hook: {marker}"
+        assert removed not in html, f"Bloated monitoring UI card should be removed: {removed}"
+    for marker in (
+        'id="app-build-badge"',
+        'id="sel-monitoring-mode"',
+        'id="zigbee-mon-status"',
+        'value="zigbee_only"',
+        "/monitoring/config",
+    ):
+        assert marker in html, f"Missing clean Settings UI element/hook: {marker}"

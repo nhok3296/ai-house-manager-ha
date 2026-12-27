@@ -21,8 +21,9 @@ from house_manager.engines.notification_gateway import (
 logger = logging.getLogger(__name__)
 
 MONITORING_CONFIG_STORAGE_KEY = "monitoring_config"
-MONITORING_CONFIG_SCHEMA_VERSION = 2
+MONITORING_CONFIG_SCHEMA_VERSION = 3
 
+VALID_MONITORING_MODES: tuple[str, ...] = ("off", "zigbee_only", "full")
 VALID_SEVERITIES: tuple[str, ...] = ("critical", "warning", "informational")
 SEVERITY_RANK: dict[str, int] = {
     "informational": 1,
@@ -124,6 +125,9 @@ DEFAULT_EXCLUDED_PATTERNS: list[dict[str, Any]] = [
 
 DEFAULT_MONITORING_CONFIG: dict[str, Any] = {
     "config_schema_version": MONITORING_CONFIG_SCHEMA_VERSION,
+    # Default "off": zero unsolicited device offline/stale/unknown alerts (Zigbee already shows availability,
+    # Android TV / buttons / unused sensors disconnecting is normal). Optional: "zigbee_only" or "full".
+    "monitoring_mode": "off",
     "default_cooldown_sec": 21600,  # 6 hours default anti-spam cooldown
     "escalation_after_sec": 21600,  # 6 hours before escalating still-open critical/warning incident
     "max_escalations": 3,
@@ -240,6 +244,13 @@ def merge_monitoring_config(base_cfg: dict[str, Any] | None, override_cfg: dict[
         if not isinstance(src, dict):
             continue
         src_schema = int(src.get("config_schema_version") or 1)
+        if "monitoring_mode" in src and src["monitoring_mode"] is not None:
+            mode_l = str(src["monitoring_mode"]).strip().lower()
+            if mode_l in VALID_MONITORING_MODES:
+                out["monitoring_mode"] = mode_l
+        elif src_schema < 3:
+            # Upgrading from v3.1.x -> cleanly default to "off" so noisy device alerts stop immediately
+            out["monitoring_mode"] = "off"
         for scalar in ("default_cooldown_sec", "escalation_after_sec", "max_escalations", "offline_threshold_min"):
             if scalar in src and src[scalar] is not None:
                 try:
@@ -486,14 +497,36 @@ class IncidentManager:
                     self._config = merge_monitoring_config(self._base_config, saved)
                     if needs_migration:
                         logger.info(
-                            "Auto-migrated persisted monitoring_config from schema v%s to v%s (strict informational defaults & exclusion patterns).",
+                            "Auto-migrated persisted monitoring_config from schema v%s to v%s (monitoring_mode=%s).",
                             saved.get("config_schema_version", 1),
                             MONITORING_CONFIG_SCHEMA_VERSION,
+                            self._config.get("monitoring_mode"),
                         )
                         await self._persist_config()
+                        if self._config.get("monitoring_mode") == "off":
+                            await self.close_all_open_incidents_silently("Đã chuyển sang chế độ tắt giám sát thiết bị mặc định (v3.2.0)")
             except Exception as exc:
                 logger.debug("Could not load persisted monitoring_config: %s", exc)
         self._initialized = True
+
+    async def close_all_open_incidents_silently(self, reason: str = "Đã tắt giám sát thiết bị") -> int:
+        """Close all open incidents in SQLite without firing recovery notifications."""
+        conn = getattr(self._memory, "_conn", None)
+        if conn is None:
+            return 0
+        now = time.time()
+        async with self._memory._write_lock:
+            cur = await conn.execute(
+                """
+                UPDATE monitoring_incidents
+                SET status = 'resolved', resolved_at = ?, duration_sec = MAX(0.0, ? - started_at),
+                    recovery_notified = 1, summary = summary || ' (' || ? || ')'
+                WHERE status = 'open'
+                """,
+                (now, now, reason),
+            )
+            await conn.commit()
+            return int(cur.rowcount or 0)
 
     async def _persist_config(self) -> None:
         if hasattr(self._memory, "save_house_profile"):

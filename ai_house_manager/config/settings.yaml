@@ -1,6 +1,6 @@
 app:
   name: "AI House Manager"
-  version: "3.1.2"
+  version: "3.2.0"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"
@@ -76,7 +76,9 @@ supervisor:
   manager_min_interval_sec: 180
 
 monitoring:
-  config_schema_version: 2
+  config_schema_version: 3
+  # off (mặc định - tắt giám sát thiết bị để tránh phiền) | zigbee_only (chỉ kiểm tra tính khả dụng thiết bị Zigbee) | full
+  monitoring_mode: "off"
   default_cooldown_sec: 21600
   escalation_after_sec: 21600
   max_escalations: 3

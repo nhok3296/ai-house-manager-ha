@@ -134,6 +134,93 @@ def _make_sup(
 
 
 @pytest.mark.asyncio
+async def test_v320_default_off_and_zigbee_only_ignores_android_tv_and_random_sensors(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Prove v3.2.0 default behavior & Zigbee-only option:
+    - Default `monitoring_mode == 'off'`: ZERO device offline/stale/unknown incidents or Zalo alerts
+      even when Android TV (media_player/remote), buttons, random sensors, unknown sensors, or cameras are offline!
+    - `monitoring_mode == 'zigbee_only'`: ONLY physical Zigbee devices showing offline availability
+      (`*_availability` = off/offline or ZHA/Z2M device `unavailable`, deduplicated per device) trigger alerts;
+      Android TV, buttons, non-Zigbee sensors, unknown entities, and stale sensors are 100% ignored!
+    """
+    sup, ha, mem, zalo_log = _make_sup(tmp_path, monkeypatch, "v320_zigbee.db")
+    await mem.initialize()
+    await sup.incident_manager.initialize()
+    try:
+        assert sup.incident_manager.config["monitoring_mode"] == "off"
+
+        now_dt = datetime.datetime(2026, 12, 27, 22, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=7)))
+        now_utc = now_dt.astimezone(datetime.timezone.utc)
+        now_epoch = now_dt.timestamp()
+        old_2h = (now_utc - datetime.timedelta(hours=2)).isoformat()
+
+        sup.context_engine.update_entity_metadata(
+            {
+                "binary_sensor.cua_thoathiem_availability": {"integration": "mqtt", "device_id": "zb_dev_1"},
+                "binary_sensor.cua_thoathiem_contact": {"integration": "mqtt", "device_id": "zb_dev_1"},
+                "sensor.cua_thoathiem_battery": {"integration": "mqtt", "device_id": "zb_dev_1"},
+                "binary_sensor.zha_motion_1": {"integration": "zha", "device_id": "zb_dev_2"},
+                "media_player.android_tv": {"integration": "androidtv_remote", "device_id": "tv_1"},
+                "remote.android_tv": {"integration": "androidtv_remote", "device_id": "tv_1"},
+            }
+        )
+        sup.context_engine.load_all_states(
+            [
+                # Android TV powered off -> unavailable (completely normal!)
+                {"entity_id": "media_player.android_tv", "state": "unavailable", "last_changed": old_2h, "attributes": {"friendly_name": "Android TV phòng khách"}},
+                {"entity_id": "remote.android_tv", "state": "unavailable", "last_changed": old_2h, "attributes": {"friendly_name": "Remote Android TV"}},
+                # Unused button & random non-Zigbee sensor & unknown Zigbee entity
+                {"entity_id": "button.some_unused_button", "state": "unavailable", "last_changed": old_2h, "attributes": {}},
+                {"entity_id": "sensor.camera_server_object_classification", "state": "unknown", "last_changed": old_2h, "attributes": {}},
+                {"entity_id": "binary_sensor.cua_nguyen_availability", "state": "unknown", "last_changed": old_2h, "attributes": {}},
+                # Physical Zigbee device #1 offline (3 entities on same device_id -> deduplicated to 1 device!)
+                {"entity_id": "binary_sensor.cua_thoathiem_availability", "state": "off", "last_changed": old_2h, "attributes": {"friendly_name": "Cửa thoát hiểm Availability"}},
+                {"entity_id": "binary_sensor.cua_thoathiem_contact", "state": "unavailable", "last_changed": old_2h, "attributes": {"friendly_name": "Cửa thoát hiểm"}},
+                {"entity_id": "sensor.cua_thoathiem_battery", "state": "unavailable", "last_changed": old_2h, "attributes": {"friendly_name": "Pin cửa thoát hiểm"}},
+                # Physical Zigbee device #2 online -> healthy!
+                {"entity_id": "binary_sensor.zha_motion_1", "state": "off", "last_changed": old_2h, "attributes": {"friendly_name": "Cảm biến chuyển động ZHA"}},
+                # Non-Zigbee camera offline
+                {"entity_id": "camera.truoc_cong", "state": "unavailable", "last_changed": old_2h, "attributes": {"friendly_name": "Camera trước cổng"}},
+            ]
+        )
+
+        # 1) Default mode = 'off' -> ZERO incidents, ZERO Zalo alerts!
+        hs_off = sup.context_engine.build_home_state(
+            ha_connected=True,
+            monitoring_config=sup.incident_manager.config,
+            now_dt=now_dt,
+        )
+        # Android TV is exempt from offline_entities even in HomeStateModel!
+        assert all(o["entity_id"] not in ("media_player.android_tv", "remote.android_tv") for o in hs_off["device_health"]["offline_entities"])
+        sc_off = await sup.proactive_engine.scan_and_act(home_state=hs_off, now_ts=now_epoch, allow_llm_reasoning=False)
+        assert sc_off["notifications_sent"] == 0
+        assert len(zalo_log) == 0
+        assert len(await sup.incident_manager.list_incidents(status="open")) == 0
+
+        # 2) Opt-in mode = 'zigbee_only' -> ONLY 1 physical Zigbee device offline is alerted (deduped across 3 entities!),
+        #    Android TV, buttons, camera, and unknown availability entity are 100% ignored!
+        await sup.incident_manager.update_config({"monitoring_mode": "zigbee_only"})
+        hs_zb = sup.context_engine.build_home_state(
+            ha_connected=True,
+            monitoring_config=sup.incident_manager.config,
+            now_dt=now_dt,
+        )
+        assert hs_zb["device_health"]["zigbee_offline_count"] == 1
+        assert hs_zb["device_health"]["zigbee_offline_entities"][0]["entity_id"] == "binary_sensor.cua_thoathiem_availability"
+
+        sc_zb = await sup.proactive_engine.scan_and_act(home_state=hs_zb, now_ts=now_epoch, allow_llm_reasoning=False)
+        assert sc_zb["notifications_sent"] == 1
+        assert len(zalo_log) == 1
+        assert "Zigbee" in zalo_log[0]["title"]
+        assert "Android TV" not in zalo_log[0]["message"]
+        assert "Camera" not in zalo_log[0]["message"]
+    finally:
+        await mem.close()
+        await ha.close()
+
+
+@pytest.mark.asyncio
 async def test_p0_10_unknown_10_load_dependent_10_diagnostic_zero_zalo(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -143,6 +230,7 @@ async def test_p0_10_unknown_10_load_dependent_10_diagnostic_zero_zalo(
     sup, ha, mem, zalo_log = _make_sup(tmp_path, monkeypatch, "p0_noise.db")
     await mem.initialize()
     await sup.incident_manager.initialize()
+    await sup.incident_manager.update_config({"monitoring_mode": "full"})
     try:
         now_dt = datetime.datetime(2026, 12, 27, 14, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=7)))
         now_utc = now_dt.astimezone(datetime.timezone.utc)
@@ -277,6 +365,7 @@ async def test_p0_security_camera_door_grouping_100_scans_2_concurrent_scheduler
     sup, ha, mem, zalo_log = _make_sup(tmp_path, monkeypatch, db_name)
     await mem.initialize()
     await sup.incident_manager.initialize()
+    await sup.incident_manager.update_config({"monitoring_mode": "full"})
 
     base_dt = datetime.datetime(2026, 12, 27, 10, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=7)))
     base_utc = base_dt.astimezone(datetime.timezone.utc)
@@ -417,9 +506,10 @@ async def test_p0_zero_bypass_schema_v2_migration_exclusions_api_and_build_info(
     )
     await sup.incident_manager.initialize()
     try:
-        # 1) Verify schema v1 -> v2 auto-migration preserved user mutes AND tightened noisy defaults!
+        # 1) Verify schema v1 -> v3 auto-migration preserved user mutes, defaulted monitoring_mode='off', AND tightened noisy defaults!
         cfg = sup.incident_manager.config
         assert cfg["config_schema_version"] == MONITORING_CONFIG_SCHEMA_VERSION
+        assert cfg["monitoring_mode"] == "off"
         assert cfg["domain_severity"]["sensor"] == "informational"
         assert cfg["domain_severity"]["binary_sensor"] == "informational"
         assert cfg["domain_severity"]["switch"] == "informational"
@@ -536,15 +626,15 @@ async def test_p0_zero_bypass_schema_v2_migration_exclusions_api_and_build_info(
             assert rdel.status_code == 200
             assert all(r["pattern"] != "*custom_noisy_plug*" for r in rdel.json()["config"]["excluded_patterns"])
 
-        # 5) Verify Web UI exposes build badge, exclusion CRUD, and NotificationGateway decision log
+        # 5) Verify clean v3.2.0 Web UI: bloated monitoring cards removed, clean Settings Zigbee selector & build badge present
         html = (ADDON_ROOT / "src" / "house_manager" / "gui" / "web" / "index.html").read_text(encoding="utf-8")
+        for removed in ('id="monitoring-incidents-card"', 'id="monitoring-rules-card"', 'id="monitoring-decisions-card"'):
+            assert removed not in html, f"Bloated card should be removed: {removed}"
         for marker in (
-            'id="mon-build-badge"',
-            'id="mon-excl-pattern"',
-            'id="mon-excl-rules-list"',
-            'id="tbl-notification-decisions"',
-            "/monitoring/exclusions",
-            "deleteMonitoringExclusion",
+            'id="app-build-badge"',
+            'id="sel-monitoring-mode"',
+            'id="zigbee-mon-status"',
+            "/monitoring/config",
         ):
             assert marker in html, f"Missing UI marker: {marker}"
     finally:
@@ -626,6 +716,7 @@ const payloads = {
     energy_system: { pv_peak_w: 8680, battery_kwh: 16, max_discharge_w: 3000, inverter: 'Senergy' },
     energy_limits: { inverter_rated_power_w: 6000 },
     zalo_enabled: true,
+    monitoring_mode: 'off',
     butler_voice: { use_ai_generation: true, style: 'warm_family' },
     camera_labels: {},
     friendly_names: {},
@@ -784,10 +875,8 @@ vm.runInContext(scriptSrc, sandbox, { filename: 'index.html' });
 // Wait briefly for init() -> pollAll(true) promise microtasks to flush
 setTimeout(() => {
   const statusTxt = (domMap.get('sidebar-status-text') || {}).textContent;
-  const buildBadge = (domMap.get('mon-build-badge') || {}).textContent;
-  const openHtml = (domMap.get('tbl-open-incidents') || {}).innerHTML;
-  const decHtml = (domMap.get('tbl-notification-decisions') || {}).innerHTML;
-  const exclHtml = (domMap.get('mon-excl-rules-list') || {}).innerHTML;
+  const buildBadge = (domMap.get('app-build-badge') || {}).textContent;
+  const monSelVal = (domMap.get('sel-monitoring-mode') || {}).value;
   const apprHtml = (domMap.get('pending-approvals-list') || {}).innerHTML;
 
   if (consoleErrors.length > 0) {
@@ -802,11 +891,11 @@ setTimeout(() => {
     console.error('BAD BUILD BADGE:', buildBadge);
     process.exit(4);
   }
-  if (!openHtml.includes('camera.truoc_cong') || !decHtml.includes('BLOCKED') || !exclHtml.includes('*last_camera*') || !apprHtml.includes('appr_1')) {
-    console.error('RENDER INCOMPLETE:', { openHtml, decHtml, exclHtml, apprHtml });
+  if (monSelVal !== 'off' || !apprHtml.includes('appr_1')) {
+    console.error('RENDER INCOMPLETE:', { monSelVal, apprHtml });
     process.exit(5);
   }
-  process.stdout.write(`JS_RUNTIME_OK status="${statusTxt}" badge="${buildBadge}"\n`);
+  process.stdout.write(`JS_RUNTIME_OK status="${statusTxt}" badge="${buildBadge}" mode="${monSelVal}"\n`);
   process.exit(0);
 }, 150);
 """

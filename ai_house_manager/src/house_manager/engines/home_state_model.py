@@ -8,7 +8,7 @@ from typing import Any
 
 from house_manager.engines.incident_manager import match_exclusion_pattern
 
-# Entities that legitimately stay in 'unknown' / stateless mode and must NOT be flagged offline.
+# Entities/domains that legitimately stay 'unknown' or go 'unavailable' when powered off (e.g. Android TV, remotes, buttons).
 _STATELESS_OFFLINE_EXEMPT_DOMAINS: frozenset[str] = frozenset(
     {
         "input_button",
@@ -22,6 +22,12 @@ _STATELESS_OFFLINE_EXEMPT_DOMAINS: frozenset[str] = frozenset(
         "wake_word",
         "zone",
         "sun",
+        "media_player",
+        "remote",
+        "update",
+        "number",
+        "select",
+        "image",
     }
 )
 
@@ -1632,6 +1638,74 @@ class HomeStateModel:
                         }
                     )
 
+        # 6e. Zigbee-only availability tracking (strictly Zigbee devices: Z2M `*_availability` or ZHA/Z2M devices)
+        #     Deduplicated per physical Zigbee device; completely ignores Android TV, buttons, non-Zigbee sensors, unknown & stale!
+        zigbee_offline_by_dev: dict[str, dict[str, Any]] = {}
+        for eid, obj in sorted(states.items()):
+            domain = eid.split(".", 1)[0].lower()
+            eid_l = eid.lower()
+            if domain in _STATELESS_OFFLINE_EXEMPT_DOMAINS or _is_non_managed_diagnostic(obj):
+                continue
+            ov = entity_overrides.get(eid_l) or {}
+            if eid_l in muted_map or ov.get("muted"):
+                continue
+            meta = ent_meta.get(eid) or {}
+            if _is_entity_disabled(obj, meta):
+                continue
+            attrs = obj.get("attributes") or {}
+            st_val = str(obj.get("state") or "").strip().lower()
+            integ = str(meta.get("integration") or attrs.get("integration") or "").strip().lower()
+            is_z2m_avail = eid_l.endswith("_availability") and domain in ("binary_sensor", "sensor")
+            is_zigbee_integ = integ in ("zha", "mqtt", "zigbee2mqtt", "deconz") or ("linkquality" in attrs)
+
+            if is_z2m_avail:
+                # Zigbee2MQTT availability entity: 'off' / 'offline' / 'unavailable' means device offline; NEVER 'unknown'!
+                is_offline_zb = st_val in ("off", "offline", "unavailable")
+            elif is_zigbee_integ:
+                # Non-availability entity on a Zigbee integration: ONLY genuine 'unavailable' (NEVER 'unknown'!)
+                is_offline_zb = st_val == "unavailable"
+            else:
+                continue
+
+            if not is_offline_zb:
+                continue
+
+            lc_dt = _parse_iso_utc(obj.get("last_changed"))
+            if lc_dt is not None:
+                off_min = max(0.0, (now_utc - lc_dt).total_seconds() / 60.0)
+            elif eid in offline_seen:
+                off_min = max(0.0, (now_epoch - float(offline_seen[eid])) / 60.0)
+            else:
+                off_min = 0.0
+            if off_min < float(eff_offline_thresh):
+                continue
+
+            # Deduplicate per physical Zigbee device (by HA device_id or stripped base name)
+            dev_id = str(meta.get("device_id") or attrs.get("device_id") or "").strip()
+            obj_part = eid_l.split(".", 1)[-1]
+            base_slug = obj_part[: -len("_availability")] if obj_part.endswith("_availability") else obj_part.rsplit("_", 1)[0]
+            dev_key = f"device:{dev_id}" if dev_id else f"zigbee:{base_slug}"
+            raw_name = _display_name(eid)
+            clean_name = raw_name.replace(" Availability", "").replace(" availability", "").replace(" Tính khả dụng", "").strip() or raw_name
+            cur = zigbee_offline_by_dev.get(dev_key)
+            if cur is None or is_z2m_avail or off_min > cur["offline_minutes"]:
+                zigbee_offline_by_dev[dev_key] = {
+                    "device_key": dev_key,
+                    "entity_id": eid,
+                    "name": clean_name,
+                    "state": st_val,
+                    "state_class": "zigbee_offline",
+                    "severity": "warning",
+                    "sensor_profile": "zigbee_availability",
+                    "offline_minutes": int(round(off_min)),
+                    "integration": integ or "zigbee",
+                    "group_key": f"integration:{integ or 'zigbee'}",
+                    "group_label": f"Zigbee ({integ or 'zigbee2mqtt'})",
+                    "area": meta.get("area") or (entity_room[eid][1] if eid in entity_room else None),
+                    "verification_status": "verified",
+                }
+        zigbee_offline_entities = sorted(zigbee_offline_by_dev.values(), key=lambda x: x["name"].lower())
+
         # Honest health conclusion — NEVER claim "healthy" when stale check failed / not_run / partial / expired!
         if critical_offline or stale_entities:
             health_conclusion = "unhealthy"
@@ -1653,6 +1727,8 @@ class HomeStateModel:
             "nonexistent_entities": nonexistent_entities,
             "stale_count": len(stale_entities),
             "stale_entities": stale_entities,
+            "zigbee_offline_count": len(zigbee_offline_entities),
+            "zigbee_offline_entities": zigbee_offline_entities,
             "excluded_count": len(excluded_monitoring),
             "excluded_entities": excluded_monitoring,
             "stale_check_active": stale_check_status in ("ok", "partial"),

@@ -228,6 +228,7 @@ async def gui_meta(request: Request) -> dict[str, Any]:
         "autostart": autostart_on,
         "start_minimized": minimized_on,
         "zalo_enabled": sup.notifier.enabled if sup.notifier is not None else False,
+        "monitoring_mode": str((sup.incident_manager.config or {}).get("monitoring_mode") or "off"),
         "butler_voice": sup.voice_engine.get_status() if hasattr(sup, "voice_engine") else {},
         "camera_labels": dyn_cameras,
         "friendly_names": dyn_friendly,
@@ -764,6 +765,7 @@ class MonitoringEntityOverrideRequest(BaseModel):
 
 
 class MonitoringConfigUpdateRequest(BaseModel):
+    monitoring_mode: str | None = None
     default_cooldown_sec: int | None = None
     escalation_after_sec: int | None = None
     max_escalations: int | None = None
@@ -817,6 +819,8 @@ async def update_monitoring_config(body: MonitoringConfigUpdateRequest, request:
     sup = request.app.state.supervisor
     updates = body.model_dump(exclude_none=True)
     cfg = await sup.incident_manager.update_config(updates)
+    if str(cfg.get("monitoring_mode") or "off") == "off":
+        await sup.incident_manager.close_all_open_incidents_silently("Người dùng tắt giám sát thiết bị")
     return {"config": cfg, "overview": await sup.get_monitoring_overview()}
 
 

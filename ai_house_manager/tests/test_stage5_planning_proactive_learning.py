@@ -135,6 +135,7 @@ async def test_proactive_direct_zalo_when_llm_offline_planning_and_learning_anti
 
     monkeypatch.setattr(brain, "_call_provider", _dead_llm)
     sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw, mem, notifier=notifier)  # type: ignore[arg-type]
+    await sup.incident_manager.update_config({"monitoring_mode": "full"})
     sup._last_ha_sync_ok = True
     sup.set_mode("AUTO")
 

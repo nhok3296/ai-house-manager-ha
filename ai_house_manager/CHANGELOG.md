@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.2.0 — Dọn sạch giao diện Giám sát & Chuyển sang Tắt mặc định / Chỉ Zigbee
+- **Gỡ bỏ hoàn toàn 5 bảng "Giám sát Thiết bị & Sự cố Đang mở"** cồng kềnh khỏi tab **Lịch sử** (không còn 50 dòng Info/Excluded/Rules làm rối mắt, và ngừng gọi `/monitoring/overview` mỗi 5 giây trong `pollAll()` giúp giao diện mượt và nhẹ hơn).
+- **Mặc định TẮT giám sát thiết bị (`monitoring_mode: "off"`, tự động migrate schema v3 & đóng âm thầm toàn bộ sự cố cũ)**:
+  - Không còn quét/báo lỗi các cảm biến phụ, nút bấm, Android TV (`media_player`, `remote`), `unknown`, `stale`...
+  - Các tiện ích thông minh sinh hoạt (tủ lạnh, mưa, khóa cửa đêm, điều hòa phòng trống, pin xả nhanh, AI Vision camera, rèm, robot, chat AI) vẫn hoạt động đầy đủ 100%.
+- **Thêm 1 tùy chọn duy nhất, gọn nhẹ trong tab Cài đặt**: **Tắt hẳn (Mặc định)** hoặc **Chỉ kiểm tra tính khả dụng Zigbee (`zigbee_only`)** — khi bật chỉ kiểm tra đúng thiết bị Zigbee ngoại tuyến (theo cột *Tính khả dụng* `*_availability` hoặc thiết bị ZHA/Z2M thật sự ngoại tuyến, gộp theo từng thiết bị vật lý, bỏ qua hoàn toàn Android TV, nút bấm, cảm biến phụ & `unknown`).
+
 ## 3.1.2 — Hotfix Web UI (Sửa lỗi ReferenceError `escHtml` làm thanh trạng thái kẹt "Đang kết nối lại...")
 - **Sửa triệt để lỗi runtime JavaScript `ReferenceError: escHtml is not defined`** trong `gui/web/index.html` ở `renderMonitoringOverview()`, `renderExcludedEntities()` và `renderPendingApprovals()` (thay bằng hàm `esc()` chuẩn của trang và giữ alias `escHtml = esc`).
 - **Cô lập lỗi hiển thị từng bảng phụ trong `pollAll()`** (`renderUtilities`, `renderPendingApprovals`, `renderMonitoringOverview`) để lỗi ở bảng phụ không bao giờ làm kẹt trạng thái kết nối của toàn dashboard.

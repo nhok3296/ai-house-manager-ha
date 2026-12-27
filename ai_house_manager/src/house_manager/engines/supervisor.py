@@ -676,6 +676,8 @@ class Supervisor:
             "open_counts": {**by_sev, "total": len(open_inc)},
             "offline_entities": dh.get("offline_entities") or [],
             "stale_entities": dh.get("stale_entities") or [],
+            "zigbee_offline_entities": dh.get("zigbee_offline_entities") or [],
+            "zigbee_offline_count": int(dh.get("zigbee_offline_count") or 0),
             "unknown_entities": dh.get("unknown_entities") or [],
             "nonexistent_entities": dh.get("nonexistent_entities") or [],
             "excluded_entities": (dh.get("excluded_entities") or [])[:200],

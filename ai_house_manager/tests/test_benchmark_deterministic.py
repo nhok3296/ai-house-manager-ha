@@ -210,7 +210,7 @@ async def test_deterministic_benchmark_12_edge_scenarios(tmp_path: Path, monkeyp
         assert hs2["device_health"]["telemetry_health_conclusion"] == "unhealthy"
         assert hs2["energy"]["prediction"]["reliable"] is False
         # ProactiveEngine must NOT emit rapid_drain on stale SOC/battery power!
-        incs2 = sup2.proactive_engine.detect_anomalies(hs2)
+        incs2 = sup2.proactive_engine.detect_anomalies(hs2, monitoring_mode="full")
         assert not any(i.topic_key == "proactive_battery_rapid_drain" for i in incs2)
         assert any(i.topic_key == "proactive_telemetry_stale" for i in incs2)
         # PlanningEngine must refuse to propose load shedding on stale telemetry
@@ -356,7 +356,7 @@ async def test_deterministic_benchmark_12_edge_scenarios(tmp_path: Path, monkeyp
     await mem8.initialize()
     try:
         hs8 = HomeStateModel.build(sup8.context_engine.get_all_states(), sup8.config.house_profile, now_dt=night_dt)
-        incs8 = sup8.proactive_engine.detect_anomalies(hs8)
+        incs8 = sup8.proactive_engine.detect_anomalies(hs8, monitoring_mode="full")
         topics8 = [i.topic_key for i in incs8]
         assert "proactive_lock_unlocked" in topics8
         assert "proactive_critical_offline" in topics8

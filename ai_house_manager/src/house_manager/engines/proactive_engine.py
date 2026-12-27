@@ -63,8 +63,18 @@ class ProactiveEngine:
         self._last_emitted: dict[tuple[str, str], float] = {}
         self._last_scan_result: dict[str, Any] = {"ts": 0.0, "incidents": []}
 
-    def detect_anomalies(self, home_state: dict[str, Any]) -> list[ProactiveIncident]:
-        """Pure 0-LLM Python detection across 6 anomaly classes."""
+    def _effective_monitoring_mode(self) -> str:
+        inc_mgr = getattr(self._sup, "incident_manager", None)
+        if inc_mgr is None:
+            return "off"
+        return str((inc_mgr.config or {}).get("monitoring_mode") or "off").strip().lower()
+
+    def detect_anomalies(self, home_state: dict[str, Any], *, monitoring_mode: str | None = None) -> list[ProactiveIncident]:
+        """Pure 0-LLM Python detection across household anomalies & optional device monitoring.
+
+        Device monitoring defaults to `off` (zero unsolicited offline/stale/unknown alerts).
+        Optional `zigbee_only` checks strictly physical Zigbee device availability (`*_availability` or ZHA/Z2M).
+        """
         incidents: list[ProactiveIncident] = []
         anom = home_state.get("anomalies") or {}
         en = home_state.get("energy") or {}
@@ -72,6 +82,7 @@ class ProactiveEngine:
         pres = home_state.get("presence") or {}
         dc = home_state.get("device_counts") or {}
         local_hour = int(home_state.get("local_hour", 12))
+        mon_mode = (monitoring_mode or self._effective_monitoring_mode()).strip().lower()
 
         # 1. AC running long in confirmed empty room
         for ac in anom.get("ac_in_empty_rooms") or []:
@@ -180,161 +191,220 @@ class ProactiveEngine:
                 )
             )
 
-        # 4. Offline devices (grouped by integration when >= 2 share the same integration) & verified stale telemetry
-        #    NOTE: `unknown`, `never_had_data`, `diagnostic`, and pattern-excluded entities NEVER trigger Zalo alerts!
-        offline_by_group: dict[str, list[dict[str, Any]]] = {}
-        for off in dh.get("offline_entities") or []:
-            gk = str(off.get("group_key") or f"entity:{off['entity_id']}")
-            offline_by_group.setdefault(gk, []).append(off)
-
-        for gk, items in offline_by_group.items():
-            # Filter out pattern-excluded entities from escalating an integration outage
-            non_excluded = [x for x in items if not (x.get("excluded_from_zalo") and x.get("exclusion_reason") and "không trọng yếu" not in str(x.get("exclusion_reason")))]
-            actionable_items = [x for x in items if str(x.get("severity") or "informational").lower() in ("critical", "warning")]
-            is_real_integration_group = gk.startswith(("integration:", "config_entry:", "device:"))
-
-            if len(non_excluded) >= 2 and not gk.startswith("entity:") and (actionable_items or is_real_integration_group):
-                group_items = non_excluded
-                top_sev = max(
-                    (str(x.get("severity") or "informational").lower() for x in group_items),
-                    key=lambda s: SEVERITY_RANK.get(s, 1),
-                )
-                # Real integration-wide outage with >= 2 non-excluded unavailable entities is at least `warning`
-                if top_sev == "informational" and is_real_integration_group:
-                    top_sev = "warning"
-                names = [str(x.get("name") or x["entity_id"]) for x in group_items]
-                glabel = str(group_items[0].get("group_label") or gk)
-                max_min = max(int(x.get("offline_minutes") or 0) for x in group_items)
-                preview = ", ".join(names[:5]) + (f" (+{len(names) - 5} entity khác)" if len(names) > 5 else "")
+        # 4. Device monitoring (STRICTLY governed by `monitoring_mode`: off | zigbee_only | full)
+        #    - `off` (default): ZERO device offline / stale / unknown alerts!
+        #    - `zigbee_only`: ONLY physical Zigbee devices showing offline availability (ignores Android TV, buttons, non-Zigbee, unknown, stale).
+        #    - `full`: opt-in full device monitoring with IncidentManager + NotificationGateway.
+        if mon_mode == "zigbee_only":
+            zb_items = list(dh.get("zigbee_offline_entities") or [])
+            if len(zb_items) >= 2:
+                names = [str(x.get("name") or x["entity_id"]) for x in zb_items]
+                max_min = max(int(x.get("offline_minutes") or 0) for x in zb_items)
+                preview = ", ".join(names[:6]) + (f" (+{len(names) - 6} thiết bị khác)" if len(names) > 6 else "")
                 incidents.append(
                     ProactiveIncident(
                         topic_key="proactive_integration_offline",
-                        entity_id=gk,
-                        severity=top_sev,
-                        score=94 if top_sev == "critical" else 76,
-                        title=f"⚠️ {glabel} mất kết nối ({len(group_items)} thiết bị)",
+                        entity_id="zigbee:network",
+                        severity="warning",
+                        score=78,
+                        title=f"📶 {len(zb_items)} thiết bị Zigbee ngoại tuyến",
                         summary=(
-                            f"Phát hiện {len(group_items)} entity cùng thuộc {glabel} đồng loạt 'unavailable' "
-                            f"(lâu nhất {max_min} phút): {preview} — vui lòng kiểm tra integration trên Home Assistant."
+                            f"Phát hiện {len(zb_items)} thiết bị Zigbee đang ngoại tuyến "
+                            f"(lâu nhất {max_min} phút): {preview} — vui lòng kiểm tra mạng Zigbee."
                         ),
                         needs_reasoning=False,
-                        direct_zalo_alert=(top_sev in ("critical", "warning")),
+                        direct_zalo_alert=True,
                         metadata={
-                            "group_key": gk,
-                            "group_label": glabel,
+                            "group_key": "integration:zigbee",
+                            "group_label": "Mạng Zigbee",
                             "incident_type": "integration_disconnected",
-                            "sensor_profile": "integration",
-                            "verification_status": "integration_outage",
-                            "entity_ids": [x["entity_id"] for x in group_items],
+                            "sensor_profile": "zigbee_availability",
+                            "verification_status": "verified",
+                            "entity_ids": [x["entity_id"] for x in zb_items],
                             "entity_names": names,
                             "offline_minutes": max_min,
                         },
                     )
                 )
-            else:
-                for off in actionable_items:
-                    eid = off["entity_id"]
-                    sev = str(off.get("severity") or "informational").lower()
-                    if sev == "informational" or off.get("excluded_from_zalo"):
-                        continue
-                    is_crit = sev == "critical"
-                    incidents.append(
-                        ProactiveIncident(
-                            topic_key="proactive_critical_offline" if is_crit else "proactive_device_offline",
-                            entity_id=eid,
-                            severity=sev,
-                            score=92 if is_crit else 72,
-                            title="⚠️ Thiết bị trọng yếu mất kết nối" if is_crit else "⚠️ Thiết bị mất kết nối",
-                            summary=(
-                                f"{off.get('name')} ({eid}) đang ở trạng thái 'unavailable' "
-                                f"đã {off.get('offline_minutes')} phút — vui lòng kiểm tra kết nối trên Home Assistant."
-                            ),
-                            needs_reasoning=False,
-                            direct_zalo_alert=(sev in ("critical", "warning")),
-                            metadata={
-                                **dict(off),
-                                "incident_type": "unavailable",
-                                "sensor_profile": str(off.get("sensor_profile") or "general"),
-                                "group_key": gk,
-                                "verification_status": off.get("verification_status") or "verified",
-                                "entity_ids": [eid],
-                                "entity_names": [str(off.get("name") or eid)],
-                            },
-                        )
-                    )
-
-        # Group stale telemetry by integration/area when >= 2 share the same group
-        stale_by_group: dict[str, list[dict[str, Any]]] = {}
-        for st in dh.get("stale_entities") or []:
-            sev = str(st.get("severity") or "warning").lower()
-            if sev == "informational":
-                continue
-            gk = str(st.get("group_key") or f"entity:{st['entity_id']}")
-            stale_by_group.setdefault(gk, []).append(st)
-
-        for gk, items in stale_by_group.items():
-            top_sev = max((str(x.get("severity") or "warning").lower() for x in items), key=lambda s: SEVERITY_RANK.get(s, 1))
-            if len(items) >= 2 and not gk.startswith("entity:"):
-                names = [str(x.get("name") or x["entity_id"]) for x in items]
-                glabel = str(items[0].get("group_label") or gk)
-                max_stale = max(int(x.get("stale_minutes") or 0) for x in items)
-                preview = ", ".join(names[:5]) + (f" (+{len(names) - 5} cảm biến khác)" if len(names) > 5 else "")
+            elif len(zb_items) == 1:
+                zb = zb_items[0]
+                eid = zb["entity_id"]
                 incidents.append(
                     ProactiveIncident(
-                        topic_key="proactive_telemetry_stale",
-                        entity_id=gk,
-                        severity=top_sev,
-                        score=72 if top_sev == "warning" else 88,
-                        title=f"📡 {glabel}: {len(items)} cảm biến đứng số telemetry",
+                        topic_key="proactive_device_offline",
+                        entity_id=eid,
+                        severity="warning",
+                        score=72,
+                        title="📶 Thiết bị Zigbee ngoại tuyến",
                         summary=(
-                            f"{len(items)} cảm biến định kỳ thuộc {glabel} chưa cập nhật dữ liệu mới "
-                            f"(lâu nhất {max_stale} phút): {preview}."
+                            f"{zb.get('name')} ({eid}) đang ở trạng thái ngoại tuyến "
+                            f"đã {zb.get('offline_minutes')} phút — vui lòng kiểm tra pin hoặc sóng Zigbee."
                         ),
                         needs_reasoning=False,
-                        direct_zalo_alert=(top_sev in ("critical", "warning")),
+                        direct_zalo_alert=True,
                         metadata={
-                            "group_key": gk,
-                            "group_label": glabel,
-                            "incident_type": "stale_telemetry",
-                            "sensor_profile": str(items[0].get("sensor_profile") or "periodic_telemetry"),
-                            "explicit_stale_override": any(bool(x.get("explicit_stale_override")) for x in items),
+                            **dict(zb),
+                            "incident_type": "unavailable",
+                            "sensor_profile": "zigbee_availability",
+                            "group_key": zb.get("group_key") or "integration:zigbee",
                             "verification_status": "verified",
-                            "entity_ids": [x["entity_id"] for x in items],
-                            "entity_names": names,
-                            "stale_minutes": max_stale,
+                            "entity_ids": [eid],
+                            "entity_names": [str(zb.get("name") or eid)],
                         },
                     )
                 )
-            else:
-                for st in items:
-                    eid = st["entity_id"]
-                    sev = str(st.get("severity") or "warning").lower()
+
+        if mon_mode == "full":
+            offline_by_group: dict[str, list[dict[str, Any]]] = {}
+            for off in dh.get("offline_entities") or []:
+                gk = str(off.get("group_key") or f"entity:{off['entity_id']}")
+                offline_by_group.setdefault(gk, []).append(off)
+
+            for gk, items in offline_by_group.items():
+                non_excluded = [x for x in items if not (x.get("excluded_from_zalo") and x.get("exclusion_reason") and "không trọng yếu" not in str(x.get("exclusion_reason")))]
+                actionable_items = [x for x in items if str(x.get("severity") or "informational").lower() in ("critical", "warning")]
+                is_real_integration_group = gk.startswith(("integration:", "config_entry:", "device:"))
+
+                if len(non_excluded) >= 2 and not gk.startswith("entity:") and (actionable_items or is_real_integration_group):
+                    group_items = non_excluded
+                    top_sev = max(
+                        (str(x.get("severity") or "informational").lower() for x in group_items),
+                        key=lambda s: SEVERITY_RANK.get(s, 1),
+                    )
+                    if top_sev == "informational" and is_real_integration_group:
+                        top_sev = "warning"
+                    names = [str(x.get("name") or x["entity_id"]) for x in group_items]
+                    glabel = str(group_items[0].get("group_label") or gk)
+                    max_min = max(int(x.get("offline_minutes") or 0) for x in group_items)
+                    preview = ", ".join(names[:5]) + (f" (+{len(names) - 5} entity khác)" if len(names) > 5 else "")
                     incidents.append(
                         ProactiveIncident(
-                            topic_key="proactive_telemetry_stale",
-                            entity_id=eid,
-                            severity=sev,
-                            score=70 if sev == "warning" else 86,
-                            title="📡 Cảm biến telemetry không cập nhật",
+                            topic_key="proactive_integration_offline",
+                            entity_id=gk,
+                            severity=top_sev,
+                            score=94 if top_sev == "critical" else 76,
+                            title=f"⚠️ {glabel} mất kết nối ({len(group_items)} thiết bị)",
                             summary=(
-                                f"{st.get('name')} ({st.get('sensor_profile') or st.get('sensor_group')}) "
-                                f"chưa cập nhật số liệu mới đã {st.get('stale_minutes')} phút "
-                                f"(ngưỡng {st.get('threshold_minutes')} phút)."
+                                f"Phát hiện {len(group_items)} entity cùng thuộc {glabel} đồng loạt 'unavailable' "
+                                f"(lâu nhất {max_min} phút): {preview} — vui lòng kiểm tra integration trên Home Assistant."
                             ),
                             needs_reasoning=False,
-                            direct_zalo_alert=(sev in ("critical", "warning")),
+                            direct_zalo_alert=(top_sev in ("critical", "warning")),
                             metadata={
-                                **dict(st),
-                                "incident_type": "stale_telemetry",
-                                "sensor_profile": str(st.get("sensor_profile") or "periodic_telemetry"),
-                                "explicit_stale_override": bool(st.get("explicit_stale_override")),
                                 "group_key": gk,
-                                "verification_status": "verified",
-                                "entity_ids": [eid],
-                                "entity_names": [str(st.get("name") or eid)],
+                                "group_label": glabel,
+                                "incident_type": "integration_disconnected",
+                                "sensor_profile": "integration",
+                                "verification_status": "integration_outage",
+                                "entity_ids": [x["entity_id"] for x in group_items],
+                                "entity_names": names,
+                                "offline_minutes": max_min,
                             },
                         )
                     )
+                else:
+                    for off in actionable_items:
+                        eid = off["entity_id"]
+                        sev = str(off.get("severity") or "informational").lower()
+                        if sev == "informational" or off.get("excluded_from_zalo"):
+                            continue
+                        is_crit = sev == "critical"
+                        incidents.append(
+                            ProactiveIncident(
+                                topic_key="proactive_critical_offline" if is_crit else "proactive_device_offline",
+                                entity_id=eid,
+                                severity=sev,
+                                score=92 if is_crit else 72,
+                                title="⚠️ Thiết bị trọng yếu mất kết nối" if is_crit else "⚠️ Thiết bị mất kết nối",
+                                summary=(
+                                    f"{off.get('name')} ({eid}) đang ở trạng thái 'unavailable' "
+                                    f"đã {off.get('offline_minutes')} phút — vui lòng kiểm tra kết nối trên Home Assistant."
+                                ),
+                                needs_reasoning=False,
+                                direct_zalo_alert=(sev in ("critical", "warning")),
+                                metadata={
+                                    **dict(off),
+                                    "incident_type": "unavailable",
+                                    "sensor_profile": str(off.get("sensor_profile") or "general"),
+                                    "group_key": gk,
+                                    "verification_status": off.get("verification_status") or "verified",
+                                    "entity_ids": [eid],
+                                    "entity_names": [str(off.get("name") or eid)],
+                                },
+                            )
+                        )
+
+            stale_by_group: dict[str, list[dict[str, Any]]] = {}
+            for st in dh.get("stale_entities") or []:
+                sev = str(st.get("severity") or "warning").lower()
+                if sev == "informational":
+                    continue
+                gk = str(st.get("group_key") or f"entity:{st['entity_id']}")
+                stale_by_group.setdefault(gk, []).append(st)
+
+            for gk, items in stale_by_group.items():
+                top_sev = max((str(x.get("severity") or "warning").lower() for x in items), key=lambda s: SEVERITY_RANK.get(s, 1))
+                if len(items) >= 2 and not gk.startswith("entity:"):
+                    names = [str(x.get("name") or x["entity_id"]) for x in items]
+                    glabel = str(items[0].get("group_label") or gk)
+                    max_stale = max(int(x.get("stale_minutes") or 0) for x in items)
+                    preview = ", ".join(names[:5]) + (f" (+{len(names) - 5} cảm biến khác)" if len(names) > 5 else "")
+                    incidents.append(
+                        ProactiveIncident(
+                            topic_key="proactive_telemetry_stale",
+                            entity_id=gk,
+                            severity=top_sev,
+                            score=72 if top_sev == "warning" else 88,
+                            title=f"📡 {glabel}: {len(items)} cảm biến đứng số telemetry",
+                            summary=(
+                                f"{len(items)} cảm biến định kỳ thuộc {glabel} chưa cập nhật dữ liệu mới "
+                                f"(lâu nhất {max_stale} phút): {preview}."
+                            ),
+                            needs_reasoning=False,
+                            direct_zalo_alert=(top_sev in ("critical", "warning")),
+                            metadata={
+                                "group_key": gk,
+                                "group_label": glabel,
+                                "incident_type": "stale_telemetry",
+                                "sensor_profile": str(items[0].get("sensor_profile") or "periodic_telemetry"),
+                                "explicit_stale_override": any(bool(x.get("explicit_stale_override")) for x in items),
+                                "verification_status": "verified",
+                                "entity_ids": [x["entity_id"] for x in items],
+                                "entity_names": names,
+                                "stale_minutes": max_stale,
+                            },
+                        )
+                    )
+                else:
+                    for st in items:
+                        eid = st["entity_id"]
+                        sev = str(st.get("severity") or "warning").lower()
+                        incidents.append(
+                            ProactiveIncident(
+                                topic_key="proactive_telemetry_stale",
+                                entity_id=eid,
+                                severity=sev,
+                                score=70 if sev == "warning" else 86,
+                                title="📡 Cảm biến telemetry không cập nhật",
+                                summary=(
+                                    f"{st.get('name')} ({st.get('sensor_profile') or st.get('sensor_group')}) "
+                                    f"chưa cập nhật số liệu mới đã {st.get('stale_minutes')} phút "
+                                    f"(ngưỡng {st.get('threshold_minutes')} phút)."
+                                ),
+                                needs_reasoning=False,
+                                direct_zalo_alert=(sev in ("critical", "warning")),
+                                metadata={
+                                    **dict(st),
+                                    "incident_type": "stale_telemetry",
+                                    "sensor_profile": str(st.get("sensor_profile") or "periodic_telemetry"),
+                                    "explicit_stale_override": bool(st.get("explicit_stale_override")),
+                                    "group_key": gk,
+                                    "verification_status": "verified",
+                                    "entity_ids": [eid],
+                                    "entity_names": [str(st.get("name") or eid)],
+                                },
+                            )
+                        )
 
         # 5. AC ineffective cooling (especially with open door/window in same room!)
         for item in anom.get("ac_ineffective_cooling") or []:
@@ -550,8 +620,9 @@ class ProactiveEngine:
             active_incidents_map[fault.fingerprint] = inc
             faults_for_mgr.append(fault)
 
-        # Also track informational unknown/never_had_data in SQLite/UI without notifying Zalo
-        faults_for_mgr.extend(self._build_informational_health_faults(hs))
+        # Track informational unknown/never_had_data ONLY when monitoring_mode == "full"
+        if self._effective_monitoring_mode() == "full":
+            faults_for_mgr.extend(self._build_informational_health_faults(hs))
 
         reconcile_res: dict[str, Any] = {"opened": [], "escalated": [], "resolved": [], "suppressed": [], "notifications_sent": 0}
         if inc_mgr is None:

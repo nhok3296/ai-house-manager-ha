@@ -1970,221 +1970,8 @@
           </div>
         </section>
 
-        <!-- VIEW 4: AUDIT TRAIL & MONITORING INCIDENTS -->
+        <!-- VIEW 4: AUDIT TRAIL -->
         <section class="view-panel" id="view-audit">
-          <div class="card" id="monitoring-incidents-card">
-            <div class="card-head">
-              <span class="card-label">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-                Giám sát Thiết bị &amp; Sự cố Đang mở
-              </span>
-              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                <span class="badge badge-muted mono" id="mon-build-badge">v--</span>
-                <span class="badge badge-red" id="mon-cnt-crit">0 Critical</span>
-                <span class="badge badge-amber" id="mon-cnt-warn">0 Warning</span>
-                <span class="badge badge-muted" id="mon-cnt-info">0 Info</span>
-                <span class="badge badge-sky" id="mon-telemetry-badge">Telemetry: --</span>
-                <button class="btn btn-sm btn-primary" id="btn-mon-scan" style="min-height:36px;">Quét ngay</button>
-              </div>
-            </div>
-            <div class="table-wrap">
-              <table class="audit-table">
-                <thead>
-                  <tr><th>Mức độ</th><th>Loại &amp; Xác minh</th><th>Thời lượng</th><th>Thiết bị / Chi tiết sự cố</th><th>Thao tác</th></tr>
-                </thead>
-                <tbody id="tbl-open-incidents"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="card" id="monitoring-rules-card">
-            <div class="card-head">
-              <span class="card-label">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
-                Cấu hình Giám sát theo Entity, Domain &amp; Ngưỡng Stale
-              </span>
-              <span class="badge badge-muted" id="mon-cooldown-badge">Cooldown: 6 giờ</span>
-            </div>
-
-            <div class="setup-form-grid" style="margin-bottom:10px;">
-              <div>
-                <label for="mon-cfg-cooldown-h" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Cooldown &amp; Escalation mặc định (giờ)</label>
-                <input id="mon-cfg-cooldown-h" type="number" min="1" max="72" step="1" class="select mono" style="width:100%;" value="6"/>
-              </div>
-              <div>
-                <label for="mon-cfg-periodic-m" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Ngưỡng stale Telemetry định kỳ (phút)</label>
-                <input id="mon-cfg-periodic-m" type="number" min="5" max="720" step="5" class="select mono" style="width:100%;" value="15"/>
-              </div>
-              <div>
-                <label for="mon-cfg-env-m" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Ngưỡng stale Cảm biến môi trường (phút)</label>
-                <input id="mon-cfg-env-m" type="number" min="15" max="1440" step="15" class="select mono" style="width:100%;" value="120"/>
-              </div>
-              <div>
-                <label for="mon-cfg-dom-sensor" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Mức độ mặc định domain sensor</label>
-                <select id="mon-cfg-dom-sensor" class="select" style="width:100%;">
-                  <option value="informational">Informational (Chỉ ghi nhận)</option>
-                  <option value="warning">Warning (Cảnh báo)</option>
-                  <option value="critical">Critical (Nghiêm trọng)</option>
-                </select>
-              </div>
-              <div>
-                <label for="mon-cfg-dom-lock" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Mức độ mặc định domain lock (an ninh)</label>
-                <select id="mon-cfg-dom-lock" class="select" style="width:100%;">
-                  <option value="critical">Critical (Nghiêm trọng)</option>
-                  <option value="warning">Warning (Cảnh báo)</option>
-                  <option value="informational">Informational (Chỉ ghi nhận)</option>
-                </select>
-              </div>
-              <div style="display:flex; align-items:flex-end;">
-                <button class="btn btn-sm btn-primary" id="btn-mon-save-global" style="width:100%; min-height:40px;">Lưu cấu hình chung</button>
-              </div>
-            </div>
-
-            <div style="border-top:1px solid var(--border-subtle); padding-top:12px; margin-top:8px;">
-              <div style="font-size:12.5px; font-weight:600; color:var(--text-primary); margin-bottom:8px;">Tùy chỉnh riêng từng Entity (Tắt giám sát / Đổi ngưỡng stale / Đổi mức độ)</div>
-              <div class="setup-form-grid">
-                <div>
-                  <label for="mon-ent-id" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Entity ID</label>
-                  <input id="mon-ent-id" class="select mono" style="width:100%;" placeholder="VD: sensor.inverter_pv_total_power"/>
-                </div>
-                <div>
-                  <label for="mon-ent-sev" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Mức độ quan trọng</label>
-                  <select id="mon-ent-sev" class="select" style="width:100%;">
-                    <option value="">Mặc định theo loại</option>
-                    <option value="critical">Critical (Nghiêm trọng)</option>
-                    <option value="warning">Warning (Cảnh báo)</option>
-                    <option value="informational">Informational (Chỉ ghi nhận)</option>
-                  </select>
-                </div>
-                <div>
-                  <label for="mon-ent-prof" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Hồ sơ Telemetry</label>
-                  <select id="mon-ent-prof" class="select" style="width:100%;">
-                    <option value="">Tự động phân loại</option>
-                    <option value="periodic_telemetry">Định kỳ (periodic_telemetry)</option>
-                    <option value="environment">Môi trường (environment)</option>
-                    <option value="load_dependent">Phụ thuộc tải (load_dependent)</option>
-                    <option value="event_driven">Theo sự kiện (event_driven)</option>
-                  </select>
-                </div>
-                <div>
-                  <label for="mon-ent-stale" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Ngưỡng stale riêng (phút, 0 = tắt)</label>
-                  <input id="mon-ent-stale" type="number" min="0" max="2880" class="select mono" style="width:100%;" placeholder="Để trống = theo hồ sơ"/>
-                </div>
-                <div>
-                  <label for="mon-ent-reason" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Lý do tắt giám sát (nếu tắt)</label>
-                  <input id="mon-ent-reason" class="select" style="width:100%;" placeholder="VD: Cảm biến phụ không sử dụng"/>
-                </div>
-                <div style="display:flex; align-items:flex-end; gap:8px; flex-wrap:wrap;">
-                  <label style="display:flex; align-items:center; gap:6px; font-size:12.5px; cursor:pointer; min-height:40px;">
-                    <input type="checkbox" id="mon-ent-muted"/> Tắt giám sát
-                  </label>
-                  <button class="btn btn-sm btn-sky" id="btn-mon-save-entity" style="flex:1; min-height:40px;">Lưu quy tắc Entity</button>
-                </div>
-              </div>
-              <div id="mon-overrides-list" class="dev-pills" style="margin-top:10px;"></div>
-            </div>
-
-            <div style="border-top:1px solid var(--border-subtle); padding-top:12px; margin-top:12px;">
-              <div style="font-size:12.5px; font-weight:600; color:var(--text-primary); margin-bottom:8px;">Quy tắc Loại trừ Mặc định (Không gửi Zalo theo mẫu Glob)</div>
-              <div class="setup-form-grid">
-                <div>
-                  <label for="mon-excl-pattern" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Mẫu Glob (VD: *last_camera*, sensor.ct_*_power)</label>
-                  <input id="mon-excl-pattern" class="select mono" style="width:100%;" placeholder="VD: *object_classification*"/>
-                </div>
-                <div>
-                  <label for="mon-excl-match" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Khớp theo</label>
-                  <select id="mon-excl-match" class="select" style="width:100%;">
-                    <option value="both">Entity ID &amp; Tên hiển thị</option>
-                    <option value="entity_id">Chỉ Entity ID</option>
-                    <option value="name">Chỉ Tên hiển thị</option>
-                  </select>
-                </div>
-                <div>
-                  <label for="mon-excl-scope" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Phạm vi áp dụng</label>
-                  <select id="mon-excl-scope" class="select" style="width:100%;">
-                    <option value="no_zalo">Không gửi Zalo (hiển thị dashboard)</option>
-                    <option value="non_core_only">Chỉ áp cho sensor phụ (trừ inverter/an ninh)</option>
-                    <option value="exclude_all">Loại trừ hoàn toàn</option>
-                  </select>
-                </div>
-                <div>
-                  <label for="mon-excl-reason" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Lý do</label>
-                  <input id="mon-excl-reason" class="select" style="width:100%;" placeholder="VD: Cảm biến phụ không gửi Zalo"/>
-                </div>
-                <div style="display:flex; align-items:flex-end;">
-                  <button class="btn btn-sm btn-primary" id="btn-mon-add-excl" style="width:100%; min-height:40px;">Thêm quy tắc loại trừ</button>
-                </div>
-              </div>
-              <div id="mon-excl-rules-list" class="dev-pills" style="margin-top:10px;"></div>
-            </div>
-          </div>
-
-          <div class="card" id="monitoring-history-card">
-            <div class="card-head">
-              <span class="card-label">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
-                Lịch sử Phục hồi Sự cố
-              </span>
-              <span class="badge badge-muted" id="mon-rec-count">0 mục</span>
-            </div>
-            <div class="table-wrap">
-              <table class="audit-table">
-                <thead>
-                  <tr><th>Bắt đầu</th><th>Phục hồi</th><th>Thời gian lỗi</th><th>Mức độ</th><th>Thiết bị / Sự cố</th><th>Thông báo</th></tr>
-                </thead>
-                <tbody id="tbl-recovery-history"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="card" id="monitoring-excluded-card">
-            <div class="card-head">
-              <span class="card-label">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
-                Entity Bị Loại khỏi Giám sát &amp; Lý do
-              </span>
-              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                <select id="sel-mon-excl-cat" class="select" style="padding:4px 8px; font-size:12px;">
-                  <option value="all">Tất cả lý do</option>
-                  <option value="pattern_excluded">Quy tắc loại trừ mặc định</option>
-                  <option value="muted">Người dùng tắt giám sát</option>
-                  <option value="disabled">Disabled trên HA</option>
-                  <option value="load_dependent">Phụ thuộc tải (load_dependent)</option>
-                  <option value="event_driven">Theo sự kiện (event_driven)</option>
-                  <option value="diagnostic_or_config">Chẩn đoán / Cấu hình</option>
-                  <option value="stateless_domain">Domain stateless</option>
-                </select>
-                <span class="badge badge-muted" id="mon-excl-count">0 entity</span>
-              </div>
-            </div>
-            <div class="table-wrap">
-              <table class="audit-table">
-                <thead>
-                  <tr><th>Entity ID</th><th>Tên hiển thị</th><th>Nhóm loại trừ</th><th>Lý do</th><th>Thao tác</th></tr>
-                </thead>
-                <tbody id="tbl-excluded-entities"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="card" id="monitoring-decisions-card">
-            <div class="card-head">
-              <span class="card-label">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
-                Nhật ký Quyết định Cảnh báo (NotificationGateway)
-              </span>
-              <span class="badge badge-muted" id="mon-dec-count">0 bản ghi</span>
-            </div>
-            <div class="table-wrap">
-              <table class="audit-table">
-                <thead>
-                  <tr><th>Thời gian</th><th>Quyết định</th><th>Entity / Incident</th><th>Phân loại &amp; Hồ sơ</th><th>Lý do &amp; Phiên bản</th></tr>
-                </thead>
-                <tbody id="tbl-notification-decisions"></tbody>
-              </table>
-            </div>
-          </div>
-
           <div class="card">
             <div class="card-head">
               <span class="card-label">
@@ -2329,6 +2116,7 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
                 Cài đặt Hệ thống &amp; Thông báo
               </span>
+              <span class="badge badge-muted mono" id="app-build-badge">v--</span>
             </div>
             <div class="toggle-row">
               <div>
@@ -2350,6 +2138,17 @@
                 <div class="toggle-desc">Quản gia nhắn tiếng Việt tự nhiên mỗi khi điều chỉnh thiết bị hoặc phát hiện cảnh báo an ninh</div>
               </div>
               <label class="switch"><input type="checkbox" id="chk-zalo"/><span class="slider"></span></label>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">Giám sát tính khả dụng thiết bị Zigbee</div>
+                <div class="toggle-desc">Mặc định Tắt để tránh phiền (bỏ qua hoàn toàn Android TV, nút bấm, cảm biến phụ &amp; unknown). Chỉ bật nếu muốn nhận báo khi thiết bị Zigbee ngoại tuyến.</div>
+                <div id="zigbee-mon-status" style="font-size:12px; color:var(--text-secondary); margin-top:4px; display:none;"></div>
+              </div>
+              <select class="select" id="sel-monitoring-mode" style="min-width:190px;">
+                <option value="off">Tắt hẳn (Mặc định)</option>
+                <option value="zigbee_only">Chỉ kiểm tra Zigbee</option>
+              </select>
             </div>
             <div class="toggle-row">
               <div>
@@ -3831,18 +3630,16 @@
       if (!force && document.hidden) return;
       STATE.polling = true;
       try {
-        const [h, ctx, decRes, actRes, utilSt, apprRes, monRes] = await Promise.all([
+        const [h, ctx, decRes, actRes, utilSt, apprRes] = await Promise.all([
           api('/health'),
           api('/context'),
           api('/decisions?limit=25'),
           api('/actions?limit=25'),
           api('/utilities/status'),
           api('/approvals?status=pending&limit=10').catch(() => ({ items: [] })),
-          api('/monitoring/overview').catch(() => null),
         ]);
         try { renderUtilities(utilSt); } catch (subErr) { console.error('renderUtilities error:', subErr); }
         try { renderPendingApprovals((apprRes && apprRes.items) || []); } catch (subErr) { console.error('renderPendingApprovals error:', subErr); }
-        try { if (monRes) renderMonitoringOverview(monRes); } catch (subErr) { console.error('renderMonitoringOverview error:', subErr); }
 
         // Clock, mode & emergency Kill Switch
         $('live-clock').textContent = ctx.local_time || new Date().toLocaleTimeString('vi-VN');
@@ -4326,366 +4123,42 @@
       }
     };
 
-    let _lastMonitoringOverview = null;
-    let _monConfigSeeded = false;
-
-    function _fmtEpochShort(ts) {
-      if (!ts) return '--';
-      try {
-        const d = new Date(Number(ts) * 1000);
-        return d.toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
-      } catch {
-        return '--';
-      }
-    }
-
-    function _sevBadgeHtml(sev) {
-      const s = String(sev || 'warning').toLowerCase();
-      if (s === 'critical') return '<span class="badge badge-red">Critical</span>';
-      if (s === 'warning') return '<span class="badge badge-amber">Warning</span>';
-      return '<span class="badge badge-muted">Info</span>';
-    }
-
-    function _verBadgeHtml(ver) {
-      const v = String(ver || 'verified').toLowerCase();
-      const labels = {
-        verified: ['Đã xác minh', 'badge-sky'],
-        integration_outage: ['Mất kết nối integration', 'badge-red'],
-        integration_healthy: ['Integration ổn định', 'badge-green'],
-        unverified: ['Chưa xác minh', 'badge-muted'],
-        partial: ['Xác minh một phần', 'badge-amber'],
-      };
-      const pair = labels[v] || [v, 'badge-muted'];
-      return `<span class="badge ${pair[1]}">${esc(pair[0])}</span>`;
-    }
-
-    function renderExcludedEntities(list) {
-      const tbody = $('tbl-excluded-entities');
-      const cntEl = $('mon-excl-count');
-      if (!tbody) return;
-      const filterCat = ($('sel-mon-excl-cat') && $('sel-mon-excl-cat').value) || 'all';
-      const rows = (list || []).filter(item => filterCat === 'all' || item.category === filterCat);
-      if (cntEl) cntEl.textContent = `${rows.length} entity`;
-      if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:14px;">Không có entity bị loại ở bộ lọc này.</td></tr>';
+    async function refreshZigbeeMonitorStatus(mode) {
+      const el = $('zigbee-mon-status');
+      if (!el) return;
+      if (mode !== 'zigbee_only') {
+        el.style.display = 'none';
+        el.textContent = '';
         return;
       }
-      tbody.innerHTML = rows.slice(0, 120).map(item => {
-        const actionBtn = item.category === 'muted'
-          ? `<button class="btn btn-sm btn-primary" style="min-height:34px;" onclick="resetMonitoringEntity('${esc(item.entity_id)}')">Bật lại</button>`
-          : `<button class="btn btn-sm" style="min-height:34px;" onclick="prefillMonitoringEntity('${esc(item.entity_id)}')">Tùy chỉnh</button>`;
-        return `<tr>
-          <td data-label="Entity ID" class="mono" style="font-size:11.5px;">${esc(item.entity_id)}</td>
-          <td data-label="Tên hiển thị">${esc(item.name || item.entity_id)}</td>
-          <td data-label="Nhóm loại trừ"><span class="badge badge-muted">${esc(item.category || '')}</span></td>
-          <td data-label="Lý do" style="font-size:12px; color:var(--text-secondary);">${esc(item.reason || '')}</td>
-          <td data-label="Thao tác">${actionBtn}</td>
-        </tr>`;
-      }).join('');
+      el.style.display = 'block';
+      try {
+        const ov = await api('/monitoring/overview');
+        const off = ov.zigbee_offline_entities || [];
+        if (!off.length) {
+          el.innerHTML = '<span class="badge badge-green">Tất cả thiết bị Zigbee đang trực tuyến</span>';
+        } else {
+          const names = off.slice(0, 5).map(x => esc(x.name || x.entity_id)).join(', ');
+          el.innerHTML = `<span class="badge badge-amber">${off.length} thiết bị Zigbee ngoại tuyến: ${names}${off.length > 5 ? ` (+${off.length - 5})` : ''}</span>`;
+        }
+      } catch {
+        el.textContent = '';
+      }
     }
 
-    function renderMonitoringOverview(ov) {
-      _lastMonitoringOverview = ov;
-      const counts = ov.open_counts || {};
-      if ($('mon-cnt-crit')) $('mon-cnt-crit').textContent = `${counts.critical || 0} Critical`;
-      if ($('mon-cnt-warn')) $('mon-cnt-warn').textContent = `${counts.warning || 0} Warning`;
-      if ($('mon-cnt-info')) $('mon-cnt-info').textContent = `${counts.informational || 0} Info`;
-
-      const binfo = ov.build_info || {};
-      if ($('mon-build-badge') && binfo.version) {
-        $('mon-build-badge').textContent = `v${binfo.version} (${binfo.commit_sha || '--'})`;
-        $('mon-build-badge').title = `PID: ${binfo.pid || '--'} | DB: ${binfo.db_path || '--'}`;
-      }
-
-      const th = ov.telemetry_health || {};
-      if ($('mon-telemetry-badge')) {
-        $('mon-telemetry-badge').textContent = `Telemetry: ${th.conclusion || 'unknown'} (${th.stale_check_status || '--'})`;
-      }
-
-      const cfg = ov.config || {};
-      const cdH = Math.round(Number(cfg.default_cooldown_sec || 21600) / 3600);
-      if ($('mon-cooldown-badge')) $('mon-cooldown-badge').textContent = `Cooldown: ${cdH} giờ`;
-
-      if (!_monConfigSeeded) {
-        _monConfigSeeded = true;
-        if ($('mon-cfg-cooldown-h')) $('mon-cfg-cooldown-h').value = String(Math.max(1, cdH));
-        const tth = cfg.telemetry_thresholds_min || {};
-        if ($('mon-cfg-periodic-m') && tth.periodic_telemetry != null) $('mon-cfg-periodic-m').value = String(tth.periodic_telemetry);
-        if ($('mon-cfg-env-m') && tth.environment != null) $('mon-cfg-env-m').value = String(tth.environment);
-        const dsev = cfg.domain_severity || {};
-        if ($('mon-cfg-dom-sensor') && dsev.sensor) $('mon-cfg-dom-sensor').value = dsev.sensor;
-        if ($('mon-cfg-dom-lock') && dsev.lock) $('mon-cfg-dom-lock').value = dsev.lock;
-      }
-
-      // Open Incidents Table
-      const openBody = $('tbl-open-incidents');
-      const openList = ov.open_incidents || [];
-      if (openBody) {
-        if (!openList.length) {
-          openBody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:16px;">Không có sự cố nào đang mở — hệ thống hoạt động ổn định.</td></tr>';
-        } else {
-          openBody.innerHTML = openList.map(inc => {
-            const firstEid = (inc.entity_ids && inc.entity_ids[0]) || '';
-            const eidsTag = (inc.entity_ids || []).slice(0, 4).join(', ') + ((inc.entity_ids || []).length > 4 ? ` (+${inc.entity_ids.length - 4})` : '');
-            const muteBtn = firstEid && firstEid.includes('.')
-              ? `<button class="btn btn-sm" style="min-height:34px;" onclick="muteMonitoringEntity('${esc(firstEid)}')">Tắt giám sát</button>`
-              : '';
-            return `<tr>
-              <td data-label="Mức độ">${_sevBadgeHtml(inc.severity)}</td>
-              <td data-label="Loại & Xác minh">
-                <div style="font-size:12px; font-weight:600;">${esc(inc.incident_type || '')}</div>
-                <div style="margin-top:4px;">${_verBadgeHtml(inc.verification_status)}</div>
-              </td>
-              <td data-label="Thời lượng" class="mono" style="font-size:12px;">
-                <div>${esc(inc.duration_text || '--')}</div>
-                <div style="font-size:11px; color:var(--text-muted);">Từ ${_fmtEpochShort(inc.started_at)} • Báo ${inc.notified_count || 0} lần</div>
-              </td>
-              <td data-label="Chi tiết sự cố">
-                <div style="font-weight:600;">${esc(inc.title || '')}</div>
-                <div style="font-size:12px; color:var(--text-secondary); margin-top:2px;">${esc(inc.summary || '')}</div>
-                ${eidsTag ? `<div class="mono" style="font-size:11px; color:var(--text-muted); margin-top:3px;">${esc(eidsTag)}</div>` : ''}
-              </td>
-              <td data-label="Thao tác">${muteBtn}</td>
-            </tr>`;
-          }).join('');
-        }
-      }
-
-      // Active per-entity overrides pills
-      const ovBox = $('mon-overrides-list');
-      if (ovBox) {
-        const ovEntries = Object.entries(cfg.entity_overrides || {});
-        if (!ovEntries.length) {
-          ovBox.innerHTML = '<span style="font-size:12px; color:var(--text-muted);">Chưa có quy tắc tùy chỉnh riêng cho entity nào.</span>';
-        } else {
-          ovBox.innerHTML = ovEntries.map(([eid, rule]) => {
-            const parts = [];
-            if (rule.muted) parts.push('Tắt giám sát');
-            if (rule.severity) parts.push(`mức=${rule.severity}`);
-            if (rule.sensor_profile) parts.push(`loại=${rule.sensor_profile}`);
-            if (rule.stale_threshold_min !== undefined) parts.push(`stale=${rule.stale_threshold_min === null ? 'tắt' : rule.stale_threshold_min + 'p'}`);
-            return `<span class="dev-pill" style="display:inline-flex; align-items:center; gap:6px;">
-              <span class="mono">${esc(eid)}</span> (${esc(parts.join(', ') || 'mặc định')})
-              <button class="btn btn-sm" style="padding:2px 6px; min-height:24px; font-size:11px;" onclick="resetMonitoringEntity('${esc(eid)}')">Xóa</button>
-            </span>`;
-          }).join('');
-        }
-      }
-
-      // Exclusion pattern rules pills
-      const exclBox = $('mon-excl-rules-list');
-      if (exclBox) {
-        const rules = cfg.excluded_patterns || [];
-        if (!rules.length) {
-          exclBox.innerHTML = '<span style="font-size:12px; color:var(--text-muted);">Chưa có quy tắc loại trừ theo mẫu nào.</span>';
-        } else {
-          exclBox.innerHTML = rules.map(r => `<span class="dev-pill" style="display:inline-flex; align-items:center; gap:6px;" title="${esc(r.reason || '')}">
-            <span class="mono">${esc(r.pattern)}</span>
-            <span style="font-size:11px; color:var(--text-muted);">[${esc(r.scope || 'no_zalo')}]</span>
-            <button class="btn btn-sm" style="padding:2px 6px; min-height:24px; font-size:11px;" onclick="deleteMonitoringExclusion('${esc(r.id)}')">Xóa</button>
-          </span>`).join('');
-        }
-      }
-
-      // NotificationGateway decisions table
-      const decBody = $('tbl-notification-decisions');
-      const decList = ov.notification_decisions || [];
-      if ($('mon-dec-count')) $('mon-dec-count').textContent = `${decList.length} bản ghi`;
-      if (decBody) {
-        if (!decList.length) {
-          decBody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:14px;">Chưa có bản ghi quyết định cảnh báo nào.</td></tr>';
-        } else {
-          decBody.innerHTML = decList.slice(0, 30).map(d => {
-            const decBadge = d.decision === 'sent'
-              ? '<span class="badge badge-green">SENT</span>'
-              : (d.decision === 'blocked' ? '<span class="badge badge-red">BLOCKED</span>' : '<span class="badge badge-muted">SUPPRESSED</span>');
-            return `<tr>
-              <td data-label="Thời gian" class="mono" style="font-size:11.5px;">${_fmtEpochShort(d.ts)}</td>
-              <td data-label="Quyết định">${decBadge}</td>
-              <td data-label="Entity / Incident" class="mono" style="font-size:11.5px;">
-                <div>${esc(d.entity_id || '')}</div>
-                <div style="font-size:10.5px; color:var(--text-muted);">${esc(d.incident_id || '')}</div>
-              </td>
-              <td data-label="Phân loại & Hồ sơ" style="font-size:12px;">
-                <div>${_sevBadgeHtml(d.severity)} ${esc(d.classification || '')}</div>
-                <div style="font-size:11px; color:var(--text-muted);">${esc(d.sensor_profile || '')} • ${esc(d.source_module || '')}</div>
-              </td>
-              <td data-label="Lý do & Phiên bản" style="font-size:12px; color:var(--text-secondary);">
-                <div>${esc(d.reason || '')}</div>
-                <div class="mono" style="font-size:10.5px; color:var(--text-muted);">v${esc(d.version || '--')} (${esc(d.commit_sha || '--')})</div>
-              </td>
-            </tr>`;
-          }).join('');
-        }
-      }
-
-      // Recovery History Table
-      const recBody = $('tbl-recovery-history');
-      const recList = ov.recovery_history || [];
-      if ($('mon-rec-count')) $('mon-rec-count').textContent = `${recList.length} mục`;
-      if (recBody) {
-        if (!recList.length) {
-          recBody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding:14px;">Chưa có lịch sử phục hồi sự cố nào.</td></tr>';
-        } else {
-          recBody.innerHTML = recList.slice(0, 30).map(rec => `<tr>
-            <td data-label="Bắt đầu" class="mono" style="font-size:11.5px;">${_fmtEpochShort(rec.started_at)}</td>
-            <td data-label="Phục hồi" class="mono" style="font-size:11.5px;">${_fmtEpochShort(rec.resolved_at)}</td>
-            <td data-label="Thời gian lỗi" class="mono" style="font-size:12px;">${esc(rec.duration_text || '--')}</td>
-            <td data-label="Mức độ">${_sevBadgeHtml(rec.severity)}</td>
-            <td data-label="Thiết bị / Sự cố">
-              <div style="font-weight:600;">${esc(rec.title || '')}</div>
-              <div style="font-size:11.5px; color:var(--text-muted);">${esc((rec.entity_names || rec.entity_ids || []).join(', '))}</div>
-            </td>
-            <td data-label="Thông báo">${rec.recovery_notified ? '<span class="badge badge-green">Đã báo phục hồi</span>' : '<span class="badge badge-muted">Nội bộ</span>'}</td>
-          </tr>`).join('');
-        }
-      }
-
-      renderExcludedEntities(ov.excluded_entities || []);
-    }
-
-    window.prefillMonitoringEntity = function(eid) {
-      if ($('mon-ent-id')) $('mon-ent-id').value = eid;
-      const ov = ((_lastMonitoringOverview && _lastMonitoringOverview.config && _lastMonitoringOverview.config.entity_overrides) || {})[eid.toLowerCase()] || {};
-      if ($('mon-ent-sev')) $('mon-ent-sev').value = ov.severity || '';
-      if ($('mon-ent-prof')) $('mon-ent-prof').value = ov.sensor_profile || '';
-      if ($('mon-ent-stale')) $('mon-ent-stale').value = ov.stale_threshold_min != null ? String(ov.stale_threshold_min) : '';
-      if ($('mon-ent-muted')) $('mon-ent-muted').checked = Boolean(ov.muted);
-      if ($('mon-ent-reason')) $('mon-ent-reason').value = ov.mute_reason || '';
-      if ($('monitoring-rules-card')) $('monitoring-rules-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    };
-
-    window.muteMonitoringEntity = async function(eid) {
-      const reason = prompt(`Tắt giám sát entity '${eid}'. Nhập lý do (tùy chọn):`, 'Người dùng tắt giám sát');
-      if (reason === null) return;
-      try {
-        const res = await api('/monitoring/entity', {
-          method: 'POST',
-          body: JSON.stringify({ entity_id: eid, muted: true, mute_reason: reason || 'Người dùng tắt giám sát' }),
-        });
-        if (res.overview) renderMonitoringOverview(res.overview);
-        showToast(`Đã tắt giám sát ${eid}.`, 'ok');
-      } catch (e) {
-        showToast('Lỗi tắt giám sát: ' + e.message, 'err');
-      }
-    };
-
-    window.resetMonitoringEntity = async function(eid) {
-      try {
-        const res = await api(`/monitoring/entity/${encodeURIComponent(eid)}`, { method: 'DELETE' });
-        if (res.overview) renderMonitoringOverview(res.overview);
-        showToast(`Đã khôi phục mặc định giám sát cho ${eid}.`, 'ok');
-      } catch (e) {
-        showToast('Lỗi khôi phục giám sát: ' + e.message, 'err');
-      }
-    };
-
-    window.deleteMonitoringExclusion = async function(ruleId) {
-      try {
-        const res = await api(`/monitoring/exclusions/${encodeURIComponent(ruleId)}`, { method: 'DELETE' });
-        if (res.overview) renderMonitoringOverview(res.overview);
-        showToast('Đã xóa quy tắc loại trừ.', 'ok');
-      } catch (e) {
-        showToast('Lỗi xóa quy tắc loại trừ: ' + e.message, 'err');
-      }
-    };
-
-    if ($('btn-mon-add-excl')) {
-      $('btn-mon-add-excl').addEventListener('click', async function() {
-        const pattern = ($('mon-excl-pattern') && $('mon-excl-pattern').value || '').trim();
-        if (!pattern) { showToast('Vui lòng nhập mẫu glob (VD: *last_camera*).', 'warn'); return; }
+    if ($('sel-monitoring-mode')) {
+      $('sel-monitoring-mode').addEventListener('change', async function() {
+        const mode = this.value || 'off';
         this.disabled = true;
         try {
-          const res = await api('/monitoring/exclusions', {
-            method: 'POST',
-            body: JSON.stringify({
-              pattern,
-              match_on: ($('mon-excl-match') && $('mon-excl-match').value) || 'both',
-              scope: ($('mon-excl-scope') && $('mon-excl-scope').value) || 'no_zalo',
-              reason: ($('mon-excl-reason') && $('mon-excl-reason').value || '').trim(),
-            }),
-          });
-          if (res.overview) renderMonitoringOverview(res.overview);
-          if ($('mon-excl-pattern')) $('mon-excl-pattern').value = '';
-          if ($('mon-excl-reason')) $('mon-excl-reason').value = '';
-          showToast(`Đã thêm quy tắc loại trừ: ${pattern}`, 'ok');
+          await api('/monitoring/config', { method: 'POST', body: JSON.stringify({ monitoring_mode: mode }) });
+          showToast(mode === 'zigbee_only' ? 'Đã bật chỉ giám sát tính khả dụng Zigbee.' : 'Đã tắt hẳn giám sát thiết bị.', 'ok');
+          await refreshZigbeeMonitorStatus(mode);
         } catch (e) {
-          showToast('Lỗi thêm quy tắc loại trừ: ' + e.message, 'err');
+          showToast('Lỗi đổi chế độ giám sát: ' + e.message, 'err');
         } finally {
           this.disabled = false;
         }
-      });
-    }
-
-    if ($('sel-mon-excl-cat')) {
-      $('sel-mon-excl-cat').addEventListener('change', () => {
-        if (_lastMonitoringOverview) renderExcludedEntities(_lastMonitoringOverview.excluded_entities || []);
-      });
-    }
-
-    if ($('btn-mon-scan')) {
-      $('btn-mon-scan').addEventListener('click', async function() {
-        this.disabled = true;
-        try {
-          const res = await api('/monitoring/scan', { method: 'POST' });
-          if (res.overview) renderMonitoringOverview(res.overview);
-          showToast('Đã quét giám sát và đồng bộ danh sách sự cố.', 'ok');
-        } catch (e) {
-          showToast('Lỗi quét giám sát: ' + e.message, 'err');
-        } finally { this.disabled = false; }
-      });
-    }
-
-    if ($('btn-mon-save-global')) {
-      $('btn-mon-save-global').addEventListener('click', async function() {
-        this.disabled = true;
-        try {
-          const cdSec = Math.max(60, Math.round(Number($('mon-cfg-cooldown-h').value || 6) * 3600));
-          const perM = Math.max(5, Number($('mon-cfg-periodic-m').value || 15));
-          const envM = Math.max(15, Number($('mon-cfg-env-m').value || 120));
-          const payload = {
-            default_cooldown_sec: cdSec,
-            escalation_after_sec: cdSec,
-            telemetry_thresholds_min: { periodic_telemetry: perM, environment: envM },
-            domain_severity: {
-              sensor: $('mon-cfg-dom-sensor').value,
-              lock: $('mon-cfg-dom-lock').value,
-            },
-          };
-          const res = await api('/monitoring/config', { method: 'POST', body: JSON.stringify(payload) });
-          if (res.overview) renderMonitoringOverview(res.overview);
-          showToast('Đã lưu cấu hình giám sát chung!', 'ok');
-        } catch (e) {
-          showToast('Lỗi lưu cấu hình giám sát: ' + e.message, 'err');
-        } finally { this.disabled = false; }
-      });
-    }
-
-    if ($('btn-mon-save-entity')) {
-      $('btn-mon-save-entity').addEventListener('click', async function() {
-        const eid = String($('mon-ent-id').value || '').trim().toLowerCase();
-        if (!eid || !eid.includes('.')) {
-          showToast('Vui lòng nhập entity_id hợp lệ (vd: sensor.abc).', 'err');
-          return;
-        }
-        this.disabled = true;
-        try {
-          const rawStale = String($('mon-ent-stale').value || '').trim();
-          const payload = {
-            entity_id: eid,
-            muted: Boolean($('mon-ent-muted').checked),
-            mute_reason: String($('mon-ent-reason').value || '').trim(),
-            severity: $('mon-ent-sev').value,
-            sensor_profile: $('mon-ent-prof').value,
-            clear_stale_threshold: rawStale === '',
-            stale_threshold_min: rawStale === '' ? null : Number(rawStale),
-          };
-          const res = await api('/monitoring/entity', { method: 'POST', body: JSON.stringify(payload) });
-          if (res.overview) renderMonitoringOverview(res.overview);
-          showToast(`Đã lưu quy tắc giám sát cho ${eid}!`, 'ok');
-        } catch (e) {
-          showToast('Lỗi lưu quy tắc entity: ' + e.message, 'err');
-        } finally { this.disabled = false; }
       });
     }
 
@@ -4702,6 +4175,13 @@
           const minRow = $('chk-minimized')?.closest('.toggle-row');
           if (minRow) minRow.style.display = 'none';
         }
+        const binfo = STATE.meta.build_info || {};
+        if ($('app-build-badge') && (binfo.version || STATE.meta.version)) {
+          $('app-build-badge').textContent = `v${binfo.version || STATE.meta.version} (${binfo.commit_sha || '--'})`;
+        }
+        const monMode = STATE.meta.monitoring_mode === 'zigbee_only' ? 'zigbee_only' : 'off';
+        if ($('sel-monitoring-mode')) $('sel-monitoring-mode').value = monMode;
+        if (monMode === 'zigbee_only') refreshZigbeeMonitorStatus(monMode);
         $('chk-autostart').checked = Boolean(STATE.meta.autostart);
         $('chk-minimized').checked = Boolean(STATE.meta.start_minimized);
         $('chk-zalo').checked = Boolean(STATE.meta.zalo_enabled);
