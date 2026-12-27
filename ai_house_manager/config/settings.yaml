@@ -1,6 +1,6 @@
 app:
   name: "AI House Manager"
-  version: "3.4.0"
+  version: "3.5.0"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"
@@ -163,6 +163,7 @@ butler_utilities:
   morning_routines:
     enabled: true
     weather_time: "06:20"
+    send_zalo_weather: false
     holiday_time: "06:50"
     rain_forecast_start_hour: 7
     rain_forecast_end_hour: 21

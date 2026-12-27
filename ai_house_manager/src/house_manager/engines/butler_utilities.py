@@ -1206,6 +1206,555 @@ class ButlerUtilitiesEngine:
         res = await self.send_solar_summary(snapshot, force=False, now_dt=now_dt)
         return bool(res.get("sent"))
 
+    # --- 2c. Rich Morning Weather Forecast (Temp, Wind, AQI/PM2.5, UV, Rain & Plant/Outdoor Care) ---
+    _WEATHER_CONDITION_VI: dict[str, str] = {
+        "sunny": "Trời nắng",
+        "clear-night": "Trời quang",
+        "partlycloudy": "Có mây rải rác",
+        "cloudy": "Nhiều mây",
+        "rainy": "Có mưa",
+        "pouring": "Mưa to",
+        "lightning": "Có dông sét",
+        "lightning-rainy": "Mưa dông",
+        "windy": "Có gió mạnh",
+        "windy-variant": "Nhiều mây và gió mạnh",
+        "fog": "Có sương mù",
+        "hail": "Mưa đá",
+        "snowy": "Trời rét có tuyết",
+        "snowy-rainy": "Mưa lạnh",
+        "exceptional": "Thời tiết cực đoan",
+    }
+
+    @staticmethod
+    def _wind_bearing_to_vi(bearing: Any) -> str:
+        if bearing is None or str(bearing).strip().lower() in ("", "unknown", "unavailable", "none"):
+            return ""
+        s = str(bearing).strip().upper()
+        compass_map = {
+            "N": "Bắc",
+            "NNE": "Đông Bắc",
+            "NE": "Đông Bắc",
+            "ENE": "Đông Bắc",
+            "E": "Đông",
+            "ESE": "Đông Nam",
+            "SE": "Đông Nam",
+            "SSE": "Đông Nam",
+            "S": "Nam",
+            "SSW": "Tây Nam",
+            "SW": "Tây Nam",
+            "WSW": "Tây Nam",
+            "W": "Tây",
+            "WNW": "Tây Bắc",
+            "NW": "Tây Bắc",
+            "NNW": "Tây Bắc",
+        }
+        if s in compass_map:
+            return compass_map[s]
+        try:
+            deg = float(bearing) % 360.0
+        except (TypeError, ValueError):
+            return ""
+        dirs = ("Bắc", "Đông Bắc", "Đông", "Đông Nam", "Nam", "Tây Nam", "Tây", "Tây Bắc")
+        idx = int((deg + 22.5) // 45) % 8
+        return dirs[idx]
+
+    @staticmethod
+    def _wind_speed_to_kmh(val: float | None, unit: str | None) -> float | None:
+        if val is None or val < 0:
+            return None
+        u = str(unit or "km/h").strip().lower()
+        if u in ("m/s", "mps", "m/sec"):
+            return round(val * 3.6, 1)
+        if u in ("mph", "mi/h"):
+            return round(val * 1.60934, 1)
+        if u in ("kn", "kt", "knots"):
+            return round(val * 1.852, 1)
+        return round(val, 1)
+
+    @staticmethod
+    def _classify_beaufort(kmh: float) -> tuple[int, str]:
+        if kmh < 1.0:
+            return 0, "lặng gió"
+        if kmh < 6.0:
+            return 1, "gió rất nhẹ"
+        if kmh < 12.0:
+            return 2, "gió nhẹ"
+        if kmh < 20.0:
+            return 3, "gió nhẹ đến vừa"
+        if kmh < 29.0:
+            return 4, "gió vừa"
+        if kmh < 39.0:
+            return 5, "gió khá mạnh"
+        if kmh < 50.0:
+            return 6, "gió mạnh"
+        if kmh < 62.0:
+            return 7, "gió rất mạnh"
+        if kmh < 75.0:
+            return 8, "gió giật mạnh cấp bão nhỏ"
+        return 9, "gió bão nguy hiểm"
+
+    @staticmethod
+    def _classify_aqi(aqi: float) -> tuple[str, str]:
+        if aqi <= 50.0:
+            return "tốt", "good"
+        if aqi <= 100.0:
+            return "trung bình", "moderate"
+        if aqi <= 150.0:
+            return "kém", "unhealthy_sensitive"
+        if aqi <= 200.0:
+            return "xấu", "unhealthy"
+        if aqi <= 300.0:
+            return "rất xấu", "very_unhealthy"
+        return "nguy hại", "hazardous"
+
+    @staticmethod
+    def _classify_pm25(pm25: float) -> tuple[str, str]:
+        if pm25 <= 12.0:
+            return "tốt", "good"
+        if pm25 <= 35.4:
+            return "trung bình", "moderate"
+        if pm25 <= 55.4:
+            return "kém", "unhealthy_sensitive"
+        if pm25 <= 150.4:
+            return "xấu", "unhealthy"
+        return "rất xấu", "very_unhealthy"
+
+    @staticmethod
+    def _classify_uv(uv: float) -> str:
+        if uv < 3.0:
+            return "thấp"
+        if uv < 6.0:
+            return "trung bình"
+        if uv < 8.0:
+            return "cao"
+        if uv < 11.0:
+            return "rất cao"
+        return "cực kỳ nguy hại"
+
+    def _resolve_weather_aux_sensor(
+        self,
+        cfg_key: str,
+        *,
+        device_classes: tuple[str, ...],
+        name_tokens: tuple[str, ...],
+    ) -> tuple[float | None, str | None, str | None]:
+        """Read configured weather auxiliary sensor (AQI, PM2.5, UV, wind) or auto-detect from HA states."""
+        wcfg = self._weather_cfg()
+        explicit_eid = str(wcfg.get(cfg_key) or "").strip()
+
+        def _extract(eid: str, obj: dict[str, Any] | None) -> tuple[float | None, str | None, str | None]:
+            if not isinstance(obj, dict):
+                return None, None, None
+            num = self._safe_float(obj.get("state"))
+            if num is None:
+                return None, None, None
+            unit = (obj.get("attributes") or {}).get("unit_of_measurement")
+            return num, (str(unit) if unit is not None else None), eid
+
+        raw_states = (
+            self._sup.context_engine.get_all_raw_states()
+            if hasattr(self._sup.context_engine, "get_all_raw_states")
+            else self._sup.context_engine.get_all_states()
+        )
+        if explicit_eid:
+            st_obj = self._sup.context_engine.get_state(explicit_eid) or raw_states.get(explicit_eid)
+            return _extract(explicit_eid, st_obj)
+
+        # Auto-detect cleanly across tracked states first, then raw HA catalog (prefer outdoor AQI/weather providers)
+        indoor_hints = ("purifier", "may_loc", "bedroom", "living", "phong_", "bep", "kitchen", "indoor")
+        outdoor_hints = ("waqi", "iqair", "airvisual", "aqicn", "open_meteo", "openweather", "accuweather", "outdoor", "ngoai_troi", "da_nang", "hanoi", "hcm")
+        candidates: list[tuple[int, str, float, str | None]] = []
+
+        for pool_priority, pool in ((0, self._sup.context_engine.get_all_states()), (1, raw_states)):
+            for eid, obj in sorted(pool.items()):
+                if not eid.startswith("sensor."):
+                    continue
+                attrs = obj.get("attributes") or {}
+                dc = str(attrs.get("device_class") or "").strip().lower()
+                el = eid.lower()
+                if dc not in device_classes and not any(tok in el for tok in name_tokens):
+                    continue
+                val, unit, found_eid = _extract(eid, obj)
+                if val is None or not found_eid:
+                    continue
+                score = pool_priority * 10
+                if any(h in el for h in outdoor_hints):
+                    score -= 5
+                if any(h in el for h in indoor_hints):
+                    score += 5
+                candidates.append((score, found_eid, val, unit))
+            if candidates:
+                break
+
+        if not candidates:
+            return None, None, None
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        _, best_eid, best_val, best_unit = candidates[0]
+        return best_val, best_unit, best_eid
+
+    def build_morning_weather_briefing(
+        self,
+        now_dt: datetime.datetime | None = None,
+    ) -> dict[str, Any]:
+        """Build a full Vietnamese weather broadcast (TTS + Zalo) with temp, humidity, wind, AQI/PM2.5, UV, rain & plant care."""
+        weather_eid = self._weather_entity()
+        w_obj = self._sup.context_engine.get_state(weather_eid) if weather_eid else None
+        if not w_obj and weather_eid and hasattr(self._sup.context_engine, "get_all_raw_states"):
+            w_obj = self._sup.context_engine.get_all_raw_states().get(weather_eid)
+        w_obj = w_obj or {}
+        attrs = w_obj.get("attributes") or {}
+        w_state = str(w_obj.get("state") or "").strip().lower()
+
+        def _fmt_spoken(val: Any, unit: str, nd: int = 1) -> str:
+            num = self._safe_float(val)
+            if num is None:
+                return "chưa rõ"
+            v = round(num, nd)
+            s = str(int(v)) if (nd == 0 or v == int(v)) else str(v).replace(".", " phẩy ")
+            return f"{s} {unit}".strip()
+
+        def _fmt_num_short(val: float | None, nd: int = 1) -> str:
+            if val is None:
+                return "--"
+            v = round(val, nd)
+            return str(int(v)) if (nd == 0 or v == int(v)) else f"{v:.{nd}f}".rstrip("0").rstrip(".")
+
+        # 1. Location & Temperature / Humidity / Condition
+        location = str(
+            attrs.get("location")
+            or (self._sup.config.house_profile.get("house") or {}).get("location")
+            or ""
+        ).strip()
+        temp_val = self._safe_float(attrs.get("temperature"))
+        hum_val = self._safe_float(attrs.get("humidity"))
+
+        # Daily high/low: prefer NCHMF today/tonight attrs, fallback to attributes.forecast[0]
+        fc_list = attrs.get("forecast") if isinstance(attrs.get("forecast"), list) else []
+        fc0 = fc_list[0] if fc_list and isinstance(fc_list[0], dict) else {}
+        high_val = self._safe_float(attrs.get("today_temperature"))
+        low_val = self._safe_float(attrs.get("tonight_temperature"))
+        if high_val is None:
+            high_val = self._safe_float(fc0.get("temperature") or fc0.get("native_temperature"))
+        if low_val is None:
+            low_val = self._safe_float(fc0.get("templow") or fc0.get("native_templow"))
+        if high_val is not None and low_val is not None and low_val > high_val:
+            low_val, high_val = high_val, low_val
+
+        cond_raw = str(attrs.get("condition_text") or "").strip()
+        if not cond_raw or cond_raw.lower() in ("unknown", "unavailable", "none"):
+            cond_raw = self._WEATHER_CONDITION_VI.get(w_state, "")
+
+        # 2. Wind (speed, gust, bearing, Beaufort scale, NCHMF wind_text)
+        wind_sensor_val, wind_sensor_unit, _ = self._resolve_weather_aux_sensor(
+            "wind_speed_sensor",
+            device_classes=("wind_speed",),
+            name_tokens=("wind_speed", "toc_do_gio"),
+        )
+        wind_raw = wind_sensor_val if wind_sensor_val is not None else self._safe_float(attrs.get("wind_speed"))
+        wind_unit = wind_sensor_unit if wind_sensor_val is not None else str(attrs.get("wind_speed_unit") or "km/h")
+        wind_kmh = self._wind_speed_to_kmh(wind_raw, wind_unit)
+
+        gust_sensor_val, gust_sensor_unit, _ = self._resolve_weather_aux_sensor(
+            "wind_gust_sensor",
+            device_classes=(),
+            name_tokens=("wind_gust", "gio_giat"),
+        )
+        gust_raw = gust_sensor_val if gust_sensor_val is not None else self._safe_float(attrs.get("wind_gust_speed"))
+        gust_unit = gust_sensor_unit if gust_sensor_val is not None else wind_unit
+        gust_kmh = self._wind_speed_to_kmh(gust_raw, gust_unit)
+
+        wind_dir = self._wind_bearing_to_vi(attrs.get("wind_bearing"))
+        wind_text_raw = str(attrs.get("wind_text") or "").strip()
+        if wind_text_raw.lower() in ("unknown", "unavailable", "none"):
+            wind_text_raw = ""
+        wind_bft_num, wind_bft_label = self._classify_beaufort(wind_kmh) if wind_kmh is not None else (None, "")
+
+        # 3. Air Quality (AQI & PM2.5) + UV Index
+        aqi_val, _, aqi_eid = self._resolve_weather_aux_sensor(
+            "aqi_sensor",
+            device_classes=("aqi",),
+            name_tokens=("_aqi", "aqi_", "air_quality_index", "waqi", "iqair"),
+        )
+        if aqi_val is None:
+            aqi_val = self._safe_float(attrs.get("aqi") or attrs.get("air_quality_index"))
+
+        pm25_val, _, pm25_eid = self._resolve_weather_aux_sensor(
+            "pm25_sensor",
+            device_classes=("pm25",),
+            name_tokens=("pm25", "pm2_5", "pm_2_5", "bui_min"),
+        )
+        if pm25_val is None:
+            pm25_val = self._safe_float(attrs.get("pm25") or attrs.get("pm2_5"))
+
+        uv_val, _, _ = self._resolve_weather_aux_sensor(
+            "uv_sensor",
+            device_classes=(),
+            name_tokens=("uv_index", "_uv"),
+        )
+        if uv_val is None:
+            uv_val = self._safe_float(attrs.get("uv_index"))
+
+        aqi_label, aqi_tier = (
+            self._classify_aqi(aqi_val)
+            if aqi_val is not None
+            else (self._classify_pm25(pm25_val) if pm25_val is not None else ("", ""))
+        )
+        uv_label = self._classify_uv(uv_val) if uv_val is not None else ""
+
+        # 4. Rain probability & local rain sensors
+        wcfg = self._weather_cfg()
+        int_eid = str(wcfg.get("rain_intensity_sensor") or "").strip()
+        r1h_eid = str(wcfg.get("rain_1h_sensor") or "").strip()
+        heavy_eid = str(wcfg.get("heavy_rain_sensor") or "").strip()
+        rain_intensity = (
+            str((self._sup.context_engine.get_state(int_eid) or {}).get("state") or "").strip()
+            if int_eid
+            else ""
+        )
+        if rain_intensity.lower() in ("unknown", "unavailable", "none", "không mưa", "khong mua"):
+            rain_intensity = ""
+        rain_1h_mm = (
+            self._safe_float((self._sup.context_engine.get_state(r1h_eid) or {}).get("state"))
+            if r1h_eid
+            else None
+        )
+        heavy_rain_on = bool(
+            heavy_eid and str((self._sup.context_engine.get_state(heavy_eid) or {}).get("state") or "").lower() == "on"
+        )
+        precip_prob = self._safe_float(
+            attrs.get("precipitation_probability") or fc0.get("precipitation_probability")
+        )
+
+        # 5. Practical Plant Care, Laundry & Outdoor Advice
+        advice_list: list[str] = []
+        is_storm_wind = (wind_kmh is not None and wind_kmh >= 39.0) or (gust_kmh is not None and gust_kmh >= 45.0)
+        is_strong_wind = (wind_kmh is not None and wind_kmh >= 29.0) or (gust_kmh is not None and gust_kmh >= 35.0)
+        is_heavy_rain = (
+            heavy_rain_on
+            or w_state in ("pouring", "lightning-rainy", "hail")
+            or rain_intensity in ("Mưa to", "Mưa rất to")
+            or (rain_1h_mm is not None and rain_1h_mm >= 10.0)
+        )
+        is_rainy = (
+            is_heavy_rain
+            or w_state in ("rainy", "lightning")
+            or bool(rain_intensity)
+            or (precip_prob is not None and precip_prob >= 60.0)
+            or ("mưa" in cond_raw.lower() and "không mưa" not in cond_raw.lower())
+        )
+        is_hot = (high_val is not None and high_val >= 34.0) or (temp_val is not None and temp_val >= 33.0) or (uv_val is not None and uv_val >= 8.0)
+        is_dry = (hum_val is not None and hum_val <= 50.0) and not is_rainy
+        is_cold = (low_val is not None and low_val <= 16.0) or (temp_val is not None and temp_val <= 17.0)
+        is_poor_air = aqi_tier in ("unhealthy_sensitive", "unhealthy", "very_unhealthy", "hazardous")
+
+        if is_storm_wind:
+            advice_list.append(
+                "Gió rất mạnh, gia đình nhớ kiểm tra chằng chống cây cối, mang chậu cây ban công và sân thượng vào chỗ khuất gió, cất gọn đồ phơi và đóng kín cửa nhé ạ."
+            )
+        elif is_strong_wind:
+            advice_list.append(
+                "Gió khá mạnh, lưu ý kê gọn các chậu cây nhẹ ngoài ban công và kẹp chặt đồ phơi kẻo gió thổi đổ nhé ạ."
+            )
+
+        if is_heavy_rain:
+            advice_list.append(
+                "Hôm nay có mưa to hoặc dông, nhớ kiểm tra thoát nước chậu cây, che chắn cây sợ úng và mang áo mưa khi ra ngoài ạ."
+            )
+        elif is_rainy:
+            advice_list.append(
+                "Trời có khả năng mưa nên cây ngoài trời chưa cần tưới thêm, ra đường nhớ mang theo áo mưa và để ý đồ phơi nhé ạ."
+            )
+        elif is_hot:
+            advice_list.append(
+                "Trời nắng nóng và tia UV cao, nên tưới bổ sung hoặc che nắng cho cây cối vào sáng sớm hay chiều mát, và che chắn kỹ khi ra ngoài ạ."
+            )
+        elif is_dry:
+            advice_list.append(
+                "Độ ẩm khá thấp, trời hanh khô nên gia đình nhớ tưới giữ ẩm cho cây cối nhé ạ."
+            )
+
+        if is_poor_air:
+            advice_list.append(
+                "Chất lượng không khí hôm nay không tốt, ra đường nên đeo khẩu trang lọc bụi mịn và hạn chế mở cửa đón bụi ạ."
+            )
+        elif is_cold and len(advice_list) < 2:
+            advice_list.append(
+                "Trời se lạnh, cả nhà nhớ giữ ấm khi ra ngoài sớm và tránh tưới cây bằng nước quá lạnh ạ."
+            )
+
+        if not advice_list:
+            advice_list.append(
+                "Thời tiết khá dễ chịu, thuận lợi để mở cửa đón gió, phơi đồ và chăm sóc tưới cây ngoài trời ạ."
+            )
+
+        # 6. Compose natural TTS broadcast (spoken Vietnamese units, smooth cadence)
+        temp_s = _fmt_spoken(temp_val, "độ xê", 1)
+        hum_s = _fmt_spoken(hum_val, "phần trăm", 0)
+        loc_part = f" tại {location}" if location else ""
+        range_part = ""
+        if low_val is not None and high_val is not None:
+            range_part = f", thấp nhất {_fmt_spoken(low_val, 'độ xê', 1)}, cao nhất {_fmt_spoken(high_val, 'độ xê', 1)}"
+        elif high_val is not None:
+            range_part = f", cao nhất hôm nay {_fmt_spoken(high_val, 'độ xê', 1)}"
+        elif low_val is not None:
+            range_part = f", thấp nhất {_fmt_spoken(low_val, 'độ xê', 1)}"
+
+        cond_tts = f", {cond_raw}" if cond_raw else ""
+        precip_tts = (
+            f", khả năng mưa {int(round(precip_prob))} phần trăm"
+            if precip_prob is not None and precip_prob >= 20
+            else ""
+        )
+        rain_now_tts = f", hiện đang {rain_intensity.lower()}" if rain_intensity else ""
+
+        wind_tts = ""
+        if wind_kmh is not None:
+            dir_s = f" hướng {wind_dir}" if wind_dir else ""
+            bft_s = f", {wind_bft_label} cấp {wind_bft_num}" if wind_bft_num is not None else ""
+            spd_s = f", khoảng {_fmt_spoken(wind_kmh, 'ki lô mét một giờ', 0)}"
+            gust_s = (
+                f", gió giật tới {_fmt_spoken(gust_kmh, 'ki lô mét một giờ', 0)}"
+                if gust_kmh is not None and gust_kmh >= (wind_kmh + 8.0)
+                else ""
+            )
+            wind_tts = f" Gió{dir_s}{bft_s}{spd_s}{gust_s}."
+        elif wind_text_raw:
+            wind_tts = f" Gió {wind_text_raw}."
+
+        aqi_tts = ""
+        if aqi_val is not None:
+            pm_extra = f", bụi mịn PM 2 phẩy 5 là {_fmt_spoken(pm25_val, '', 1)}" if pm25_val is not None else ""
+            aqi_tts = f" Chất lượng không khí ở mức {aqi_label}, chỉ số AQI là {int(round(aqi_val))}{pm_extra}."
+        elif pm25_val is not None:
+            aqi_tts = f" Chất lượng không khí ở mức {aqi_label}, bụi mịn PM 2 phẩy 5 là {_fmt_spoken(pm25_val, 'mích rô gam trên mét khối', 1)}."
+
+        uv_tts = f" Chỉ số UV mức {uv_label} ({_fmt_spoken(uv_val, '', 1)})." if uv_val is not None and uv_val >= 3.0 else ""
+        advice_tts = " " + " ".join(advice_list[:2])
+
+        tts_msg = (
+            f"Chào buổi sáng! Dự báo thời tiết hôm nay{loc_part}: "
+            f"nhiệt độ hiện tại {temp_s}{range_part}, độ ẩm {hum_s}{cond_tts}{precip_tts}{rain_now_tts}."
+            f"{wind_tts}{aqi_tts}{uv_tts}{advice_tts} Chúc cả nhà một ngày tốt lành!"
+        )
+
+        # 7. Compose rich scannable Zalo bulletin
+        zalo_lines: list[str] = [
+            f"Dạ em gửi bản tin dự báo thời tiết hôm nay{loc_part} ạ:"
+        ]
+        temp_line = f"• 🌡️ Nhiệt độ: hiện tại {_fmt_num_short(temp_val, 1)}°C"
+        if low_val is not None and high_val is not None:
+            temp_line += f" (trong ngày {_fmt_num_short(low_val, 1)}°C – {_fmt_num_short(high_val, 1)}°C)"
+        elif high_val is not None:
+            temp_line += f" (cao nhất {_fmt_num_short(high_val, 1)}°C)"
+        zalo_lines.append(temp_line)
+
+        sky_parts: list[str] = []
+        if cond_raw:
+            sky_parts.append(cond_raw)
+        if hum_val is not None:
+            sky_parts.append(f"độ ẩm {_fmt_num_short(hum_val, 0)}%")
+        if precip_prob is not None:
+            sky_parts.append(f"khả năng mưa {_fmt_num_short(precip_prob, 0)}%")
+        if rain_intensity:
+            r_extra = f" ({_fmt_num_short(rain_1h_mm, 1)} mm/h)" if rain_1h_mm is not None else ""
+            sky_parts.append(f"hiện tại: {rain_intensity}{r_extra}")
+        if sky_parts:
+            zalo_lines.append(f"• 💧 Thời tiết & Độ ẩm: {', '.join(sky_parts)}")
+
+        if wind_kmh is not None:
+            w_desc = f"Gió {wind_dir} " if wind_dir else "Gió "
+            w_desc += f"cấp {wind_bft_num} ({wind_bft_label}), {_fmt_num_short(wind_kmh, 1)} km/h"
+            if gust_kmh is not None and gust_kmh >= (wind_kmh + 5.0):
+                w_desc += f" • giật {_fmt_num_short(gust_kmh, 1)} km/h"
+            zalo_lines.append(f"• 💨 Gió: {w_desc}")
+        elif wind_text_raw:
+            zalo_lines.append(f"• 💨 Gió: {wind_text_raw}")
+
+        if aqi_val is not None or pm25_val is not None:
+            aq_parts: list[str] = [f"mức {aqi_label.capitalize()}"]
+            if aqi_val is not None:
+                aq_parts.append(f"AQI {int(round(aqi_val))}")
+            if pm25_val is not None:
+                aq_parts.append(f"PM2.5 {_fmt_num_short(pm25_val, 1)} µg/m³")
+            zalo_lines.append(f"• 🍃 Chất lượng không khí: {' • '.join(aq_parts)}")
+        else:
+            zalo_lines.append("• 🍃 Chất lượng không khí: chưa cấu hình cảm biến AQI/PM2.5 (có thể thêm tại tab Thiết lập Nhà)")
+
+        if uv_val is not None:
+            zalo_lines.append(f"• ☀️ Chỉ số UV: {_fmt_num_short(uv_val, 1)} ({uv_label})")
+
+        zalo_lines.append("• 🌱 Lưu ý cây cối & sinh hoạt: " + " ".join(advice_list))
+        zalo_lines.append("Chúc cả nhà một ngày thật nhiều năng lượng ạ!")
+        zalo_msg = "\n".join(zalo_lines)
+
+        return {
+            "tts_message": tts_msg,
+            "zalo_message": zalo_msg,
+            "data": {
+                "location": location,
+                "weather_entity": weather_eid,
+                "temperature_c": temp_val,
+                "temp_low_c": low_val,
+                "temp_high_c": high_val,
+                "humidity_pct": hum_val,
+                "condition": cond_raw,
+                "wind_kmh": wind_kmh,
+                "wind_gust_kmh": gust_kmh,
+                "wind_direction": wind_dir,
+                "wind_beaufort": wind_bft_num,
+                "wind_beaufort_label": wind_bft_label,
+                "wind_text": wind_text_raw,
+                "aqi": aqi_val,
+                "aqi_label": aqi_label,
+                "aqi_tier": aqi_tier,
+                "aqi_entity": aqi_eid,
+                "pm25": pm25_val,
+                "pm25_entity": pm25_eid,
+                "uv_index": uv_val,
+                "uv_label": uv_label,
+                "rain_intensity": rain_intensity,
+                "precipitation_probability": precip_prob,
+                "advice": advice_list,
+            },
+        }
+
+    async def send_weather_briefing(
+        self,
+        *,
+        send_zalo: bool = False,
+        speak_tts: bool = False,
+        force: bool = True,
+        now_dt: datetime.datetime | None = None,
+    ) -> dict[str, Any]:
+        briefing = self.build_morning_weather_briefing(now_dt=now_dt)
+        zalo_sent = False
+        tts_spoken = False
+        if send_zalo and self._sup.notifier is not None:
+            zalo_sent = await self._sup.notifier.send(
+                title="🌤️ Dự báo thời tiết hôm nay",
+                message=briefing["zalo_message"],
+                force=force,
+                scenario="morning_weather_zalo",
+                mirror_tts=False,
+                now_dt=now_dt,
+            )
+        if speak_tts:
+            tts_spoken = await self.speak_google_home(
+                briefing["tts_message"],
+                force=force,
+                now_dt=now_dt,
+                skip_if_playing=not force,
+                scenario="morning_weather",
+                required_substrings=["Chào buổi sáng"],
+            )
+        return {
+            "zalo_sent": zalo_sent,
+            "tts_spoken": tts_spoken,
+            "message": briefing["zalo_message"],
+            "tts_message": briefing["tts_message"],
+            "data": briefing["data"],
+        }
+
     # --- 2b. Daily 21:30 Evening Briefing ---
     def build_daily_briefing_text(self, snapshot: dict[str, Any] | None = None) -> str:
         snap = snapshot or self._sup.context_engine.build_snapshot()
@@ -2549,7 +3098,7 @@ class ButlerUtilitiesEngine:
         cur_min = now_dt.hour * 60 + now_dt.minute
         fired: list[str] = []
 
-        # 9a. Morning Weather Briefing
+        # 9a. Morning Weather Briefing (rich broadcast: temp, humidity, wind, AQI/PM2.5, UV, rain & plant/outdoor care)
         weather_eid = self._weather_entity()
         if weather_eid:
             w_h, w_m = self._parse_hhmm(cfg.get("weather_time"), (6, 20))
@@ -2557,37 +3106,26 @@ class ButlerUtilitiesEngine:
             if self._last_morning_weather_date != today and cur_min >= w_min:
                 self._last_morning_weather_date = today
                 if cur_min <= w_min + 25:
-                    w_obj = self._sup.context_engine.get_state(weather_eid) or {}
-                    attrs = w_obj.get("attributes") or {}
-
-                    def _fmt_num(val: Any, unit: str, nd: int = 1) -> str:
-                        num = self._safe_float(val)
-                        if num is None:
-                            return "chưa rõ"
-                        v = round(num, nd)
-                        s = str(int(v)) if (nd == 0 or v == int(v)) else str(v).replace(".", " phẩy ")
-                        return f"{s} {unit}".strip()
-
-                    temp_s = _fmt_num(attrs.get("temperature"), "độ xê", 1)
-                    low_s = _fmt_num(attrs.get("tonight_temperature"), "độ xê", 1)
-                    high_s = _fmt_num(attrs.get("today_temperature"), "độ xê", 1)
-                    hum_s = _fmt_num(attrs.get("humidity"), "phần trăm", 0)
-                    cond = str(attrs.get("condition_text") or "").strip()
-                    cond_part = f" Thời tiết: {cond}." if cond and cond.lower() not in ("unknown", "unavailable", "none") else ""
-                    range_part = (
-                        f" Hôm nay thấp nhất {low_s}, cao nhất {high_s}."
-                        if attrs.get("tonight_temperature") is not None or attrs.get("today_temperature") is not None
-                        else ""
-                    )
-                    msg = f"Chào buổi sáng! Nhiệt độ hiện tại {temp_s}.{range_part} Độ ẩm {hum_s}.{cond_part} Chúc cả nhà một ngày tốt lành!"
-                    if await self.speak_google_home(
-                        msg,
+                    briefing = self.build_morning_weather_briefing(now_dt=now_dt)
+                    spoken = await self.speak_google_home(
+                        briefing["tts_message"],
                         now_dt=now_dt,
                         skip_if_playing=True,
                         scenario="morning_weather",
                         required_substrings=["Chào buổi sáng"],
-                    ):
+                    )
+                    if spoken:
                         fired.append("morning_weather")
+                    if bool(cfg.get("send_zalo_weather", False)) and self._sup.notifier is not None:
+                        sent_w = await self._sup.notifier.send(
+                            title="🌤️ Dự báo thời tiết sáng nay",
+                            message=briefing["zalo_message"],
+                            scenario="morning_weather_zalo",
+                            mirror_tts=False,
+                            now_dt=now_dt,
+                        )
+                        if sent_w and "morning_weather_zalo" not in fired:
+                            fired.append("morning_weather_zalo")
 
         # 9b. Holiday / Calendar Reminder
         cal_eid = str(self._routines_cfg().get("calendar_holiday") or "").strip()

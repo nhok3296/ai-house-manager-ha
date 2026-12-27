@@ -104,6 +104,11 @@ class BriefingTriggerRequest(BaseModel):
     send_zalo: bool = False
 
 
+class WeatherBriefingTriggerRequest(BaseModel):
+    send_zalo: bool = False
+    speak_tts: bool = False
+
+
 class RoomGuestRequest(BaseModel):
     room_id: str
     has_guest: bool
@@ -1264,6 +1269,16 @@ async def trigger_daily_briefing(body: BriefingTriggerRequest, request: Request)
     return {"sent": False, "message": sup.utilities.build_daily_briefing_text()}
 
 
+@router.post("/utilities/weather-briefing/send")
+async def trigger_weather_briefing(body: WeatherBriefingTriggerRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return await sup.utilities.send_weather_briefing(
+        send_zalo=bool(body.send_zalo),
+        speak_tts=bool(body.speak_tts),
+        force=True,
+    )
+
+
 @router.post("/utilities/tts/test")
 async def test_google_home_tts(body: TTSTestRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
@@ -1290,6 +1305,10 @@ def _discover_ha_entities(states: dict[str, dict[str, Any]]) -> dict[str, list[d
         "media_players": [],
         "tts_entities": [],
         "rain_sensors": [],
+        "aqi_sensors": [],
+        "pm25_sensors": [],
+        "uv_sensors": [],
+        "wind_sensors": [],
         "door_sensors": [],
         "presence_sensors": [],
         "switches": [],
@@ -1342,6 +1361,14 @@ def _discover_ha_entities(states: dict[str, dict[str, Any]]) -> dict[str, list[d
         elif domain == "sensor":
             if any(k in el for k in ("rain", "mua")) or dc == "precipitation":
                 buckets["rain_sensors"].append(item)
+            if dc == "aqi" or any(k in el for k in ("_aqi", "aqi_", "air_quality_index", "waqi", "iqair")):
+                buckets["aqi_sensors"].append(item)
+            if dc == "pm25" or any(k in el for k in ("pm25", "pm2_5", "pm_2_5", "bui_min")):
+                buckets["pm25_sensors"].append(item)
+            if any(k in el for k in ("uv_index", "_uv")):
+                buckets["uv_sensors"].append(item)
+            if dc == "wind_speed" or any(k in el for k in ("wind_speed", "toc_do_gio")):
+                buckets["wind_sensors"].append(item)
             non_ess_battery = any(
                 k in el
                 for k in (
@@ -1647,6 +1674,11 @@ async def setup_auto_generate(request: Request) -> dict[str, Any]:
             },
             "weather_and_rain": {
                 "weather_entity": weather_eid,
+                "aqi_sensor": disc["aqi_sensors"][0]["entity_id"] if disc["aqi_sensors"] else "",
+                "pm25_sensor": disc["pm25_sensors"][0]["entity_id"] if disc["pm25_sensors"] else "",
+                "uv_sensor": disc["uv_sensors"][0]["entity_id"] if disc["uv_sensors"] else "",
+                "wind_speed_sensor": disc["wind_sensors"][0]["entity_id"] if disc["wind_sensors"] else "",
+                "wind_gust_sensor": "",
                 "rain_sensor": rain_sensor,
                 "heavy_rain_sensor": "",
                 "rain_intensity_sensor": "",

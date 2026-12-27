@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.5.0 — Nâng cấp Bản tin Dự báo Thời tiết chuyên sâu (Chất lượng không khí AQI/PM2.5, Gió cấp Beaufort, UV & Khuyến nghị cây cối)
+- **Bản tin Dự báo Thời tiết sáng đầy đủ như phát thanh viên khí tượng** (`ButlerUtilitiesEngine.build_morning_weather_briefing()`):
+  - **Nhiệt độ & Thời tiết**: nhiệt độ hiện tại, biên độ thấp/cao trong ngày (hỗ trợ cả NCHMF `today_temperature`/`tonight_temperature` lẫn chuẩn HA `forecast`), độ ẩm, trạng thái tiếng Việt tự dịch đầy đủ mọi mã thời tiết chuẩn HA, khả năng mưa và lượng mưa thực tế.
+  - **Thông tin Gió chuyên sâu**: tự quy đổi `m/s` / `mph` / `kn` sang `km/h`, xác định 8 hướng gió tiếng Việt từ góc `wind_bearing` (`Bắc`, `Đông Bắc`, `Đông Nam`...), phân **cấp gió Beaufort (cấp 0–9)**, báo **gió giật (`wind_gust_speed`)** và hỗ trợ cả `wind_text` từ NCHMF.
+  - **Chất lượng không khí (AQI & bụi mịn PM2.5) + Chỉ số UV**: đọc từ cảm biến cấu hình (`aqi_sensor`, `pm25_sensor`, `uv_sensor`, `wind_speed_sensor`, `wind_gust_sensor` trong `house.weather_and_rain`, tự động được bảo vệ bởi `EntityFilter`) hoặc **tự động phát hiện** cảm biến AQI/PM2.5 ngoài trời có sẵn trong Home Assistant; phân mức chuẩn (`Tốt` / `Trung bình` / `Kém` / `Xấu` / `Rất xấu` / `Nguy hại`).
+  - **Khuyến nghị thực tế cho cây cối, đồ phơi & đi lại**: tự sinh lời khuyên sát điều kiện thực tế (gió mạnh cấp 5–6+ nhắc chằng chống/kê gọn chậu cây ban công sân thượng, mưa to nhắc kiểm tra thoát nước & che cây sợ úng, nắng nóng/UV cao nhắc tưới sáng sớm & che nắng, hanh khô nhắc tưới giữ ẩm, AQI kém/xấu nhắc đeo khẩu trang & bật máy lọc không khí).
+- **Web UI, API & AI Context**:
+  - Bổ sung API `POST /utilities/weather-briefing/send` (`send_zalo`, `speak_tts`), nút **Xem dự báo thời tiết** & **Đọc thời tiết** ngay trên tab **Tiện ích Quản gia**, cùng các ô chọn cảm biến AQI / PM2.5 / UV / Gió trong tab **Thiết lập Nhà** (tự nhận diện khi bấm Quét tự cấu hình).
+  - Nới trần độ dài TTS thông minh trong `ButlerVoiceEngine` để AI biến tấu bản tin thời tiết đầy đủ mượt mà không bị cắt bỏ, và bổ sung dữ liệu gió + AQI + UV vào ngữ cảnh `ContextEngine` cho trợ lý Chat AI.
+
 ## 3.4.0 — Chức năng Lọc & Xóa bớt Entity không cần thiết (Tiết kiệm Token AI & giảm nhiễu WebSocket)
 - **Bộ lọc Entity đa lớp (`house_manager/engines/entity_filter.py`) gắn trực tiếp vào `ContextEngine` & `EventEngine`**:
   - **Chế độ 1 chạm "Chỉ giữ entity nhà đang dùng" (`profile_only`)**: tự động quét và chỉ giữ lại đúng các `entity_id` đang phục vụ phòng, điều hòa, quạt, đèn, rèm, cửa, năng lượng, thời tiết, camera AI Vision, loa TTS và tiện ích tự thêm — cắt giảm trực tiếp từ ~1.000+ entity xuống vài chục entity thật sự cần thiết để tiết kiệm tối đa token AI.

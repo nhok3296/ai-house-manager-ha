@@ -17,7 +17,7 @@ Repository Add-on chính thức cho **Home Assistant OS / Supervised**, giúp ch
   7. **Tự tắt đèn & quạt khu vực trống bằng Camera (`camera_occupancy_auto_off`)**: xác minh AI Vision 2 lớp (chỉ chụp ảnh khi đèn/quạt đang bật và cảm biến báo trống đủ thời gian chờ) cho Phòng khách, Sân xe hoặc bất kỳ khu vực tùy chỉnh nào.
   8. **Rèm che nắng trong nhà theo khung giờ** (`08:00 / 12:00 / 16:00 / 18:00`, hỗ trợ né máy chiếu & né mở khi phòng có khách).
   9. **Tắt điều hòa buổi sáng (06:00)** (bỏ qua phòng đang tích Có khách).
-  10. **Lịch sáng & thời tiết**: đọc thời tiết sáng (chỉ khi có người ở nhà), nhắc ngày lễ, nhắc lịch cá nhân (loa nếu ở nhà / tin nhắn nếu vắng), dự báo chuyển mưa giãn cách 3 giờ.
+  10. **Bản tin Dự báo Thời tiết chuyên sâu, Ngày lễ & Lịch sáng**: đọc bản tin thời tiết buổi sáng (nhiệt độ trong ngày, độ ẩm, hướng & cấp gió Beaufort/gió giật, chất lượng không khí AQI/PM2.5, chỉ số UV, mưa và lời khuyên chăm sóc cây cối/phơi đồ/ra ngoài), nhắc ngày lễ, nhắc lịch cá nhân và cảnh báo chuyển mưa giãn cách 3 giờ.
   11. **Lịch Robot hút bụi thông minh**: nhắc trước 5p, tự khởi động, báo xong & tự về dock nếu đứng chờ.
   12. **Thông báo thiết bị công suất lớn** (máy bơm, bình nước nóng...) khi bật kèm hạn tự tắt an toàn.
   13. **Sổ Bảo trì định kỳ** & **Tiện ích tự thêm (`custom_utilities`)** ngay trên Web UI (hẹn giờ điều khiển, nhắc lịch, theo dõi cảm biến, sổ bảo trì).

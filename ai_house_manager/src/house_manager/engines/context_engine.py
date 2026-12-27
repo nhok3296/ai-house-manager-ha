@@ -626,6 +626,16 @@ class ContextEngine:
                 }
             )
 
+        wr_cfg = ((self._house_profile.get("house") or {}).get("weather_and_rain")) or {}
+        aqi_eid = str(wr_cfg.get("aqi_sensor") or "").strip()
+        pm25_eid = str(wr_cfg.get("pm25_sensor") or "").strip()
+        uv_eid = str(wr_cfg.get("uv_sensor") or "").strip()
+        wind_eid = str(wr_cfg.get("wind_speed_sensor") or "").strip()
+        aqi_val = (self._states.get(aqi_eid) or {}).get("state") if aqi_eid else w_attrs.get("aqi")
+        pm25_val = (self._states.get(pm25_eid) or {}).get("state") if pm25_eid else w_attrs.get("pm25")
+        uv_val = (self._states.get(uv_eid) or {}).get("state") if uv_eid else w_attrs.get("uv_index")
+        wind_val = (self._states.get(wind_eid) or {}).get("state") if wind_eid else w_attrs.get("wind_speed")
+
         now_dt = datetime.datetime.now()
         region = str((self._house_profile.get("house") or {}).get("climate_region") or "tropical_central")
         return {
@@ -635,8 +645,16 @@ class ContextEngine:
             "season": self.detect_season(now_dt.month, region=region),
             "weather": {
                 "condition": (weather_obj or {}).get("state"),
+                "condition_text": w_attrs.get("condition_text"),
                 "temperature": w_attrs.get("temperature"),
                 "humidity": w_attrs.get("humidity"),
+                "wind_speed": wind_val,
+                "wind_speed_unit": w_attrs.get("wind_speed_unit"),
+                "wind_bearing": w_attrs.get("wind_bearing"),
+                "wind_text": w_attrs.get("wind_text"),
+                "aqi": aqi_val,
+                "pm25": pm25_val,
+                "uv_index": uv_val,
             },
             "units": units,
         }

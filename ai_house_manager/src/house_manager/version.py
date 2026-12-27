@@ -7,8 +7,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "3.4.0"
-_FALLBACK_COMMIT = "v3.4.0"
+APP_VERSION = "3.5.0"
+_FALLBACK_COMMIT = "v3.5.0"
 _CACHED_COMMIT: str | None = None
 
 

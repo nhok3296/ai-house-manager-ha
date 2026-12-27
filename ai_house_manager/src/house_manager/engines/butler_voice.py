@@ -122,10 +122,10 @@ PREVIEW_SCENARIOS: dict[str, dict[str, Any]] = {
         "required": ["tủ lạnh", "2"],
     },
     "morning_weather": {
-        "label": "Đọc thời tiết sáng trên loa (TTS)",
+        "label": "Đọc dự báo thời tiết sáng trên loa (nhiệt độ, gió, AQI, cây cối)",
         "channel": "tts",
-        "base": "Chào buổi sáng! Nhiệt độ hiện tại 24 phẩy 5 độ xê. Hôm nay thấp nhất 21 độ xê, cao nhất 28 độ xê. Độ ẩm 78 phần trăm. Thời tiết: Nhiều mây. Chúc cả nhà một ngày tốt lành!",
-        "required": ["24", "78"],
+        "base": "Chào buổi sáng! Dự báo thời tiết hôm nay: nhiệt độ hiện tại 24 phẩy 5 độ xê, thấp nhất 21 độ xê, cao nhất 28 độ xê, độ ẩm 78 phần trăm, Nhiều mây. Gió hướng Đông Bắc, gió nhẹ đến vừa cấp 3, khoảng 15 ki lô mét một giờ. Chất lượng không khí ở mức tốt, chỉ số AQI là 34, bụi mịn PM 2 phẩy 5 là 8. Thời tiết khá dễ chịu, thuận lợi để mở cửa đón gió, phơi đồ và chăm sóc tưới cây ngoài trời ạ. Chúc cả nhà một ngày tốt lành!",
+        "required": ["Chào buổi sáng", "24", "78", "34"],
     },
     "appliance_on": {
         "label": "Báo máy bơm nước đã bật",
@@ -353,7 +353,7 @@ class ButlerVoiceEngine:
     ) -> bool:
         if not candidate or len(candidate) < 12:
             return False
-        max_len = 360 if channel == "tts" else max(700, len(base_message) * 2 + 120)
+        max_len = min(680, max(420, int(len(base_message) * 1.45) + 80)) if channel == "tts" else max(700, len(base_message) * 2 + 120)
         if len(candidate) > max_len:
             return False
         if _ENTITY_ID_RE.search(candidate):
@@ -411,10 +411,11 @@ class ButlerVoiceEngine:
         recent = list(self._recent_phrases.get(scenario, ()))[-3:]
 
         if channel == "tts":
+            sentence_guide = "2-4 câu trôi chảy như bản tin dự báo thời tiết" if scenario == "morning_weather" else "1-2 câu trôi chảy"
             channel_rule = (
                 "KÊNH PHÁT: Loa thông minh Google Home (đọc thành tiếng bằng giọng Việt). "
-                "Viết 1-2 câu trôi chảy, dễ nghe khi đọc to; KHÔNG dùng emoji, KHÔNG dùng gạch đầu dòng hay ký hiệu đặc biệt (*, #, •); "
-                "giữ nguyên cách đọc chữ tiếng Việt cho đơn vị (ví dụ 'độ xê', 'phần trăm')."
+                f"Viết {sentence_guide}, dễ nghe khi đọc to; KHÔNG dùng emoji, KHÔNG dùng gạch đầu dòng hay ký hiệu đặc biệt (*, #, •); "
+                "giữ nguyên cách đọc chữ tiếng Việt cho đơn vị (ví dụ 'độ xê', 'phần trăm', 'ki lô mét một giờ')."
             )
         else:
             channel_rule = (
@@ -469,7 +470,7 @@ class ButlerVoiceEngine:
                 sys_prompt,
                 user_prompt,
                 temperature=0.78,
-                max_tokens=300 if channel == "zalo" else 180,
+                max_tokens=320 if channel == "zalo" else (280 if scenario == "morning_weather" else 180),
                 timeout_sec=self.ai_timeout_sec,
             )
             cleaned = self._sanitize_output(raw_text, channel)

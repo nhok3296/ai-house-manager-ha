@@ -1878,6 +1878,8 @@
               </span>
               <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
                 <button class="btn btn-sm btn-sky" id="btn-filter-builtin" title="Ẩn các tiện ích chưa có thiết bị trong nhà bạn">Đang hiện: Phù hợp nhà bạn</button>
+                <button class="btn btn-sm" id="btn-preview-weather" title="Xem bản tin dự báo thời tiết gồm nhiệt độ, gió, chất lượng không khí AQI & lưu ý cây cối">Xem dự báo thời tiết</button>
+                <button class="btn btn-sm btn-sky" id="btn-speak-weather" title="Đọc bản tin dự báo thời tiết đầy đủ ra loa Google Home ngay">Đọc thời tiết</button>
                 <button class="btn btn-sm" id="btn-preview-solar">Xem tổng kết PV</button>
                 <button class="btn btn-sm" id="btn-preview-briefing">Xem bản tin tối</button>
                 <button class="btn btn-sm btn-primary" id="btn-send-briefing">Gửi bản tin Zalo</button>
@@ -2167,7 +2169,22 @@
               </div>
               <div>
                 <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Entity thời tiết chính (weather.*)</label>
-                <input id="setup-weather-entity" class="select mono" style="width:100%;" placeholder="weather.forecast_home"/>
+                <input id="setup-weather-entity" list="ha-entities-datalist" class="select mono" style="width:100%;" placeholder="weather.forecast_home"/>
+              </div>
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Cảm biến chất lượng không khí AQI (tùy chọn — bỏ trống tự tìm)</label>
+                <input id="setup-aqi-entity" list="ha-entities-datalist" class="select mono" style="width:100%;" placeholder="sensor.waqi_da_nang / sensor.*_aqi"/>
+              </div>
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Cảm biến bụi mịn PM2.5 (tùy chọn)</label>
+                <input id="setup-pm25-entity" list="ha-entities-datalist" class="select mono" style="width:100%;" placeholder="sensor.*_pm25"/>
+              </div>
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Cảm biến UV &amp; Tốc độ gió (tùy chọn — bỏ trống tự lấy từ weather.*)</label>
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
+                  <input id="setup-uv-entity" list="ha-entities-datalist" class="select mono" style="width:100%;" placeholder="sensor.*_uv_index"/>
+                  <input id="setup-wind-entity" list="ha-entities-datalist" class="select mono" style="width:100%;" placeholder="sensor.*_wind_speed"/>
+                </div>
               </div>
               <div>
                 <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">TTS Entity (đọc loa)</label>
@@ -2805,6 +2822,28 @@
     });
 
     // Utilities actions
+    if ($('btn-preview-weather')) {
+      $('btn-preview-weather').addEventListener('click', async function() {
+        this.disabled = true;
+        try {
+          const r = await api('/utilities/weather-briefing/send', { method: 'POST', body: JSON.stringify({ send_zalo: false, speak_tts: false }) });
+          $('briefing-preview-box').textContent = (r.message || '') + (r.tts_message ? `\n\n🔊 Bản đọc loa TTS:\n${r.tts_message}` : '');
+        } catch (e) { showToast('Lỗi tạo dự báo thời tiết: ' + e.message, 'err'); }
+        finally { this.disabled = false; }
+      });
+    }
+    if ($('btn-speak-weather')) {
+      $('btn-speak-weather').addEventListener('click', async function() {
+        this.disabled = true;
+        try {
+          const r = await api('/utilities/weather-briefing/send', { method: 'POST', body: JSON.stringify({ send_zalo: false, speak_tts: true }) });
+          $('briefing-preview-box').textContent = (r.message || '') + (r.tts_message ? `\n\n🔊 Bản đọc loa TTS:\n${r.tts_message}` : '');
+          showToast(r.tts_spoken ? 'Đã phát bản tin dự báo thời tiết lên loa!' : 'Không phát được loa (kiểm tra cấu hình TTS hoặc giờ yên tĩnh)', r.tts_spoken ? 'ok' : 'warn');
+        } catch (e) { showToast('Lỗi đọc thời tiết trên loa: ' + e.message, 'err'); }
+        finally { this.disabled = false; }
+      });
+    }
+
     $('btn-preview-solar').addEventListener('click', async function() {
       this.disabled = true;
       try {
@@ -4025,6 +4064,10 @@
         $('setup-climate-region').value = house.climate_region || 'tropical_central';
         $('setup-notify-service').value = notif.domain && notif.service ? `${notif.domain}.${notif.service}` : 'zalo_bot.send_message';
         $('setup-weather-entity').value = wr.weather_entity || '';
+        if ($('setup-aqi-entity')) $('setup-aqi-entity').value = wr.aqi_sensor || '';
+        if ($('setup-pm25-entity')) $('setup-pm25-entity').value = wr.pm25_sensor || '';
+        if ($('setup-uv-entity')) $('setup-uv-entity').value = wr.uv_sensor || '';
+        if ($('setup-wind-entity')) $('setup-wind-entity').value = wr.wind_speed_sensor || '';
         $('setup-tts-entity').value = tts.tts_entity || '';
         $('setup-speaker-entity').value = tts.speaker_entity || '';
         if ($('setup-nap-start')) $('setup-nap-start').value = nap.start_time || tts.nap_start_time || '12:00';
@@ -4401,6 +4444,10 @@
         hp.house.climate_region = $('setup-climate-region').value || 'tropical_central';
         hp.house.weather_and_rain = hp.house.weather_and_rain || {};
         hp.house.weather_and_rain.weather_entity = $('setup-weather-entity').value.trim();
+        if ($('setup-aqi-entity')) hp.house.weather_and_rain.aqi_sensor = $('setup-aqi-entity').value.trim();
+        if ($('setup-pm25-entity')) hp.house.weather_and_rain.pm25_sensor = $('setup-pm25-entity').value.trim();
+        if ($('setup-uv-entity')) hp.house.weather_and_rain.uv_sensor = $('setup-uv-entity').value.trim();
+        if ($('setup-wind-entity')) hp.house.weather_and_rain.wind_speed_sensor = $('setup-wind-entity').value.trim();
 
         const svcStr = $('setup-notify-service').value.trim();
         if (svcStr.includes('.')) {
