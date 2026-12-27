@@ -32,12 +32,17 @@ Sau khi bật Add-on và mở mục **Quản gia AI** trên thanh sidebar → ch
   - **Nhắc lịch / Uống thuốc / Việc gia đình** (gửi Zalo và/hoặc đọc loa Google Home bằng giọng AI tự nhiên).
   - **Theo dõi cảm biến / Trạng thái thiết bị** (báo khi vừa bật, cửa mở lâu, vượt ngưỡng số, kèm hành động tự động tùy chọn).
   - **Sổ bảo trì định kỳ** (lưu bền trong SQLite, không cần tạo `input_button` trên HA trước).
-- Các tiện ích nâng cao dựng sẵn tự động lọc theo thiết bị thực có của nhà bạn và cho phép bấm **Sửa giờ** trực tiếp trên giao diện.
+- Các tiện ích nâng cao dựng sẵn tự động lọc theo thiết bị thực có của nhà bạn và cho phép bấm **Sửa giờ** trực tiếp trên giao diện, gồm cả **Giờ ngủ trưa yên tĩnh (`nap_quiet_tts`, mặc định `12:00–14:00`, tắt loa chỉ gửi Zalo)** và **Tự tắt đèn & quạt khu vực trống bằng Camera (`camera_occupancy_auto_off`, xác minh AI Vision 2 lớp)**.
 
-## 5. Chế độ vận hành (`mode`)
+## 6. Chế độ vận hành (`mode`) & An toàn khẩn cấp
 - `readonly`: Chỉ đọc trạng thái, phân tích & cảnh báo (không điều khiển thiết bị) — khuyến nghị khi mới thiết lập.
 - `stage2_basic`: Cho phép điều khiển đèn, quạt, rèm, robot hút bụi và gửi thông báo.
-- `full_auto`: Cho phép tối ưu điều hòa 2 chiều (`23–30°C`), quạt, đèn, rèm, robot, loa TTS và gửi thông báo (vẫn khóa cứng cấm Modbus, khóa cửa, tự động an toàn).
+- `full_auto`: Cho phép tối ưu điều hòa 2 chiều (`23–30°C`), quạt, đèn, rèm, robot, loa TTS và gửi thông báo (vẫn khóa cứng bất biến `IMMUTABLE_SAFETY_INVARIANTS` cấm Modbus, khóa cửa, tự động an toàn, inverter/SOC).
+- **Dừng khẩn cấp (Kill Switch)**: bấm nút đỏ **Kill Switch** trên thanh Topbar Web UI (hoặc gọi `POST /safety/kill-switch`) để đóng băng ngay lập tức 100% lệnh điều khiển ở cả `PolicyEngine` và `HARestClient.call_service` (vẫn giữ thông báo Zalo/TTS). Trạng thái Kill Switch được **lưu bền trong SQLite** và tự phục hồi ngay khi Add-on khởi động lại.
+- **Hạn mức tốc độ tách nhóm**: hệ thống tách riêng 4 nhóm hạn mức (`ai`, `security`, `user`, `preset_rule`) và giữ suất nguyên tử ngay lúc kiểm tra, đảm bảo AI không bao giờ tranh suất của đèn răn đe an ninh, lệnh người dùng hay quy tắc tắt điện cài sẵn.
 
-## 6. Mở giao diện trên điện thoại & máy tính
-- Bật **Show in sidebar** trên trang thông tin Add-on → mục **Quản gia AI** sẽ xuất hiện trực tiếp trong menu trái của Home Assistant (truy cập qua HA Ingress an toàn mà không cần mở thêm cổng).
+## 7. Mở giao diện trên điện thoại & Bảo mật mạng (`api_secret_token`)
+- Bật **Show in sidebar** trên trang thông tin Add-on → mục **Quản gia AI** sẽ xuất hiện trực tiếp trong menu trái của Home Assistant (truy cập qua HA Ingress an toàn mà không cần mở cổng `8765`).
+- Nếu bạn chủ động mở cổng `8765/tcp` để gọi API trực tiếp từ mạng LAN:
+  - Add-on áp dụng chế độ **Fail-Closed** (`proxy_headers=False`, chỉ tin IP socket cục bộ `127.0.0.1`, `::1` và HA Ingress `172.30.32.2`).
+  - Mọi truy cập từ IP ngoài nếu **chưa đặt `api_secret_token`** sẽ bị từ chối `403 Forbidden`; khi đã đặt `api_secret_token`, bắt buộc gửi kèm header `Authorization: Bearer <api_secret_token>`.
