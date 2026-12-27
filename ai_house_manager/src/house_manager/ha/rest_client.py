@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+# Services allowed even when Emergency Kill Switch is ON (notifications/alerts/camera snapshot/manual maint mark)
+_KILL_SWITCH_EXEMPT_DOMAINS: frozenset[str] = frozenset({"zalo_bot", "notify", "tts", "input_button"})
+_KILL_SWITCH_EXEMPT_SERVICES: frozenset[str] = frozenset({"camera.snapshot"})
 
 
 class HARestClient:
@@ -25,6 +29,11 @@ class HARestClient:
         self._timeout = timeout_sec
         self._verify_ssl = verify_ssl
         self._client: httpx.AsyncClient | None = None
+        self._kill_switch_checker: Callable[[], bool] | None = None
+
+    def set_kill_switch_checker(self, checker: Callable[[], bool] | None) -> None:
+        """Attach defense-in-depth Kill Switch gate blocking all direct device control calls."""
+        self._kill_switch_checker = checker
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -77,11 +86,20 @@ class HARestClient:
         return []
 
     async def get_state(self, entity_id: str) -> dict[str, Any]:
-        """Fetch a single entity state."""
-        client = await self._get_client()
-        resp = await client.get(f"/api/states/{entity_id}")
-        resp.raise_for_status()
-        return resp.json()
+        """Fetch a single entity state with stale-socket retry."""
+        for attempt in range(2):
+            client = await self._get_client()
+            try:
+                resp = await client.get(f"/api/states/{entity_id}")
+                resp.raise_for_status()
+                return resp.json()
+            except (httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                if attempt == 0:
+                    logger.debug("Retrying HA get_state(%s) after transient %s", entity_id, type(exc).__name__)
+                    await self.close()
+                    continue
+                raise
+        return {}
 
     async def get_services(self) -> list[dict[str, Any]]:
         """Fetch all available domains and services from Home Assistant."""
@@ -97,7 +115,18 @@ class HARestClient:
         service: str,
         service_data: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Invoke a Home Assistant service with generous timeout and stale-connection retry."""
+        """Invoke a Home Assistant service with defense-in-depth Kill Switch guard and stale-socket retry."""
+        dom_l = domain.strip().lower()
+        srv_l = service.strip().lower()
+        if (
+            self._kill_switch_checker is not None
+            and self._kill_switch_checker()
+            and dom_l not in _KILL_SWITCH_EXEMPT_DOMAINS
+            and f"{dom_l}.{srv_l}" not in _KILL_SWITCH_EXEMPT_SERVICES
+        ):
+            raise RuntimeError(
+                f"Kill Switch khẩn cấp đang BẬT — từ chối gọi trực tiếp {domain}.{service}"
+            )
         call_timeout = max(float(self._timeout), 25.0)
         for attempt in range(2):
             client = await self._get_client()
@@ -125,11 +154,20 @@ class HARestClient:
         return []
 
     async def get_camera_snapshot(self, camera_entity_id: str) -> bytes:
-        """Fetch raw JPEG bytes from Home Assistant camera_proxy."""
-        client = await self._get_client()
-        resp = await client.get(f"/api/camera_proxy/{camera_entity_id}")
-        resp.raise_for_status()
-        return resp.content
+        """Fetch raw JPEG bytes from Home Assistant camera_proxy with stale-socket retry."""
+        for attempt in range(2):
+            client = await self._get_client()
+            try:
+                resp = await client.get(f"/api/camera_proxy/{camera_entity_id}")
+                resp.raise_for_status()
+                return resp.content
+            except (httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                if attempt == 0:
+                    logger.debug("Retrying HA get_camera_snapshot(%s) after transient %s", camera_entity_id, type(exc).__name__)
+                    await self.close()
+                    continue
+                raise
+        return b""
 
     async def capture_and_fetch_snapshot(
         self,

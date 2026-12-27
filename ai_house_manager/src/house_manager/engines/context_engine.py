@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
 import time
 from typing import Any
@@ -141,7 +142,7 @@ class ContextEngine:
         """Build a structured, token-efficient snapshot of the house for AI & APIs (1s read cache)."""
         now_ts = time.time()
         if self._snapshot_cache is not None and (now_ts - self._snapshot_cache_ts) < 1.0:
-            return dict(self._snapshot_cache)
+            return copy.deepcopy(self._snapshot_cache)
 
         presence: list[dict[str, Any]] = []
         active_devices: list[dict[str, Any]] = []
@@ -262,7 +263,7 @@ class ContextEngine:
         }
         self._snapshot_cache = snapshot
         self._snapshot_cache_ts = now_ts
-        return dict(snapshot)
+        return copy.deepcopy(snapshot)
 
     def _build_energy_summary(self) -> dict[str, Any]:
         key_map = (

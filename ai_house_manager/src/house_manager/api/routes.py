@@ -66,6 +66,11 @@ class ModeSwitchRequest(BaseModel):
     persist: bool = True
 
 
+class KillSwitchRequest(BaseModel):
+    enabled: bool
+    reason: str = ""
+
+
 class AutostartRequest(BaseModel):
     enabled: bool
     minimized: bool = True
@@ -572,6 +577,18 @@ async def get_mode(request: Request) -> dict[str, Any]:
     return {"mode": sup.current_mode}
 
 
+@router.get("/safety/kill-switch")
+async def get_kill_switch(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return sup.get_kill_switch_state()
+
+
+@router.post("/safety/kill-switch")
+async def set_kill_switch(body: KillSwitchRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return await sup.set_kill_switch(body.enabled, reason=body.reason)
+
+
 @router.post("/mode")
 async def set_mode(body: ModeSwitchRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
@@ -639,7 +656,7 @@ async def verify_camera(camera_key: str, request: Request, trigger_alert: bool =
     """Capture snapshot from camera and verify via AI Vision (default dry-run trigger_alert=false)."""
     sup = request.app.state.supervisor
     try:
-        async with sup._eval_lock:
+        async with sup._vision_lock:
             return await sup.verify_camera_security(camera_key, trigger_alert=trigger_alert)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

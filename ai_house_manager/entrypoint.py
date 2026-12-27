@@ -105,6 +105,7 @@ def main() -> None:
     _set_opt("OLLAMA_VISION_MODEL", "ollama_vision_model", "")
 
     _set_opt("ZALO_ENABLED", "zalo_enabled", "true")
+    _set_opt("API_SECRET_TOKEN", "api_secret_token", "")
     _set_opt("LOG_LEVEL", "log_level", "INFO")
 
     print(
@@ -120,8 +121,7 @@ def main() -> None:
         "house_manager.main:app",
         host="0.0.0.0",
         port=8765,
-        proxy_headers=True,
-        forwarded_allow_ips="*",
+        proxy_headers=False,
         log_level=os.environ.get("LOG_LEVEL", "INFO").lower(),
     )
 

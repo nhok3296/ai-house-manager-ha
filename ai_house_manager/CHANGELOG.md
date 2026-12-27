@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.6.2 — Bản vá An toàn, Bảo mật & Đồng thời khẩn cấp (Security & Safety Hotfix)
+- **Khóa bất biến `IMMUTABLE_SAFETY_INVARIANTS` trong Python & sửa lỗi glob `*soc*`**:
+  - Mọi domain/dịch vụ/entity nguy hiểm (`modbus`, `lock`, `automation`, `*inverter*`, `*soc*`, `*camera*`...) được khóa cứng trong `PolicyEngine` — không thể bị xóa hay vô hiệu hóa kể cả khi file `policies.yaml` hay `POST /setup/config` gửi lên cấu hình rỗng.
+  - Sửa khớp `*soc*`: loại chuỗi `socket`/`sockets` trước khi kiểm tra để **không chặn nhầm ổ cắm thông minh (`switch.*socket*`)**, đồng thời vẫn chặn 100% `number.soc_limit`, `number.socmin`, `select.soc_mode`, `switch.soc_control`.
+- **Xác thực API Fail-Closed & tắt `proxy_headers=False`**:
+  - Tắt `proxy_headers=False` trong `uvicorn` để header `X-Forwarded-For` không bao giờ giả mạo được IP thật của socket.
+  - Middleware chỉ tin cậy **peer IP TCP thật** là loopback (`127.0.0.1`, `::1`) hoặc HA Supervisor Ingress (`172.30.32.2`) — tuyệt đối không tin `X-Ingress-Path`. Mọi truy cập từ IP ngoài nếu chưa đặt `api_secret_token` sẽ bị **từ chối ngay (`403 Forbidden`)**; nếu đã đặt token thì bắt buộc `Authorization: Bearer <token>` (`401` nếu sai).
+- **Kill Switch khẩn cấp bền qua restart (khóa 2 lớp `PolicyEngine` + `HARestClient`)**:
+  - Thêm nút **Dừng khẩn (Kill Switch)** trên thanh Topbar Web UI và API `GET/POST /safety/kill-switch`.
+  - Lưu bền trong SQLite và nạp trước khi khởi chạy Watchdog/Utilities → giữ nguyên trạng thái đóng băng ngay cả khi Add-on restart; khóa đồng thời ở cả `PolicyEngine` và `HARestClient.call_service` (vẫn cho phép gửi thông báo cảnh báo Zalo/TTS).
+- **Global Rate Limiter + Xếp hàng pacing tắt cả nhà (`execute_plan_paced`)**:
+  - Chặn vòng lặp AI spam quá 15 lệnh/phút, nhưng luồng tắt hàng loạt khi vắng nhà (`away_mode` / `room_away`) xếp hàng chạy dần qua từng cửa sổ để tắt sạch >30 thiết bị mà không bỏ sót giữa chừng (và dừng tức thì nếu bật Kill Switch).
+- **Ổn định đồng thời & kết nối HA**:
+  - Thêm **Per-Entity Lock** trong `ActionGateway`, tách riêng `_vision_lock` khỏi `_eval_lock`, bảo vệ snapshot cache bằng `deepcopy`, thêm application-level HA WebSocket `ping`/`pong` (hết báo stale giả ban đêm), và thêm retry socket cho `get_state` / `get_camera_snapshot`.
+
 ## 2.6.1 — Hiển thị nguồn AI Chính / Dự phòng trên cả bảng Quyết định & Lệnh thực thi
 - **Cột `Nguồn AI` mới trong cả 2 bảng Lịch sử** (`Quyết định gần đây của Quản gia` & `Nhật ký Thực thi & Kiểm duyệt Policy`):
   - Hiển thị rõ huy hiệu **`AI Chính`** (xanh lá) hay **`AI Dự phòng`** (vàng cam) kèm đúng tên nhà cung cấp & model đã chạy (ví dụ `ai_proxy_router / auto-ai`, `9router / kr/claude-haiku-4.5`, hoặc `ollama / qwen2.5:7b`), phân biệt rõ với **`Quy tắc`** (tiện ích tự động không dùng LLM) và **`Thủ công`**.

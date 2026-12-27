@@ -130,6 +130,7 @@ limits:
     max_step_change_pct: 35
     speed_adjust_cooldown_sec: 300
   action_cooldown_sec: 120
+  global_rate_limit_per_min: 15
   max_actions_per_plan: 5
   verify_timeout_sec: 6
   verify_poll_interval_sec: 0.5

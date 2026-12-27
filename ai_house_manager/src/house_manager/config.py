@@ -49,6 +49,7 @@ class EnvSettings(BaseSettings):
 
     app_host: str = Field(default="127.0.0.1", alias="APP_HOST")
     app_port: int = Field(default=8765, alias="APP_PORT")
+    api_secret_token: str = Field(default="", alias="API_SECRET_TOKEN")
     orchestrator_mode: str = Field(default="readonly", alias="ORCHESTRATOR_MODE")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     db_path: str = Field(default="data/house_manager.db", alias="DB_PATH")

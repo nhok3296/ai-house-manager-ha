@@ -1501,9 +1501,10 @@ class ButlerUtilitiesEngine:
 
             turned_off: list[str] = []
             if actions and auto_off and self._sup.current_mode in ("stage2_basic", "full_auto"):
-                for i in range(0, len(actions), 5):
-                    exec_res = await self._sup.action_gateway.execute_plan(actions[i : i + 5], mode=self._sup.current_mode)
-                    turned_off.extend(r.entity_id for r in exec_res if r.allowed and r.executed and r.entity_id)
+                exec_res = await self._sup.action_gateway.execute_plan_paced(
+                    actions, mode=self._sup.current_mode, batch_size=5
+                )
+                turned_off.extend(r.entity_id for r in exec_res if r.allowed and r.executed and r.entity_id)
 
             mins = max(1, int(round(delay_sec / 60)))
             if turned_off:
@@ -2124,9 +2125,10 @@ class ButlerUtilitiesEngine:
 
         turned_off: list[str] = []
         if actions and bool(cfg.get("auto_turn_off_indoor", True)) and self._sup.current_mode in ("stage2_basic", "full_auto"):
-            for i in range(0, len(actions), 5):
-                results = await self._sup.action_gateway.execute_plan(actions[i : i + 5], mode=self._sup.current_mode)
-                turned_off.extend(r.entity_id for r in results if r.allowed and r.executed and r.entity_id)
+            results = await self._sup.action_gateway.execute_plan_paced(
+                actions, mode=self._sup.current_mode, batch_size=5
+            )
+            turned_off.extend(r.entity_id for r in results if r.allowed and r.executed and r.entity_id)
 
         open_doors = self._open_exterior_doors()
         lock_eid = self._main_lock_entity()

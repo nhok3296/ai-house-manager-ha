@@ -1159,7 +1159,7 @@
         text-overflow: ellipsis;
       }
       .btn-mobile-hide { display: none; }
-      #btn-sync-ha, #btn-test-zalo {
+      #btn-sync-ha, #btn-test-zalo, #btn-kill-switch {
         padding: 8px 10px;
         min-height: 38px;
         min-width: 38px;
@@ -1406,6 +1406,10 @@
             <button class="mode-btn" data-mode="stage2_basic">Cơ bản</button>
             <button class="mode-btn" data-mode="full_auto">Tự động</button>
           </div>
+          <button class="btn btn-sm" id="btn-kill-switch" title="Dừng khẩn cấp toàn bộ điều khiển thiết bị (Kill Switch)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <span class="btn-mobile-hide" id="btn-kill-switch-label">Dừng khẩn</span>
+          </button>
           <button class="btn btn-sky btn-sm" id="btn-sync-ha" title="Đồng bộ HA">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
             <span class="btn-mobile-hide">Đồng bộ HA</span>
@@ -1418,6 +1422,10 @@
       </header>
 
       <main class="viewport">
+        <div id="kill-switch-banner" style="display:none; margin-bottom:12px; padding:10px 14px; border-radius:var(--radius-md); background:rgba(239,68,68,0.16); border:1px solid rgba(239,68,68,0.55); color:#fecaca; font-size:13px; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+          <span><strong>KILL SWITCH KHẨN CẤP ĐANG BẬT:</strong> Toàn bộ lệnh điều khiển thiết bị từ AI &amp; tiện ích đã bị đóng băng (trạng thái được giữ kể cả khi khởi động lại Add-on).</span>
+          <button class="btn btn-sm btn-danger" id="btn-kill-switch-resume">Mở lại điều khiển</button>
+        </div>
         <!-- VIEW 1: OVERVIEW -->
         <section class="view-panel active" id="view-overview">
           <div class="kpi-grid">
@@ -3556,6 +3564,45 @@
       }).join('');
     }
 
+    let _killSwitchActive = false;
+    function updateKillSwitchUI(ks) {
+      _killSwitchActive = Boolean(ks && ks.enabled);
+      const btn = $('btn-kill-switch');
+      const lbl = $('btn-kill-switch-label');
+      const banner = $('kill-switch-banner');
+      if (btn) {
+        btn.className = _killSwitchActive ? 'btn btn-danger btn-sm' : 'btn btn-sm';
+        btn.title = _killSwitchActive
+          ? 'Kill Switch ĐANG BẬT — Bấm để mở lại điều khiển'
+          : 'Dừng khẩn cấp toàn bộ điều khiển thiết bị (Kill Switch)';
+      }
+      if (lbl) lbl.textContent = _killSwitchActive ? 'ĐANG DỪNG' : 'Dừng khẩn';
+      if (banner) banner.style.display = _killSwitchActive ? 'flex' : 'none';
+    }
+
+    async function toggleKillSwitch(targetEnabled) {
+      const msg = targetEnabled
+        ? 'Bật Kill Switch khẩn cấp? Toàn bộ điều khiển thiết bị (AI, tiện ích, tự tắt) sẽ bị đóng băng ngay lập tức kể cả sau khi khởi động lại.'
+        : 'Tắt Kill Switch và cho phép Quản gia điều khiển thiết bị trở lại theo chế độ đang chọn?';
+      if (!confirm(msg)) return;
+      try {
+        const res = await api('/safety/kill-switch', {
+          method: 'POST',
+          body: JSON.stringify({ enabled: targetEnabled, reason: targetEnabled ? 'Bật từ Web UI' : '' }),
+        });
+        updateKillSwitchUI(res);
+        showToast(
+          targetEnabled ? 'Đã BẬT Kill Switch — đóng băng mọi điều khiển!' : 'Đã tắt Kill Switch — hoạt động lại bình thường.',
+          targetEnabled ? 'err' : 'ok'
+        );
+      } catch (e) {
+        showToast('Lỗi đổi trạng thái Kill Switch: ' + e.message, 'err');
+      }
+    }
+
+    if ($('btn-kill-switch')) $('btn-kill-switch').addEventListener('click', () => toggleKillSwitch(!_killSwitchActive));
+    if ($('btn-kill-switch-resume')) $('btn-kill-switch-resume').addEventListener('click', () => toggleKillSwitch(false));
+
     // Main Polling Loop
     async function pollAll(force = false) {
       if (STATE.polling) return;
@@ -3571,9 +3618,10 @@
         ]);
         renderUtilities(utilSt);
 
-        // Clock & mode
+        // Clock, mode & emergency Kill Switch
         $('live-clock').textContent = ctx.local_time || new Date().toLocaleTimeString('vi-VN');
         updateModeButtons(h.mode || 'readonly');
+        updateKillSwitchUI(h.kill_switch || { enabled: false });
 
         // Sidebar status
         const wsOk = Boolean(h.ha_ws_connected);

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import hmac
+import os
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from house_manager.api.routes import router
 from house_manager.config import AppConfig
@@ -80,6 +83,7 @@ def build_supervisor(config: AppConfig) -> Supervisor:
         fallback_cooldown_sec=float(llm_cfg.get("fallback_cooldown_sec", 300)),
     )
     policy_engine = PolicyEngine(config.policies, energy_limits=energy_cfg)
+    ha_rest.set_kill_switch_checker(lambda: policy_engine.kill_switch_active)
     action_gateway = ActionGateway(
         ha_client=ha_rest,
         policy_engine=policy_engine,
@@ -116,6 +120,35 @@ def build_supervisor(config: AppConfig) -> Supervisor:
     )
 
 
+_TRUSTED_LOCAL_PEERS: frozenset[str] = frozenset({"127.0.0.1", "::1", "172.30.32.2", "testclient"})
+
+
+def _check_request_auth(request: Request, configured_token: str) -> JSONResponse | None:
+    """Fail-closed API auth middleware trusting ONLY real TCP peer IP (loopback or HA Ingress 172.30.32.2).
+    Never trusts X-Ingress-Path or X-Forwarded-For headers."""
+    peer_ip = (request.client.host if request.client else "").strip()
+    if peer_ip in _TRUSTED_LOCAL_PEERS:
+        return None
+    token = (configured_token or "").strip()
+    if not token:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": (
+                    "Truy cập trực tiếp từ mạng ngoài bị từ chối (fail-closed) khi chưa cấu hình "
+                    "api_secret_token. Hãy truy cập qua Home Assistant Ingress."
+                )
+            },
+        )
+    auth_hdr = (request.headers.get("authorization") or "").strip()
+    if not auth_hdr.lower().startswith("bearer "):
+        return JSONResponse(status_code=401, content={"detail": "Thiếu Bearer Token xác thực."})
+    provided = auth_hdr[7:].strip()
+    if not provided or not hmac.compare_digest(provided, token):
+        return JSONResponse(status_code=401, content={"detail": "API Token không hợp lệ."})
+    return None
+
+
 def create_app() -> FastAPI:
     config = AppConfig()
     setup_logging(config.log_dir, level=config.env.log_level)
@@ -132,9 +165,18 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="AI House Manager",
-        version=str(config.settings.get("app", {}).get("version", "2.6.1")),
+        version=str(config.settings.get("app", {}).get("version", "2.6.2")),
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def api_auth_middleware(request: Request, call_next):
+        env_token = os.getenv("API_SECRET_TOKEN", "").strip() or config.env.api_secret_token
+        denied = _check_request_auth(request, env_token)
+        if denied is not None:
+            return denied
+        return await call_next(request)
+
     app.include_router(router)
     return app
 

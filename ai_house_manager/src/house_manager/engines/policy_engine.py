@@ -4,11 +4,80 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Hardcoded immutable safety floor — CANNOT be removed or weakened by policies.yaml or POST /setup/config
+IMMUTABLE_FORBIDDEN_DOMAINS: frozenset[str] = frozenset(
+    {
+        "modbus",
+        "lock",
+        "alarm_control_panel",
+        "homeassistant",
+        "hassio",
+        "supervisor",
+        "automation",
+        "python_script",
+        "shell_command",
+        "number",
+        "select",
+        "button",
+        "input_boolean",
+        "input_number",
+        "update",
+    }
+)
+
+IMMUTABLE_FORBIDDEN_SERVICES: frozenset[str] = frozenset(
+    {
+        "modbus.write_register",
+        "modbus.write_coil",
+        "lock.unlock",
+        "lock.open",
+        "alarm_control_panel.alarm_disarm",
+        "automation.turn_off",
+        "automation.reload",
+        "homeassistant.restart",
+        "homeassistant.stop",
+        "homeassistant.reload_all",
+    }
+)
+
+IMMUTABLE_PROTECTED_PATTERNS: tuple[str, ...] = (
+    "*inverter*",
+    "*modbus*",
+    "*soc*",
+    "*discharge*",
+    "*charge_current*",
+    "*giam_dong*",
+    "*offgrid_load_shed*",
+    "*camera*",
+    "*frigate*",
+    "*lock*",
+    "automation.an_toan_*",
+    "automation.giam_dong_*",
+    "lock.*",
+)
+
+NOTIFICATION_ONLY_DOMAINS: frozenset[str] = frozenset({"notify", "zalo_bot", "tts"})
+
+_SOCKET_WORD_RE = re.compile(r"sockets?", re.IGNORECASE)
+
+
+def matches_protected_pattern(entity_id: str, pattern: str) -> bool:
+    """Match entity_id against a protection glob without false-blocking 'socket' plugs on '*soc*'."""
+    eid_l = entity_id.lower()
+    pat_l = pattern.lower()
+    if pat_l == "*soc*":
+        # Strip 'socket'/'sockets' before matching '*soc*' so smart plugs are allowed
+        # while number.soc_limit, number.socmin, select.soc_mode, switch.soc_control remain blocked!
+        eid_l = _SOCKET_WORD_RE.sub("", eid_l)
+    return fnmatch.fnmatch(eid_l, pat_l)
 
 
 @dataclass
@@ -40,13 +109,69 @@ class PolicyDecision:
 class PolicyEngine:
     """Validates every proposed action against safety invariants, mode permissions, and limits."""
 
-    def __init__(self, policies: dict[str, Any], energy_limits: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        policies: dict[str, Any],
+        energy_limits: dict[str, Any] | None = None,
+        rate_limit_window_sec: float = 60.0,
+    ) -> None:
         self._policies = policies
         self._energy_limits = energy_limits or {}
         self._cooldowns: dict[tuple[str, str], float] = {}
+        self._kill_switch_active: bool = False
+        self._kill_switch_reason: str = ""
+        self._kill_switch_updated_at: float = 0.0
+        self._rate_limit_window_sec: float = max(0.05, float(rate_limit_window_sec))
+        self._global_exec_timestamps: deque[float] = deque()
 
     def update_policies(self, policies: dict[str, Any]) -> None:
         self._policies = policies
+
+    @property
+    def kill_switch_active(self) -> bool:
+        return self._kill_switch_active
+
+    def set_kill_switch(self, enabled: bool, reason: str = "") -> dict[str, Any]:
+        self._kill_switch_active = bool(enabled)
+        self._kill_switch_reason = (reason or "").strip() if enabled else ""
+        self._kill_switch_updated_at = time.time()
+        logger.warning(
+            "Emergency Kill Switch %s%s",
+            "ACTIVATED" if self._kill_switch_active else "DEACTIVATED",
+            f" ({self._kill_switch_reason})" if self._kill_switch_reason else "",
+        )
+        return self.get_kill_switch_state()
+
+    def get_kill_switch_state(self) -> dict[str, Any]:
+        return {
+            "enabled": self._kill_switch_active,
+            "reason": self._kill_switch_reason,
+            "updated_at": self._kill_switch_updated_at,
+        }
+
+    def _prune_global_rate_window(self, now: float) -> None:
+        cutoff = now - self._rate_limit_window_sec
+        while self._global_exec_timestamps and self._global_exec_timestamps[0] < cutoff:
+            self._global_exec_timestamps.popleft()
+
+    def get_global_rate_limit(self) -> int:
+        limits = self._policies.get("limits", {})
+        try:
+            return max(0, int(limits.get("global_rate_limit_per_min", 15)))
+        except (TypeError, ValueError):
+            return 15
+
+    def seconds_until_rate_limit_slot(self) -> float:
+        """Return seconds to wait until a global rate-limit slot opens (0.0 if available now)."""
+        max_per_win = self.get_global_rate_limit()
+        if max_per_win <= 0:
+            return 0.0
+        now = time.time()
+        self._prune_global_rate_window(now)
+        if len(self._global_exec_timestamps) < max_per_win:
+            return 0.0
+        oldest = self._global_exec_timestamps[0]
+        return max(0.01, (oldest + self._rate_limit_window_sec) - now)
 
     def validate_plan(
         self,
@@ -82,10 +207,27 @@ class PolicyEngine:
         full_service = f"{domain}.{service}"
         entity_id = (action.entity_id or "").strip()
 
+        # 0. Emergency Kill Switch (blocks ALL device controls; keeps notifications/alerts alive)
+        if self._kill_switch_active and domain not in NOTIFICATION_ONLY_DOMAINS:
+            reason_suffix = f" ({self._kill_switch_reason})" if self._kill_switch_reason else ""
+            return PolicyDecision(
+                False,
+                f"Kill Switch khẩn cấp đang BẬT — toàn bộ điều khiển thiết bị đã bị đóng băng{reason_suffix}",
+                action,
+            )
+
         invariants = self._policies.get("safety_invariants", {})
-        forbidden_domains = {d.lower() for d in invariants.get("forbidden_domains", [])}
-        forbidden_services = {s.lower() for s in invariants.get("forbidden_services", [])}
-        protected_patterns = invariants.get("protected_entity_patterns", [])
+        # Always union with immutable code-level safety invariants so config/API edits can NEVER weaken them
+        forbidden_domains = set(IMMUTABLE_FORBIDDEN_DOMAINS) | {
+            str(d).lower() for d in invariants.get("forbidden_domains", [])
+        }
+        forbidden_services = set(IMMUTABLE_FORBIDDEN_SERVICES) | {
+            str(s).lower() for s in invariants.get("forbidden_services", [])
+        }
+        protected_patterns = list(IMMUTABLE_PROTECTED_PATTERNS) + [
+            str(p) for p in invariants.get("protected_entity_patterns", [])
+            if str(p) not in IMMUTABLE_PROTECTED_PATTERNS
+        ]
 
         # 1. Hard safety invariants (cannot be bypassed in any mode)
         if domain in forbidden_domains:
@@ -96,7 +238,7 @@ class PolicyEngine:
 
         if entity_id:
             for pattern in protected_patterns:
-                if fnmatch.fnmatch(entity_id.lower(), pattern.lower()):
+                if matches_protected_pattern(entity_id, pattern):
                     return PolicyDecision(
                         False,
                         f"Entity được bảo vệ an toàn ({pattern}): {entity_id}",
@@ -381,11 +523,32 @@ class PolicyEngine:
                     action,
                 )
 
+        # 6b. Global rate limiter for device controls (blocks runaway loops; rollback exempt)
+        max_global_per_min = self.get_global_rate_limit()
+        if (
+            max_global_per_min > 0
+            and domain not in NOTIFICATION_ONLY_DOMAINS
+            and mgr != "rollback"
+        ):
+            now_rl = time.time()
+            self._prune_global_rate_window(now_rl)
+            if len(self._global_exec_timestamps) >= max_global_per_min:
+                wait_s = int(max(1, round(self.seconds_until_rate_limit_slot())))
+                return PolicyDecision(
+                    False,
+                    f"Vượt giới hạn tốc độ toàn hệ thống ({max_global_per_min} lệnh/phút, thử lại sau ~{wait_s}s)",
+                    action,
+                )
+
         return PolicyDecision(True, "Hợp lệ theo PolicyEngine", action)
 
     def mark_executed(self, action: ProposedAction) -> None:
+        now = time.time()
         if action.entity_id:
-            self._cooldowns[(action.entity_id, action.full_service)] = time.time()
+            self._cooldowns[(action.entity_id, action.full_service)] = now
+        if action.domain.strip().lower() not in NOTIFICATION_ONLY_DOMAINS:
+            self._prune_global_rate_window(now)
+            self._global_exec_timestamps.append(now)
 
     def clear_cooldown(self, entity_id: str) -> None:
         keys = [k for k in self._cooldowns if k[0] == entity_id]

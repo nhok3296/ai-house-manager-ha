@@ -1,5 +1,5 @@
 name: "AI House Manager (Quản gia AI)"
-version: "2.6.1"
+version: "2.6.2"
 slug: "ai_house_manager"
 description: "Quản gia AI 24/7 đa nhà cho Home Assistant: hỗ trợ AI Proxy Router / 9Router / Ollama, tự thêm tiện ích theo từng nhà, tạo sinh ngữ cảnh nói chuyện, phát lại tin Zalo ra loa & AI Vision camera"
 url: "https://github.com/nhok3296/ai-house-manager-ha"
@@ -39,6 +39,7 @@ options:
   ha_url_override: ""
   ha_token_override: ""
   zalo_enabled: true
+  api_secret_token: ""
   log_level: "INFO"
   timezone: "Asia/Ho_Chi_Minh"
 schema:
@@ -59,5 +60,6 @@ schema:
   ha_url_override: "str?"
   ha_token_override: "password?"
   zalo_enabled: "bool"
+  api_secret_token: "password?"
   log_level: "list(DEBUG|INFO|WARNING|ERROR)"
   timezone: "str"

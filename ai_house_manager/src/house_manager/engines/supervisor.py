@@ -66,7 +66,10 @@ class Supervisor:
         self._last_ha_sync_ok = False
         self._last_ai_ok = False
         self._eval_lock = asyncio.Lock()
+        self._vision_lock = asyncio.Lock()
         self._runtime_mode: str = config.mode
+        if hasattr(self.ha_rest, "set_kill_switch_checker"):
+            self.ha_rest.set_kill_switch_checker(lambda: self.action_gateway._policy.kill_switch_active)
         # Track manual user adjustments on climate.* and fan.* so AI respects them
         self._climate_user_override_ts: dict[str, float] = {}
         self._fan_user_override_ts: dict[str, float] = {}
@@ -105,6 +108,18 @@ class Supervisor:
             raise ValueError(f"Mode không hợp lệ: {new_mode}. Hợp lệ: {sorted(valid_modes)}")
         self._runtime_mode = new_mode
         logger.info("Supervisor mode switched to: %s", new_mode)
+
+    @property
+    def kill_switch_active(self) -> bool:
+        return bool(self.action_gateway._policy.kill_switch_active)
+
+    def get_kill_switch_state(self) -> dict[str, Any]:
+        return self.action_gateway._policy.get_kill_switch_state()
+
+    async def set_kill_switch(self, enabled: bool, reason: str = "") -> dict[str, Any]:
+        state = self.action_gateway._policy.set_kill_switch(enabled, reason=reason)
+        await self.persist_runtime_override("kill_switch", state)
+        return state
 
     def _env_llm_baseline(self) -> str:
         prov = self.config.env.llm_provider.lower().strip()
@@ -148,6 +163,15 @@ class Supervisor:
             saved = None
         if not isinstance(saved, dict):
             return
+
+        ks_ov = saved.get("kill_switch")
+        if isinstance(ks_ov, dict) and isinstance(ks_ov.get("enabled"), bool):
+            self.action_gateway._policy.set_kill_switch(
+                ks_ov["enabled"],
+                reason=str(ks_ov.get("reason") or ""),
+            )
+            if ks_ov["enabled"]:
+                logger.warning("Restored persisted Emergency Kill Switch: ACTIVE")
 
         mode_ov = saved.get("mode")
         if isinstance(mode_ov, dict) and mode_ov.get("env_baseline") == self.config.mode:
@@ -229,10 +253,16 @@ class Supervisor:
         )
         self.event_engine.set_battery_soc_entity(soc_eid)
 
-        self.action_gateway._policy = PolicyEngine(
+        prev_ks = self.action_gateway._policy.get_kill_switch_state()
+        new_policy = PolicyEngine(
             self.config.policies,
             energy_limits=self.config.settings.get("energy_limits"),
         )
+        if prev_ks.get("enabled"):
+            new_policy.set_kill_switch(True, reason=str(prev_ks.get("reason") or ""))
+        self.action_gateway._policy = new_policy
+        if hasattr(self.ha_rest, "set_kill_switch_checker"):
+            self.ha_rest.set_kill_switch_checker(lambda: self.action_gateway._policy.kill_switch_active)
         llm_cfg = self.config.settings.get("llm") or {}
         if hasattr(self.ai_brain, "reload_pool_config"):
             self.ai_brain.reload_pool_config(llm_cfg.get("ninerouter_pool"))
@@ -776,9 +806,9 @@ class Supervisor:
         vision_enabled = bool(vis_cfg.get("enabled", True))
         cam_keys, has_other_security = self._extract_camera_keys_from_batch(batch)
 
-        # Vision gate: verify camera person detections with actual images before alerting
+        # Vision gate: verify camera person detections with actual images before alerting (isolated _vision_lock)
         if vision_enabled and cam_keys:
-            async with self._eval_lock:
+            async with self._vision_lock:
                 for ck in cam_keys:
                     await self.verify_camera_security(ck, trigger_alert=True)
 
@@ -1129,7 +1159,7 @@ class Supervisor:
         v_cam = res.get("verify_camera")
         if v_cam and v_cam in cam_map:
             try:
-                async with self._eval_lock:
+                async with self._vision_lock:
                     vision_out = await self.verify_camera_security(v_cam, trigger_alert=False)
                 v_info = (vision_out or {}).get("vision") or {}
                 cam_lbl = cameras_ctx.get(v_cam, v_cam)
@@ -1299,6 +1329,7 @@ class Supervisor:
         return {
             "status": "ok" if (self._last_ha_sync_ok or not self.config.env.ha_token) else "degraded",
             "mode": self._runtime_mode,
+            "kill_switch": self.get_kill_switch_state(),
             "uptime_sec": round(time.time() - self._started_at, 1),
             "ha_rest_synced": self._last_ha_sync_ok,
             "ha_ws_connected": self.ha_ws.connected,

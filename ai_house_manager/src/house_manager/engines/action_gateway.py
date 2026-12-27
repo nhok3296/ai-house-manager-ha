@@ -85,6 +85,16 @@ class ActionGateway:
         # Track recent AI actions for user-override detection & rollback:
         # entity_id -> {"before": str|None, "after": str|None, "domain": str, "ts": float}
         self._recent_ai_targets: dict[str, dict[str, Any]] = {}
+        # Per-entity locks to prevent race conditions when concurrent flows target the same device
+        self._entity_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_entity_lock(self, entity_id: str | None) -> asyncio.Lock:
+        key = (entity_id or "__system__").strip().lower()
+        lock = self._entity_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._entity_locks[key] = lock
+        return lock
 
     def attach_memory(self, memory_engine: Any) -> None:
         self._memory = memory_engine
@@ -176,13 +186,6 @@ class ActionGateway:
         context_overrides: dict[str, Any] | None = None,
         ai_meta: dict[str, Any] | None = None,
     ) -> list[ActionExecutionResult]:
-        snapshot = self._context.build_snapshot()
-        all_states = self._context.get_all_states()
-        if all_states:
-            snapshot["known_entity_ids"] = set(all_states.keys())
-        if context_overrides:
-            snapshot.update(context_overrides)
-        decisions = self._policy.validate_plan(actions, mode=mode, context_snapshot=snapshot)
         results: list[ActionExecutionResult] = []
         meta = ai_meta if isinstance(ai_meta, dict) else {}
         ai_prov = str(meta.get("provider") or meta.get("provider_used") or "").strip()
@@ -192,48 +195,111 @@ class ActionGateway:
             if "used_fallback" in meta and meta.get("used_fallback") is not None
             else (False if ai_prov else None)
         )
+        max_actions = int((self._policy._policies.get("limits") or {}).get("max_actions_per_plan", 5))
 
-        for decision in decisions:
-            action = decision.action
-            before_obj = self._context.get_state(action.entity_id) if action.entity_id else None
-            before_state = self._extract_display_state(action, before_obj)
+        for idx, action in enumerate(actions):
+            lock = self._get_entity_lock(action.entity_id)
+            async with lock:
+                snapshot = self._context.build_snapshot()
+                all_states = self._context.get_all_states()
+                if all_states:
+                    snapshot["known_entity_ids"] = set(all_states.keys())
+                if context_overrides:
+                    snapshot.update(context_overrides)
 
-            if not decision.allowed:
-                logger.warning(
-                    "Action BLOCKED by PolicyEngine [%s -> %s]: %s",
-                    action.full_service,
-                    action.entity_id,
-                    decision.reason,
-                )
-                res = ActionExecutionResult(
-                    allowed=False,
-                    executed=False,
-                    verified=False,
-                    policy_reason=decision.reason,
-                    error=None,
-                    entity_id=action.entity_id,
-                    service=action.full_service,
-                    before_state=before_state,
-                    after_state=before_state,
-                    timestamp=time.time(),
-                    data=dict(action.data or {}),
-                    reason=action.reason,
-                    ai_provider=ai_prov,
-                    ai_model=ai_mod,
-                    ai_used_fallback=ai_fb,
-                )
+                before_obj = self._context.get_state(action.entity_id) if action.entity_id else None
+                before_state = self._extract_display_state(action, before_obj)
+
+                if idx >= max_actions:
+                    decision_allowed = False
+                    decision_reason = f"Vượt quá giới hạn số hành động trong 1 kế hoạch ({max_actions})"
+                else:
+                    decision = self._policy.validate_action(action, mode=mode, context_snapshot=snapshot)
+                    decision_allowed = decision.allowed
+                    decision_reason = decision.reason
+
+                if not decision_allowed:
+                    logger.warning(
+                        "Action BLOCKED by PolicyEngine [%s -> %s]: %s",
+                        action.full_service,
+                        action.entity_id,
+                        decision_reason,
+                    )
+                    res = ActionExecutionResult(
+                        allowed=False,
+                        executed=False,
+                        verified=False,
+                        policy_reason=decision_reason,
+                        error=None,
+                        entity_id=action.entity_id,
+                        service=action.full_service,
+                        before_state=before_state,
+                        after_state=before_state,
+                        timestamp=time.time(),
+                        data=dict(action.data or {}),
+                        reason=action.reason,
+                        ai_provider=ai_prov,
+                        ai_model=ai_mod,
+                        ai_used_fallback=ai_fb,
+                    )
+                    await self._record_result(action, res)
+                    results.append(res)
+                    continue
+
+                res = await self._execute_single(action, before_state, decision_reason, before_obj=before_obj)
+                res.ai_provider = ai_prov
+                res.ai_model = ai_mod
+                res.ai_used_fallback = ai_fb
                 await self._record_result(action, res)
                 results.append(res)
-                continue
-
-            res = await self._execute_single(action, before_state, decision.reason, before_obj=before_obj)
-            res.ai_provider = ai_prov
-            res.ai_model = ai_mod
-            res.ai_used_fallback = ai_fb
-            await self._record_result(action, res)
-            results.append(res)
 
         return results
+
+    async def execute_plan_paced(
+        self,
+        actions: list[ProposedAction],
+        mode: str,
+        *,
+        batch_size: int = 5,
+        context_overrides: dict[str, Any] | None = None,
+        ai_meta: dict[str, Any] | None = None,
+    ) -> list[ActionExecutionResult]:
+        """Queue bulk shutoff actions (e.g. away_mode / room_away with >15 devices) across rate-limit windows
+        instead of dropping remaining devices mid-way, while stopping immediately if Kill Switch is toggled ON."""
+        all_results: list[ActionExecutionResult] = []
+        step = max(1, min(int(batch_size), 5))
+        for i in range(0, len(actions), step):
+            chunk = actions[i : i + step]
+            if self._policy.kill_switch_active:
+                # Let execute_plan record the clean Kill Switch refusal and stop bulk shutoff immediately
+                chunk_res = await self.execute_plan(
+                    chunk, mode=mode, context_overrides=context_overrides, ai_meta=ai_meta
+                )
+                all_results.extend(chunk_res)
+                break
+            for act in chunk:
+                if self._policy.kill_switch_active:
+                    break
+                wait_sec = self._policy.seconds_until_rate_limit_slot()
+                if wait_sec > 0.0:
+                    logger.info(
+                        "Pacing bulk shutoff (%s -> %s): waiting %.2fs for rate-limit slot",
+                        act.full_service,
+                        act.entity_id,
+                        wait_sec,
+                    )
+                    await asyncio.sleep(wait_sec + 0.02)
+                if self._policy.kill_switch_active:
+                    res_list = await self.execute_plan(
+                        [act], mode=mode, context_overrides=context_overrides, ai_meta=ai_meta
+                    )
+                    all_results.extend(res_list)
+                    return all_results
+                res_list = await self.execute_plan(
+                    [act], mode=mode, context_overrides=context_overrides, ai_meta=ai_meta
+                )
+                all_results.extend(res_list)
+        return all_results
 
     async def _execute_single(
         self,

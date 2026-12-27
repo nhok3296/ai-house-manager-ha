@@ -109,11 +109,19 @@ class HAWebSocketClient:
                         except Exception:
                             logger.exception("Error in HA WebSocket on_reconnect callback")
 
-                    async for raw in ws:
-                        if self._stop_event.is_set():
-                            break
-                        self._last_message_ts = time.time()
-                        await self._handle_message(raw)
+                    ping_task = asyncio.create_task(self._app_ping_loop(ws), name="ha_ws_app_ping")
+                    try:
+                        async for raw in ws:
+                            if self._stop_event.is_set():
+                                break
+                            self._last_message_ts = time.time()
+                            await self._handle_message(raw)
+                    finally:
+                        ping_task.cancel()
+                        try:
+                            await ping_task
+                        except asyncio.CancelledError:
+                            pass
 
             except asyncio.CancelledError:
                 break
@@ -162,11 +170,27 @@ class HAWebSocketClient:
                 return
         raise RuntimeError(f"Did not receive subscribe ack for {event_type}")
 
+    async def _app_ping_loop(self, ws: Any) -> None:
+        """Send periodic HA application-level ping so quiet nights never trigger false stale-WS warnings."""
+        interval = max(10.0, float(self._heartbeat_sec))
+        while not self._stop_event.is_set():
+            await asyncio.sleep(interval)
+            if self._stop_event.is_set():
+                break
+            try:
+                await ws.send(json.dumps({"id": self._next_id(), "type": "ping"}))
+            except Exception:
+                break
+
     async def _handle_message(self, raw: str) -> None:
         try:
             msg = json.loads(raw)
         except json.JSONDecodeError:
             logger.debug("Non-JSON WebSocket message ignored")
+            return
+
+        if msg.get("type") == "pong":
+            self._last_message_ts = time.time()
             return
 
         if msg.get("type") == "event" and "event" in msg:
