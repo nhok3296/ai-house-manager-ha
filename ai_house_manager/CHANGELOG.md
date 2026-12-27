@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.4.2 — Tổng rà soát toàn dự án: Tối ưu kết nối cho cả 9Router / AI Proxy / Ollama & siết chặt an toàn toàn bộ Manager
+- **Tối ưu sâu `9Router` và kết nối HTTP chung trong `AIBrain`**:
+  - Tái sử dụng 1 `httpx.AsyncClient` connection pool chung (đóng sạch khi dừng Add-on) thay vì mở/đóng socket TCP/TLS & phân giải mDNS mới cho mỗi request sang `9Router`, `AI Proxy Router` và `Ollama`.
+  - Khắc phục lỗ hổng trong `generate_text()` của `9Router`: đưa ngay model bị lỗi/hết quota vào cooldown (`_mark_model_failed`) thay vì lặp lại model chết ở mỗi lượt tạo giọng nói.
+  - Tăng cache danh mục `/v1/models` của `9Router` lên **30 phút** kèm backoff **2 phút** khi offline để không spam `/v1/models`.
+- **Siết chặt an toàn & chống gọi LLM thừa trên cả 4 Manager (`EnvironmentManager` & `SecurityManager`)**:
+  - Gỡ quyền `cover.*` và `fan.turn_on` khỏi `EnvironmentManager`, khóa cứng trong `PolicyEngine` (không bao giờ tự đóng/mở rèm khi mưa hay tự bật quạt/điều hòa đang `off`).
+  - Gỡ `light.turn_off` khỏi LLM của `SecurityManager` (đèn răn đe vẫn tự tắt đúng hẹn sau 5 phút qua bộ hẹn giờ độc lập).
+  - Bỏ qua các lượt gọi LLM thừa cho `EnvironmentManager` (khi 0 AC/quạt chạy) và `SecurityManager` (khi mở cửa thường vào ban ngày lúc có người ở nhà — sự cố khẩn cấp như khóa cửa/máy chủ camera hay ban đêm/vắng nhà vẫn gọi ngay lập tức).
+
 ## 2.4.1 — Tối ưu sâu tải CPU & số request gửi sang AI Proxy Router (giảm ~80–90% gọi thừa)
 - **Tối ưu kết nối sang `AI Proxy Router`**:
   - Chuyển kiểm tra sức khỏe nền từ `GET /v1/models` (nặng, chạy auth + gom danh mục mỗi 30 giây) sang `GET /health` siêu nhẹ và giãn chu kỳ kiểm tra AI nền sang **3 phút** (tự bỏ qua nếu vừa có lệnh AI thành công).

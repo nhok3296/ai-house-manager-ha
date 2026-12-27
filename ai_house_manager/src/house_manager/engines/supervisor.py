@@ -201,6 +201,7 @@ class Supervisor:
                         p_name,
                         base_url=p_cfg.get("base_url"),
                         api_key=p_cfg.get("api_key"),
+                        clear_api_key=(p_cfg.get("api_key") == ""),
                         model=p_cfg.get("model"),
                         vision_model=p_cfg.get("vision_model"),
                     )
@@ -421,6 +422,8 @@ class Supervisor:
                     pass
         self._security_auto_off_tasks.clear()
         self._bg_tasks.clear()
+        if hasattr(self.ai_brain, "close"):
+            await self.ai_brain.close()
         await self.ha_rest.close()
         await self.memory_engine.close()
         logger.info("Supervisor stopped cleanly.")
@@ -805,6 +808,31 @@ class Supervisor:
             )
             # If 0 ACs and 0 fans are running while family is home, HomeManager has nothing to tune
             if not active_acs and not active_fans and family_home:
+                return True
+            return False
+
+        if manager_name == "environment_manager":
+            units = (snapshot.get("climate_details") or {}).get("units") or []
+            active_acs = [u for u in units if str(u.get("hvac_mode", "")).lower() in ("cool", "dry", "heat_cool")]
+            fans = snapshot.get("fan_details") or []
+            active_fans = [f for f in fans if str(f.get("state", "")).lower() == "on"]
+            # Rain doors, rain forecast, water heater & pump notifications are deterministic in ButlerUtilitiesEngine
+            if not active_acs and not active_fans:
+                return True
+            return False
+
+        if manager_name == "security_manager":
+            vis_cfg = self.config.settings.get("security_vision") or {}
+            night_start = int(vis_cfg.get("night_start_hour", 21))
+            night_end = int(vis_cfg.get("night_end_hour", 6))
+            local_hour = int(snapshot.get("local_hour", 12))
+            is_night = local_hour >= night_start or local_hour < night_end
+            family_home = any(
+                str(p.get("entity_id", "")).startswith("person.") and str(p.get("state", "")).lower() == "home"
+                for p in (snapshot.get("presence") or [])
+            )
+            # During daytime when family is home, routine non-critical door opens don't need an LLM wakeup
+            if not is_night and family_home and not self.utilities.away_mode_active:
                 return True
         return False
 

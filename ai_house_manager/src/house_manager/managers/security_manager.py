@@ -11,7 +11,6 @@ class SecurityManager(BaseManager):
     name = "security_manager"
     allowed_services = [
         "light.turn_on",
-        "light.turn_off",
         "zalo_bot.send_message",
         "tts.speak",
     ]

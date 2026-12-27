@@ -4,27 +4,49 @@ from __future__ import annotations
 
 from typing import Any
 
+from house_manager.engines.ai_brain import AIBrain, AIPlan
 from house_manager.managers.base import BaseManager
 
 
 class EnvironmentManager(BaseManager):
     name = "environment_manager"
     allowed_services = [
-        "cover.close_cover",
-        "cover.open_cover",
-        "fan.turn_on",
-        "fan.turn_off",
         "climate.set_hvac_mode",
+        "fan.turn_off",
         "zalo_bot.send_message",
     ]
     system_prompt = (
         "Bạn là Environment Manager theo dõi nhiệt độ, độ ẩm, mưa và các thiết bị môi trường trong nhà. "
         "QUY TẮC QUAN TRỌNG: "
-        "1) Rèm trong nhà là rèm che nắng/riêng tư, KHÔNG phải rèm che mưa ngoài trời — TUYỆT ĐỐI KHÔNG gọi cover.close_cover chỉ vì trời mưa. Lịch đóng/mở rèm đã có tiện ích Quản gia đảm nhiệm; nếu không có bất thường cần xử lý, BẮT BUỘC đặt no_action_needed=true và actions=[]. "
-        "2) Để gửi cảnh báo, dùng đúng dịch vụ thông báo trong allowed_services với data={'title': '...', 'message': '...'}. "
-        "3) Chỉ dùng đúng dịch vụ trong allowed_services (không tự bịa tên script). "
-        "4) Không tắt các automation an toàn của bình nước nóng hay máy bơm."
+        "1) Rèm trong nhà là rèm che nắng/riêng tư, KHÔNG phải rèm che mưa ngoài trời — TUYỆT ĐỐI KHÔNG tự đóng/mở rèm hay bật quạt/điều hòa đang 'off'. "
+        "2) Chỉ đổi chế độ 'dry' cho điều hòa ĐANG BẬT ('cool') khi độ ẩm rất cao (>= 80%). "
+        "3) Các nhắc cửa mở khi mưa, dự báo mưa, thông báo bình nước nóng/máy bơm đã có tiện ích Quản gia đảm nhiệm — nếu không có bất thường rõ ràng, BẮT BUỘC đặt no_action_needed=true và actions=[]. "
+        "4) Để gửi cảnh báo, dùng đúng dịch vụ thông báo trong allowed_services với data={'title': '...', 'message': '...'}. "
+        "5) BẮT BUỘC viết 100% tiếng Việt (chữ Quốc ngữ), TUYỆT ĐỐI KHÔNG trộn chữ Trung Quốc (Hán tự)."
     )
+
+    async def evaluate(
+        self,
+        brain: AIBrain,
+        snapshot: dict[str, Any],
+        recent_events: list[dict[str, Any]],
+    ) -> AIPlan:
+        ctx_slice = self.slice_context(snapshot, recent_events)
+        units = (snapshot.get("climate_details") or {}).get("units") or []
+        active_acs = [u for u in units if str(u.get("hvac_mode", "")).lower() in ("cool", "dry", "heat_cool")]
+        fans = snapshot.get("fan_details") or []
+        active_fans = [f for f in fans if str(f.get("state", "")).lower() == "on"]
+        allowed_tools = list(self.allowed_services)
+        if not active_acs:
+            allowed_tools = [s for s in allowed_tools if not s.startswith("climate.")]
+        if not active_fans:
+            allowed_tools = [s for s in allowed_tools if not s.startswith("fan.")]
+        return await brain.reason(
+            manager_name=self.name,
+            system_prompt=self.system_prompt,
+            context_payload=ctx_slice,
+            allowed_tools_desc=allowed_tools,
+        )
 
     def slice_context(self, snapshot: dict[str, Any], recent_events: list[dict[str, Any]]) -> dict[str, Any]:
         env_items = snapshot.get("environment", [])

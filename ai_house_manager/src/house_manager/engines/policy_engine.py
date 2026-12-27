@@ -175,6 +175,28 @@ class PolicyEngine:
                         action,
                     )
 
+        if mgr == "environment_manager":
+            if domain == "cover":
+                return PolicyDecision(
+                    False,
+                    "Từ chối điều khiển rèm từ EnvironmentManager (lịch rèm do tiện ích Quản gia đảm nhiệm)",
+                    action,
+                )
+            if domain in ("climate", "fan") and service == "turn_on":
+                return PolicyDecision(
+                    False,
+                    f"Từ chối tự bật {domain} đang tắt từ EnvironmentManager: {entity_id}",
+                    action,
+                )
+            if domain == "climate" and service == "set_hvac_mode" and context_snapshot and entity_id:
+                cur_ac_state = self._get_climate_state(entity_id, context_snapshot)
+                if cur_ac_state in ("off", "unavailable", "unknown"):
+                    return PolicyDecision(
+                        False,
+                        f"Từ chối đổi chế độ điều hòa từ EnvironmentManager vì {entity_id} đang tắt ({cur_ac_state})",
+                        action,
+                    )
+
         # 3. Whitelist check for switch / script / notify
         approved = self._policies.get("approved_entities", {})
         if domain == "switch":

@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.4.1"
+    assert addon_cfg["version"] == "2.4.2"
     assert "ai_proxy_base_url" in addon_cfg["options"]
     assert "ai_proxy_api_key" in addon_cfg["options"]
     assert "ai_proxy_model" in addon_cfg["options"]
@@ -1980,6 +1980,109 @@ async def test_v241_ai_proxy_cpu_optimization_headers_health_and_skip_routine_wa
         }
         assert sup._should_skip_routine_llm_call("energy_manager", stressed_snap) is False
         assert sup._should_skip_routine_llm_call("home_manager", stressed_snap) is False
+    finally:
+        await sup.stop()
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_v242_full_audit_9router_pool_cooldown_and_env_sec_guards(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+    from house_manager.engines.policy_engine import ProposedAction
+    from house_manager.managers.environment_manager import EnvironmentManager
+    from house_manager.managers.security_manager import SecurityManager
+
+    # 1. 9Router generate_text puts failing model on cooldown & catalog caches failure backoff
+    brain = AIBrain(
+        provider="9router",
+        fallback_provider="",
+        ninerouter_model="auto",
+        ninerouter_pool_cfg={"text_models": ["m/dead", "m/ok"], "quota_cooldown_sec": 900},
+    )
+    brain._cached_9r_catalog = {"m/dead", "m/ok"}
+    brain._cached_9r_catalog_ts = 9e12
+
+    async def _fake_post(self, url, **kwargs):
+        model = (kwargs.get("json") or {}).get("model")
+        req = httpx.Request("POST", str(url))
+        if model == "m/dead":
+            return httpx.Response(429, text='{"error":"rate_limit"}', request=req)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "Dạ em đã xử lý xong rồi ạ."}}]},
+            request=req,
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+    txt, used = await brain.generate_text("sys", "usr")
+    assert used == "m/ok" and "xử lý" in txt
+    assert "m/dead" in brain.get_status()["cooling_down_models"]
+    await brain.close()
+
+    # 2. EnvironmentManager & SecurityManager hardened allowed_services + PolicyEngine blocks off-AC / cover
+    env_mgr = EnvironmentManager()
+    sec_mgr = SecurityManager()
+    assert "cover.close_cover" not in env_mgr.allowed_services
+    assert "fan.turn_on" not in env_mgr.allowed_services
+    assert "light.turn_off" not in sec_mgr.allowed_services
+
+    policies = load_yaml(ADDON_ROOT / "config" / "policies.yaml")
+    pe = PolicyEngine(policies)
+    snap_off = {
+        "known_entity_ids": {"cover.rem_nguyen", "climate.gssmartac_cdb4", "fan.livingroom_fan"},
+        "climate_details": {"units": [{"entity_id": "climate.gssmartac_cdb4", "hvac_mode": "off"}]},
+        "fan_details": [{"entity_id": "fan.livingroom_fan", "state": "off"}],
+        "presence": [{"entity_id": "person.nguyen", "state": "home"}],
+        "local_hour": 14,
+    }
+    assert pe.validate_action(
+        ProposedAction(domain="cover", service="close_cover", entity_id="cover.rem_nguyen", manager="environment_manager"),
+        mode="full_auto",
+        context_snapshot=snap_off,
+    ).allowed is False
+    assert pe.validate_action(
+        ProposedAction(domain="climate", service="set_hvac_mode", entity_id="climate.gssmartac_cdb4", data={"hvac_mode": "dry"}, manager="environment_manager"),
+        mode="full_auto",
+        context_snapshot=snap_off,
+    ).allowed is False
+
+    # 3. Routine skip works for environment_manager (0 AC/fan) & security_manager (daytime family home), NOT at night!
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+    cfg = AppConfig(base_dir=tmp_path)
+
+    class _DummyHA:
+        async def call_service(self, domain, service, data=None):
+            return []
+
+        async def get_state(self, entity_id):
+            return {"entity_id": entity_id, "state": "off", "attributes": {}}
+
+        async def close(self):
+            pass
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self):
+            pass
+
+    ctx = ContextEngine(house_profile=cfg.house_profile)
+    gw = ActionGateway(_DummyHA(), pe, ctx)  # type: ignore[arg-type]
+    mem = MemoryEngine(tmp_path / "v242.db")
+    await mem.initialize()
+    sup = Supervisor(cfg, _DummyHA(), _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem)  # type: ignore[arg-type]
+    try:
+        assert sup._should_skip_routine_llm_call("environment_manager", snap_off) is True
+        assert sup._should_skip_routine_llm_call("security_manager", snap_off) is True
+        snap_night = {**snap_off, "local_hour": 23}
+        assert sup._should_skip_routine_llm_call("security_manager", snap_night) is False
     finally:
         await sup.stop()
         await mem.close()

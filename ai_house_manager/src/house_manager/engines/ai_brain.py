@@ -213,9 +213,23 @@ class AIBrain:
         self._vision_rr_index: int = 0
         self._cached_9r_catalog: set[str] | None = None
         self._cached_9r_catalog_ts: float = 0.0
+        self._cached_9r_fail_ts: float = 0.0
+        self._http_client: httpx.AsyncClient | None = None
         # Per-provider latency & reliability telemetry
         self._telemetry: dict[str, dict[str, Any]] = {}
         self._last_success_ts: float = 0.0
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=60.0),
+            )
+        return self._http_client
+
+    async def close(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
 
     def get_model_for(self, provider: str) -> str:
         p = provider.lower()
@@ -414,61 +428,67 @@ class AIBrain:
         detail = ""
         models: list[str] = []
         try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
-                if target == "ai_proxy_router":
-                    if not self.ai_proxy_base_url:
-                        raise RuntimeError("Chưa nhập ai_proxy_base_url")
-                    headers = (
-                        {"Authorization": f"Bearer {self.ai_proxy_api_key}"}
-                        if self.ai_proxy_api_key
-                        else {}
+            client = self._get_http_client()
+            if target == "ai_proxy_router":
+                if not self.ai_proxy_base_url:
+                    raise RuntimeError("Chưa nhập ai_proxy_base_url")
+                headers = (
+                    {"Authorization": f"Bearer {self.ai_proxy_api_key}"}
+                    if self.ai_proxy_api_key
+                    else {}
+                )
+                resp = await client.get(f"{self.ai_proxy_base_url}/models", headers=headers, timeout=6.0)
+                if resp.status_code == 200:
+                    ok = True
+                    live = [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
+                    models = list(AI_PROXY_DEFAULT_ALIASES) + [m for m in live if m not in AI_PROXY_DEFAULT_ALIASES]
+                    detail = f"Kết nối thành công ({len(live)} model + 6 alias auto-*)"
+                elif resp.status_code == 401:
+                    # Check /health to distinguish wrong key vs unreachable host
+                    h_ok = False
+                    try:
+                        h_resp = await client.get(self._ai_proxy_health_url(), timeout=4.0)
+                        h_ok = h_resp.status_code == 200
+                    except Exception:
+                        pass
+                    detail = (
+                        "Máy chủ AI Proxy Router đang chạy nhưng cần Proxy Key hợp lệ (HTTP 401 — tạo trong AI Proxy Router → Quản lý Proxy Keys)"
+                        if h_ok
+                        else "Lỗi xác thực Proxy Key (HTTP 401)"
                     )
-                    resp = await client.get(f"{self.ai_proxy_base_url}/models", headers=headers)
-                    if resp.status_code == 200:
-                        ok = True
-                        live = [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
-                        models = list(AI_PROXY_DEFAULT_ALIASES) + [m for m in live if m not in AI_PROXY_DEFAULT_ALIASES]
-                        detail = f"Kết nối thành công ({len(live)} model + 6 alias auto-*)"
-                    elif resp.status_code == 401:
-                        # Check /health to distinguish wrong key vs unreachable host
-                        h_ok = False
-                        try:
-                            h_resp = await client.get(self._ai_proxy_health_url())
-                            h_ok = h_resp.status_code == 200
-                        except Exception:
-                            pass
-                        detail = (
-                            "Máy chủ AI Proxy Router đang chạy nhưng cần Proxy Key hợp lệ (HTTP 401 — tạo trong AI Proxy Router → Quản lý Proxy Keys)"
-                            if h_ok
-                            else "Lỗi xác thực Proxy Key (HTTP 401)"
-                        )
-                    else:
-                        detail = f"HTTP {resp.status_code}: {(resp.text or '')[:120]}"
-                elif target == "9router":
-                    headers = (
-                        {"Authorization": f"Bearer {self.ninerouter_api_key}"}
-                        if self.ninerouter_api_key
-                        else {}
-                    )
-                    resp = await client.get(f"{self.ninerouter_base_url}/models", headers=headers)
-                    if resp.status_code == 200:
-                        ok = True
-                        models = [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
-                        detail = f"Kết nối 9Router thành công ({len(models)} model)"
-                    else:
-                        detail = f"9Router trả về HTTP {resp.status_code}"
-                elif target == "ollama":
-                    if not self.ollama_base_url:
-                        raise RuntimeError("Chưa nhập ollama_base_url")
-                    resp = await client.get(f"{self.ollama_base_url}/api/tags")
-                    if resp.status_code == 200:
-                        ok = True
-                        models = [m["name"] for m in resp.json().get("models", []) if "name" in m]
-                        detail = f"Kết nối Ollama thành công ({len(models)} model)"
-                    else:
-                        detail = f"Ollama trả về HTTP {resp.status_code}"
                 else:
-                    detail = f"Provider không hỗ trợ: {target}"
+                    detail = f"HTTP {resp.status_code}: {(resp.text or '')[:120]}"
+            elif target == "9router":
+                if not self.ninerouter_base_url:
+                    raise RuntimeError("Chưa nhập ninerouter_base_url")
+                headers = (
+                    {"Authorization": f"Bearer {self.ninerouter_api_key}"}
+                    if self.ninerouter_api_key
+                    else {}
+                )
+                resp = await client.get(f"{self.ninerouter_base_url}/models", headers=headers, timeout=6.0)
+                if resp.status_code == 200:
+                    ok = True
+                    models = [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
+                    if models:
+                        self._cached_9r_catalog = set(models)
+                        self._cached_9r_catalog_ts = time.time()
+                        self._cached_9r_fail_ts = 0.0
+                    detail = f"Kết nối 9Router thành công ({len(models)} model)"
+                else:
+                    detail = f"9Router trả về HTTP {resp.status_code}"
+            elif target == "ollama":
+                if not self.ollama_base_url:
+                    raise RuntimeError("Chưa nhập ollama_base_url")
+                resp = await client.get(f"{self.ollama_base_url}/api/tags", timeout=6.0)
+                if resp.status_code == 200:
+                    ok = True
+                    models = [m["name"] for m in resp.json().get("models", []) if "name" in m]
+                    detail = f"Kết nối Ollama thành công ({len(models)} model)"
+                else:
+                    detail = f"Ollama trả về HTTP {resp.status_code}"
+            else:
+                detail = f"Provider không hỗ trợ: {target}"
         except Exception as exc:
             detail = self._classify_failure_reason(target, exc)
 
@@ -529,13 +549,17 @@ class AIBrain:
 
     async def _get_9r_catalog(self) -> set[str]:
         now = time.time()
-        if self._cached_9r_catalog is not None and (now - self._cached_9r_catalog_ts) < 600.0:
+        if self._cached_9r_catalog is not None and (now - self._cached_9r_catalog_ts) < 1800.0:
             return self._cached_9r_catalog
+        if self._cached_9r_fail_ts > 0.0 and (now - self._cached_9r_fail_ts) < 120.0:
+            return self._cached_9r_catalog or set()
         models = await self.list_models("9router")
         if models:
             self._cached_9r_catalog = set(models)
             self._cached_9r_catalog_ts = now
+            self._cached_9r_fail_ts = 0.0
             return self._cached_9r_catalog
+        self._cached_9r_fail_ts = now
         return self._cached_9r_catalog or set()
 
     async def _pick_ninerouter_candidates(self, kind: str = "text") -> list[str]:
@@ -611,34 +635,34 @@ class AIBrain:
         """Discover live available models from 9Router, AI Proxy Router, or Ollama."""
         target = (provider or self.provider).lower()
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                if target == "ollama":
-                    resp = await client.get(f"{self.ollama_base_url}/api/tags")
-                    resp.raise_for_status()
-                    return [m["name"] for m in resp.json().get("models", []) if "name" in m]
-                if target == "9router":
-                    headers = (
-                        {"Authorization": f"Bearer {self.ninerouter_api_key}"}
-                        if self.ninerouter_api_key
-                        else {}
-                    )
-                    resp = await client.get(f"{self.ninerouter_base_url}/models", headers=headers)
-                    resp.raise_for_status()
-                    data = resp.json().get("data", [])
-                    return [str(m["id"]) for m in data if isinstance(m, dict) and m.get("id")]
-                if target == "ai_proxy_router":
-                    if not self.ai_proxy_base_url:
-                        return list(AI_PROXY_DEFAULT_ALIASES)
-                    headers = (
-                        {"Authorization": f"Bearer {self.ai_proxy_api_key}"}
-                        if self.ai_proxy_api_key
-                        else {}
-                    )
-                    resp = await client.get(f"{self.ai_proxy_base_url}/models", headers=headers)
-                    resp.raise_for_status()
-                    live = [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
-                    merged = list(AI_PROXY_DEFAULT_ALIASES) + [m for m in live if m not in AI_PROXY_DEFAULT_ALIASES]
-                    return merged
+            client = self._get_http_client()
+            if target == "ollama":
+                resp = await client.get(f"{self.ollama_base_url}/api/tags", timeout=5.0)
+                resp.raise_for_status()
+                return [m["name"] for m in resp.json().get("models", []) if "name" in m]
+            if target == "9router":
+                headers = (
+                    {"Authorization": f"Bearer {self.ninerouter_api_key}"}
+                    if self.ninerouter_api_key
+                    else {}
+                )
+                resp = await client.get(f"{self.ninerouter_base_url}/models", headers=headers, timeout=5.0)
+                resp.raise_for_status()
+                data = resp.json().get("data", [])
+                return [str(m["id"]) for m in data if isinstance(m, dict) and m.get("id")]
+            if target == "ai_proxy_router":
+                if not self.ai_proxy_base_url:
+                    return list(AI_PROXY_DEFAULT_ALIASES)
+                headers = (
+                    {"Authorization": f"Bearer {self.ai_proxy_api_key}"}
+                    if self.ai_proxy_api_key
+                    else {}
+                )
+                resp = await client.get(f"{self.ai_proxy_base_url}/models", headers=headers, timeout=5.0)
+                resp.raise_for_status()
+                live = [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
+                merged = list(AI_PROXY_DEFAULT_ALIASES) + [m for m in live if m not in AI_PROXY_DEFAULT_ALIASES]
+                return merged
         except Exception as exc:
             logger.debug("list_models(%s) failed: %s", target, exc)
             if target == "ai_proxy_router":
@@ -648,24 +672,38 @@ class AIBrain:
     async def _check_provider_health(self, provider: str) -> bool:
         p = provider.lower()
         try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                if p == "ollama":
-                    resp = await client.get(f"{self.ollama_base_url}/api/tags")
-                    return resp.status_code == 200
-                if p == "9router":
-                    headers = (
-                        {"Authorization": f"Bearer {self.ninerouter_api_key}"}
-                        if self.ninerouter_api_key
-                        else {}
-                    )
-                    resp = await client.get(f"{self.ninerouter_base_url}/models", headers=headers)
-                    return resp.status_code == 200
-                if p == "ai_proxy_router":
-                    if not self.ai_proxy_base_url:
-                        return False
-                    # Use lightweight /health instead of /v1/models on periodic checks to avoid CPU/auth overhead on AI Proxy Router
-                    resp = await client.get(self._ai_proxy_health_url())
-                    return resp.status_code == 200
+            client = self._get_http_client()
+            if p == "ollama":
+                if not self.ollama_base_url:
+                    return False
+                resp = await client.get(f"{self.ollama_base_url}/api/tags", timeout=4.0)
+                return resp.status_code == 200
+            if p == "9router":
+                if not self.ninerouter_base_url:
+                    return False
+                headers = (
+                    {"Authorization": f"Bearer {self.ninerouter_api_key}"}
+                    if self.ninerouter_api_key
+                    else {}
+                )
+                resp = await client.get(f"{self.ninerouter_base_url}/models", headers=headers, timeout=4.0)
+                if resp.status_code == 200:
+                    try:
+                        live = [str(m["id"]) for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
+                        if live:
+                            self._cached_9r_catalog = set(live)
+                            self._cached_9r_catalog_ts = time.time()
+                            self._cached_9r_fail_ts = 0.0
+                    except Exception:
+                        pass
+                    return True
+                return False
+            if p == "ai_proxy_router":
+                if not self.ai_proxy_base_url:
+                    return False
+                # Use lightweight /health instead of /v1/models on periodic checks to avoid CPU/auth overhead on AI Proxy Router
+                resp = await client.get(self._ai_proxy_health_url(), timeout=4.0)
+                return resp.status_code == 200
         except Exception:
             return False
         return False
@@ -857,26 +895,27 @@ class AIBrain:
     async def _call_provider(self, provider: str, system_prompt: str, user_msg: str) -> tuple[str, str]:
         p = provider.lower()
         if p == "ollama":
-            async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-                resp = await client.post(
-                    f"{self.ollama_base_url}/api/chat",
-                    json={
-                        "model": self.ollama_model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_msg},
-                        ],
-                        "format": "json",
-                        "stream": False,
-                        "options": {
-                            "temperature": self.temperature,
-                            "num_predict": self.max_tokens,
-                        },
+            client = self._get_http_client()
+            resp = await client.post(
+                f"{self.ollama_base_url}/api/chat",
+                json={
+                    "model": self.ollama_model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "format": "json",
+                    "stream": False,
+                    "options": {
+                        "temperature": self.temperature,
+                        "num_predict": self.max_tokens,
                     },
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                return str(data.get("message", {}).get("content", "{}")), self.ollama_model
+                },
+                timeout=self.timeout_sec,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return str(data.get("message", {}).get("content", "{}")), self.ollama_model
 
         if p == "9router":
             candidates = await self._pick_ninerouter_candidates(kind="text")
@@ -986,22 +1025,23 @@ class AIBrain:
         if p == "ollama":
             if not self.ollama_base_url:
                 raise RuntimeError("OLLAMA_BASE_URL chưa cấu hình")
-            async with httpx.AsyncClient(timeout=timeout_sec) as client:
-                resp = await client.post(
-                    f"{self.ollama_base_url}/api/chat",
-                    json={
-                        "model": self.ollama_model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        "stream": False,
-                        "options": {"temperature": temperature, "num_predict": max_tokens},
-                    },
-                )
-                resp.raise_for_status()
-                text = str((resp.json().get("message") or {}).get("content") or "").strip()
-                return text, self.ollama_model
+            client = self._get_http_client()
+            resp = await client.post(
+                f"{self.ollama_base_url}/api/chat",
+                json={
+                    "model": self.ollama_model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "stream": False,
+                    "options": {"temperature": temperature, "num_predict": max_tokens},
+                },
+                timeout=timeout_sec,
+            )
+            resp.raise_for_status()
+            text = str((resp.json().get("message") or {}).get("content") or "").strip()
+            return text, self.ollama_model
 
         if p == "9router":
             candidates = await self._pick_ninerouter_candidates(kind="text")
@@ -1024,27 +1064,29 @@ class AIBrain:
                     "stream": False,
                 }
                 try:
-                    async with httpx.AsyncClient(timeout=timeout_sec) as client:
-                        resp = await client.post(
-                            f"{self.ninerouter_base_url}/chat/completions",
-                            headers=headers,
-                            json=payload,
-                        )
-                        resp.raise_for_status()
-                        text = self._extract_openai_content(resp).strip()
-                        if "</think>" in text:
-                            text = text.split("</think>", 1)[1].strip()
-                        if not text:
-                            raise ValueError("Empty response")
-                        if model in self.ninerouter_text_pool:
-                            self._text_rr_index = (self.ninerouter_text_pool.index(model) + 1) % len(self.ninerouter_text_pool)
-                        else:
-                            self._text_rr_index += 1
-                        return text, model
+                    client = self._get_http_client()
+                    resp = await client.post(
+                        f"{self.ninerouter_base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                        timeout=timeout_sec,
+                    )
+                    resp.raise_for_status()
+                    text = self._extract_openai_content(resp).strip()
+                    if "</think>" in text:
+                        text = text.split("</think>", 1)[1].strip()
+                    if not text:
+                        raise ValueError("Empty response")
+                    if model in self.ninerouter_text_pool:
+                        self._text_rr_index = (self.ninerouter_text_pool.index(model) + 1) % len(self.ninerouter_text_pool)
+                    else:
+                        self._text_rr_index += 1
+                    return text, model
                 except (httpx.ConnectError, httpx.ConnectTimeout) as conn_exc:
                     raise conn_exc
                 except Exception as exc:
                     last_exc = exc
+                    self._mark_model_failed(model, exc)
                     continue
             if last_exc is not None:
                 raise last_exc
@@ -1065,17 +1107,18 @@ class AIBrain:
                 "max_tokens": max_tokens,
                 "stream": False,
             }
-            async with httpx.AsyncClient(timeout=timeout_sec) as client:
-                resp = await client.post(
-                    f"{self.ai_proxy_base_url}/chat/completions",
-                    headers=headers,
-                    json=payload,
-                )
-                resp.raise_for_status()
-                text = self._extract_openai_content(resp).strip()
-                if "</think>" in text:
-                    text = text.split("</think>", 1)[1].strip()
-                return text, model
+            client = self._get_http_client()
+            resp = await client.post(
+                f"{self.ai_proxy_base_url}/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=timeout_sec,
+            )
+            resp.raise_for_status()
+            text = self._extract_openai_content(resp).strip()
+            if "</think>" in text:
+                text = text.split("</think>", 1)[1].strip()
+            return text, model
 
         raise RuntimeError(f"Provider không được hỗ trợ: {provider}")
 
@@ -1216,22 +1259,23 @@ class AIBrain:
             model = self.ollama_vision_model.strip()
             if not model:
                 raise RuntimeError("OLLAMA_VISION_MODEL chưa được cấu hình")
-            async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-                resp = await client.post(
-                    f"{self.ollama_base_url}/api/chat",
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_text, "images": b64_images},
-                        ],
-                        "format": "json",
-                        "stream": False,
-                        "options": {"temperature": 0.1, "num_predict": 400},
-                    },
-                )
-                resp.raise_for_status()
-                return str(resp.json().get("message", {}).get("content", "{}")), model
+            client = self._get_http_client()
+            resp = await client.post(
+                f"{self.ollama_base_url}/api/chat",
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_text, "images": b64_images},
+                    ],
+                    "format": "json",
+                    "stream": False,
+                    "options": {"temperature": 0.1, "num_predict": 400},
+                },
+                timeout=self.timeout_sec,
+            )
+            resp.raise_for_status()
+            return str(resp.json().get("message", {}).get("content", "{}")), model
 
         if p == "9router":
             candidates = await self._pick_ninerouter_candidates(kind="vision")
@@ -1260,25 +1304,31 @@ class AIBrain:
                     "response_format": {"type": "json_object"},
                 }
                 try:
-                    async with httpx.AsyncClient(timeout=self.primary_remote_timeout_sec) as client:
+                    client = self._get_http_client()
+                    resp = await client.post(
+                        f"{self.ninerouter_base_url}/chat/completions",
+                        headers=headers,
+                        json=payload,
+                        timeout=self.primary_remote_timeout_sec,
+                    )
+                    if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
+                        payload.pop("response_format", None)
                         resp = await client.post(
-                            f"{self.ninerouter_base_url}/chat/completions", headers=headers, json=payload
+                            f"{self.ninerouter_base_url}/chat/completions",
+                            headers=headers,
+                            json=payload,
+                            timeout=self.primary_remote_timeout_sec,
                         )
-                        if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
-                            payload.pop("response_format", None)
-                            resp = await client.post(
-                                f"{self.ninerouter_base_url}/chat/completions", headers=headers, json=payload
-                            )
-                        resp.raise_for_status()
-                        raw_text = self._extract_openai_content(resp)
-                        # Verify it's valid JSON (not a refusal or truncated output) before accepting
-                        if self._try_parse_json_object(raw_text) is None:
-                            raise ValueError(f"Model Vision '{model}' không trả JSON hợp lệ")
-                        if model in self.ninerouter_vision_pool:
-                            self._vision_rr_index = (self.ninerouter_vision_pool.index(model) + 1) % len(self.ninerouter_vision_pool)
-                        else:
-                            self._vision_rr_index += 1
-                        return raw_text, model
+                    resp.raise_for_status()
+                    raw_text = self._extract_openai_content(resp)
+                    # Verify it's valid JSON (not a refusal or truncated output) before accepting
+                    if self._try_parse_json_object(raw_text) is None:
+                        raise ValueError(f"Model Vision '{model}' không trả JSON hợp lệ")
+                    if model in self.ninerouter_vision_pool:
+                        self._vision_rr_index = (self.ninerouter_vision_pool.index(model) + 1) % len(self.ninerouter_vision_pool)
+                    else:
+                        self._vision_rr_index += 1
+                    return raw_text, model
                 except (httpx.ConnectError, httpx.ConnectTimeout) as conn_exc:
                     raise conn_exc
                 except Exception as exc:
@@ -1311,13 +1361,23 @@ class AIBrain:
                 "stream": False,
                 "response_format": {"type": "json_object"},
             }
-            async with httpx.AsyncClient(timeout=self.primary_remote_timeout_sec) as client:
-                resp = await client.post(f"{self.ai_proxy_base_url}/chat/completions", headers=headers, json=payload)
-                if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
-                    payload.pop("response_format", None)
-                    resp = await client.post(f"{self.ai_proxy_base_url}/chat/completions", headers=headers, json=payload)
-                resp.raise_for_status()
-                return self._extract_openai_content(resp), vis_model
+            client = self._get_http_client()
+            resp = await client.post(
+                f"{self.ai_proxy_base_url}/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=self.primary_remote_timeout_sec,
+            )
+            if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
+                payload.pop("response_format", None)
+                resp = await client.post(
+                    f"{self.ai_proxy_base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    timeout=self.primary_remote_timeout_sec,
+                )
+            resp.raise_for_status()
+            return self._extract_openai_content(resp), vis_model
 
         raise RuntimeError(f"Vision không hỗ trợ provider: {provider}")
 
@@ -1430,14 +1490,14 @@ class AIBrain:
             "stream": False,
             "response_format": {"type": "json_object"},
         }
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
-            # Some providers behind 9Router don't support response_format=json_object -> retry once without it
-            if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
-                payload.pop("response_format", None)
-                resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
-            resp.raise_for_status()
-            return self._extract_openai_content(resp)
+        client = self._get_http_client()
+        resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload, timeout=timeout)
+        # Some providers behind 9Router/AI Proxy don't support response_format=json_object -> retry once without it
+        if resp.status_code == 400 and "response_format" in (resp.text or "").lower():
+            payload.pop("response_format", None)
+            resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload, timeout=timeout)
+        resp.raise_for_status()
+        return self._extract_openai_content(resp)
 
     async def chat_butler(
         self,
