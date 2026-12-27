@@ -105,6 +105,9 @@ class ZaloNotifier:
             return False
 
         now = time.time()
+        if len(self._last_sent) > 256:
+            cutoff = now - max(self._dedup_sec * 4.0, 7200.0)
+            self._last_sent = {k: ts for k, ts in self._last_sent.items() if ts >= cutoff}
         eff_dedup = float(dedup_sec) if dedup_sec is not None else self._dedup_sec
         fingerprint = f"topic:{topic_key}" if topic_key else f"{title}|{message}"
         last_ts = self._last_sent.get(fingerprint)

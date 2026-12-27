@@ -194,4 +194,7 @@ class HAWebSocketClient:
             return
 
         if msg.get("type") == "event" and "event" in msg:
-            await self._on_event(msg["event"])
+            try:
+                await self._on_event(msg["event"])
+            except Exception:
+                logger.exception("Error handling HA WebSocket event (connection kept alive)")

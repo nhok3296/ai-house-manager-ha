@@ -97,15 +97,25 @@ class ProactiveEngine:
             )
 
         # 2. Battery rapid drain / evening shortage risk
+        #    NEVER panic-shed on stale telemetry OR when PV is actively rising & charging the battery!
+        fresh = home_state.get("data_freshness") or {}
+        is_stale_snap = bool(fresh.get("is_stale_snapshot", False)) or (fresh.get("ha_connected") is False)
         soc = en.get("battery_soc_pct")
         pv_kw = en.get("pv_power_kw")
         load_kw = en.get("load_power_kw")
         soc_rate = en.get("soc_rate_pct_per_hour")
         est_hrs = en.get("estimated_hours_to_reserve")
         pred = en.get("prediction") or {}
+        soc_fresh = bool(pred.get("soc_fresh", True))
+        bp_fresh = bool(pred.get("battery_power_fresh", True))
+        pv_covering_load = (pv_kw is not None and load_kw is not None and pv_kw >= load_kw)
         rapid_drain = (
             en.get("enabled")
+            and not is_stale_snap
+            and soc_fresh
+            and bp_fresh
             and en.get("battery_flow") == "discharging"
+            and not pv_covering_load
             and (
                 (soc_rate is not None and soc_rate <= -10.0)
                 or (pred.get("reliable") and est_hrs is not None and est_hrs <= 3.0)
@@ -257,7 +267,14 @@ class ProactiveEngine:
         incidents.sort(key=lambda x: x.score, reverse=True)
         return incidents
 
+    def _prune_emitted_cache(self, now_ts: float) -> None:
+        if len(self._last_emitted) <= 128:
+            return
+        max_cd = max(self._advisory_cooldown, self._critical_cooldown, 3600.0) * 2.0
+        self._last_emitted = {k: ts for k, ts in self._last_emitted.items() if (now_ts - ts) <= max_cd}
+
     def _is_in_cooldown(self, inc: ProactiveIncident, now_ts: float) -> bool:
+        self._prune_emitted_cache(now_ts)
         key = (inc.topic_key, str(inc.entity_id or ""))
         last = self._last_emitted.get(key)
         cd = self._critical_cooldown if inc.severity in ("high", "critical") else self._advisory_cooldown

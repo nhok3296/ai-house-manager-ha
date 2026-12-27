@@ -892,14 +892,22 @@ class AIBrain:
                 return None
         return None
 
-    async def _call_provider(self, provider: str, system_prompt: str, user_msg: str) -> tuple[str, str]:
+    async def _call_provider(
+        self,
+        provider: str,
+        system_prompt: str,
+        user_msg: str,
+        *,
+        model_override: str = "",
+    ) -> tuple[str, str]:
         p = provider.lower()
         if p == "ollama":
+            eff_model = model_override.strip() or self.ollama_model
             client = self._get_http_client()
             resp = await client.post(
                 f"{self.ollama_base_url}/api/chat",
                 json={
-                    "model": self.ollama_model,
+                    "model": eff_model,
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_msg},
@@ -915,7 +923,7 @@ class AIBrain:
             )
             resp.raise_for_status()
             data = resp.json()
-            return str(data.get("message", {}).get("content", "{}")), self.ollama_model
+            return str(data.get("message", {}).get("content", "{}")), eff_model
 
         if p == "9router":
             candidates = await self._pick_ninerouter_candidates(kind="text")
@@ -959,7 +967,7 @@ class AIBrain:
         if p == "ai_proxy_router":
             if not self.ai_proxy_base_url:
                 raise RuntimeError("AI_PROXY_BASE_URL chưa được cấu hình")
-            model = self.ai_proxy_model.strip() or "auto-ai"
+            model = model_override.strip() or self.ai_proxy_model.strip() or "auto-ai"
             headers = self._ai_proxy_headers(bypass_cache=True)
             content = await self._call_openai_compat(
                 base_url=self.ai_proxy_base_url,
@@ -1711,7 +1719,13 @@ class AIBrain:
             if service.startswith(f"{domain}."):
                 service = service[len(domain) + 1 :]
 
-            data = dict(item.get("data")) if isinstance(item.get("data"), dict) else {}
+            raw_data = item.get("data")
+            # Strictly strip '_'-prefixed internal flags so LLM JSON can NEVER spoof internal policy state
+            data = (
+                {k: v for k, v in raw_data.items() if not str(k).startswith("_")}
+                if isinstance(raw_data, dict)
+                else {}
+            )
             reason = str(item.get("reason", ""))
             if _FOREIGN_SCRIPT_RE.search(reason):
                 logger.warning("Stripped foreign-script action reason from %s: %s", manager_name, reason[:80])
@@ -1744,6 +1758,7 @@ class AIBrain:
                 else [None]
             )
             for single_eid in eids:
+                # Never trust LLM-supplied command_origin or auto_confirm!
                 actions.append(
                     ProposedAction(
                         domain=domain,
@@ -1753,6 +1768,8 @@ class AIBrain:
                         reason=reason,
                         manager=manager_name,
                         expected_state=item.get("expected_state"),
+                        command_origin=None,
+                        auto_confirm=False,
                     )
                 )
 

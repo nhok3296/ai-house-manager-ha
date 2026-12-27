@@ -557,16 +557,103 @@ class PolicyEngine:
                 action,
             )
 
-        # 2b. Hard entity-existence guard: block hallucinated entities that do NOT exist in Home Assistant
-        if context_snapshot and entity_id and domain not in ("notify", "zalo_bot", "tts"):
-            known_ids = context_snapshot.get("known_entity_ids")
-            if isinstance(known_ids, (set, list, tuple)) and len(known_ids) > 0:
-                if entity_id not in known_ids:
+        # 2b. Hard HA connectivity, entity-existence & online-state guard:
+        #     NEVER execute device actions when HA is disconnected, entity cannot be verified in HA,
+        #     or target entity is unavailable/unknown (prevents blind toggles on offline pumps/heaters/ACs).
+        if context_snapshot and domain not in NOTIFICATION_ONLY_DOMAINS:
+            fresh_meta = context_snapshot.get("data_freshness")
+            if context_snapshot.get("ha_connected") is False or (
+                isinstance(fresh_meta, dict) and fresh_meta.get("ha_connected") is False
+            ):
+                return PolicyDecision(
+                    False,
+                    "Từ chối điều khiển thiết bị — kết nối tới Home Assistant đang thất bại (mất kết nối)",
+                    action,
+                )
+            if entity_id:
+                known_ids = context_snapshot.get("known_entity_ids")
+                require_verify = bool(context_snapshot.get("require_entity_verification", False))
+                if isinstance(known_ids, (set, list, tuple)):
+                    if require_verify and len(known_ids) == 0:
+                        return PolicyDecision(
+                            False,
+                            f"Từ chối lệnh vì chưa đồng bộ danh sách thiết bị từ Home Assistant (không tồn tại trong bộ nhớ xác minh): {entity_id}",
+                            action,
+                        )
+                    if len(known_ids) > 0 and entity_id not in known_ids:
+                        return PolicyDecision(
+                            False,
+                            f"Từ chối lệnh vì thiết bị không tồn tại trên Home Assistant: {entity_id}",
+                            action,
+                        )
+                target_obj = context_snapshot.get("target_entity_state")
+                target_state: str | None = None
+                if isinstance(target_obj, dict):
+                    target_state = str(target_obj.get("state") or "").strip().lower()
+                if target_state in ("unavailable", "unknown"):
                     return PolicyDecision(
                         False,
-                        f"Từ chối lệnh vì thiết bị không tồn tại trên Home Assistant: {entity_id}",
+                        f"Từ chối điều khiển vì thiết bị {entity_id} đang ở trạng thái '{target_state}' (chưa xác minh online)",
                         action,
                     )
+                # Heavy switches (water heater / pump) require verified current state before turn_off / turn_on
+                if domain == "switch" and service in ("turn_off", "turn_on"):
+                    if target_state is None and require_verify:
+                        return PolicyDecision(
+                            False,
+                            f"Từ chối điều khiển công tắc {entity_id} vì chưa xác minh được trạng thái hiện tại trên HA",
+                            action,
+                        )
+                    if service == "turn_off" and target_state == "off":
+                        return PolicyDecision(
+                            False,
+                            f"Bỏ qua lệnh trùng: {entity_id} đã đang ở trạng thái 'off'",
+                            action,
+                        )
+                    if service == "turn_on" and target_state == "on":
+                        return PolicyDecision(
+                            False,
+                            f"Bỏ qua lệnh trùng: {entity_id} đã đang ở trạng thái 'on'",
+                            action,
+                        )
+
+        # 2b-bis. Hard real-house safety: autonomous AI MUST NOT turn off AC in occupied or unknown-occupancy rooms
+        #         unless explicitly approved by user or during off-grid emergency load shedding.
+        if (
+            domain == "climate"
+            and service == "turn_off"
+            and entity_id
+            and not is_user_approved
+            and context_snapshot is not None
+        ):
+            mgr_l = (action.manager or "").strip().lower()
+            origin_eff = (
+                action.command_origin
+                if action.command_origin in VALID_COMMAND_ORIGINS
+                else infer_server_command_origin(mgr_l)
+            )
+            if origin_eff == "ai_proactive":
+                hs_rooms = context_snapshot.get("rooms")
+                if isinstance(hs_rooms, dict) and hs_rooms:
+                    ac_room_occ: str | None = None
+                    for rinfo in hs_rooms.values():
+                        if not isinstance(rinfo, dict):
+                            continue
+                        climates_act = rinfo.get("climates_active") or []
+                        climates_all = rinfo.get("climates") or []
+                        matched = any(
+                            isinstance(c, dict) and c.get("entity_id") == entity_id
+                            for c in (*climates_act, *climates_all)
+                        )
+                        if matched and "occupancy_status" in rinfo:
+                            ac_room_occ = str(rinfo.get("occupancy_status") or "unknown").lower()
+                            break
+                    if ac_room_occ in ("occupied", "unknown") and not self._is_offgrid_emergency(context_snapshot):
+                        return PolicyDecision(
+                            False,
+                            f"Từ chối tự tắt điều hòa {entity_id} vì phòng đang ở trạng thái '{ac_room_occ}' (chưa xác nhận trống)",
+                            action,
+                        )
 
         # 2c. Manager-specific household comfort & energy load-shedding safety guards
         mgr = (action.manager or "").strip().lower()
@@ -944,6 +1031,19 @@ class PolicyEngine:
             if item.get("entity_id") == entity_id:
                 return str(item.get("state", "")).lower() or None
         return None
+
+    @staticmethod
+    def _is_offgrid_emergency(snapshot: dict[str, Any]) -> bool:
+        en = snapshot.get("energy")
+        if isinstance(en, dict) and en.get("offgrid_shed"):
+            return True
+        es = snapshot.get("energy_summary") or {}
+        if str((es.get("offgrid_shed") or {}).get("state", "")).lower() == "on":
+            return True
+        for item in snapshot.get("energy", []) if isinstance(snapshot.get("energy"), list) else []:
+            if "offgrid_load_shed" in str(item.get("entity_id", "")).lower() and str(item.get("state", "")).lower() == "on":
+                return True
+        return False
 
     def _is_energy_shed_allowed(self, snapshot: dict[str, Any]) -> bool:
         """Allow EnergyManager load-shedding ONLY during off-grid outage or low battery SOC <= low_soc_warning_pct."""

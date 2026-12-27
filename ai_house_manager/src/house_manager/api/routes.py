@@ -613,15 +613,18 @@ async def set_mode(body: ModeSwitchRequest, request: Request) -> dict[str, Any]:
 async def execute_action(body: ActionRequest, request: Request) -> dict[str, Any]:
     """Execute a single direct UI action strictly through Autonomy Matrix + PolicyEngine + ActionGateway."""
     sup = request.app.state.supervisor
+    # Strip any internal '_'-prefixed keys so clients cannot spoof internal policy flags
+    clean_data = {k: v for k, v in dict(body.data or {}).items() if not str(k).startswith("_")}
     action = ProposedAction(
         domain=body.domain,
         service=body.service,
         entity_id=body.entity_id,
-        data=body.data,
+        data=clean_data,
         reason=body.reason,
         manager="api_gateway",
         expected_state=body.expected_state,
         command_origin="user_direct_ui",
+        auto_confirm=False,
     )
     out = await sup.dispatch_governed_actions(
         [action],
@@ -773,6 +776,12 @@ async def rollback_plan_endpoint(plan_id: str, request: Request) -> dict[str, An
     return await sup.planning_engine.rollback_plan(plan_id)
 
 
+class HabitUpdateRequest(BaseModel):
+    content: str | None = None
+    preferred_state: str | None = None
+    period: str | None = None
+
+
 @router.get("/learning/summary")
 async def get_learning_summary(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
@@ -784,6 +793,29 @@ async def run_learning_distill(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     promoted = await sup.learning_engine.distill_multi_day_habits()
     return {"promoted_count": len(promoted), "promoted": promoted}
+
+
+@router.put("/learning/habits/{mem_key:path}")
+async def update_learned_habit(mem_key: str, body: HabitUpdateRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    updated = await sup.learning_engine.update_habit(
+        mem_key,
+        content=body.content,
+        preferred_state=body.preferred_state,
+        period=body.period,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy thói quen '{mem_key}'")
+    return {"habit": updated}
+
+
+@router.delete("/learning/habits/{mem_key:path}")
+async def delete_learned_habit(mem_key: str, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    deleted = await sup.learning_engine.delete_habit(mem_key)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy thói quen '{mem_key}'")
+    return {"deleted": True, "mem_key": mem_key}
 
 
 @router.post("/sync")

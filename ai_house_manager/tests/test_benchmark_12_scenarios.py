@@ -150,9 +150,10 @@ async def test_benchmark_all_12_scenarios_outcome_grading_n3(tmp_path: Path, mon
         if request.method == "GET" and path == "/api/states":
             return httpx.Response(200, json=list(ha_states.values()))
         if request.method == "POST" and path == "/api/template":
+            live_fresh_iso = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=2)).isoformat()
             return httpx.Response(
                 200,
-                text=json.dumps({k: fresh_iso for k in ("sensor.inverter_pv_total_power", "sensor.inverter_load_power", "sensor.inverter_battery", "sensor.inverter_battery_power", "sensor.inverter_grid_voltage")}),
+                text=json.dumps({k: live_fresh_iso for k in ("sensor.inverter_pv_total_power", "sensor.inverter_load_power", "sensor.inverter_battery", "sensor.inverter_battery_power", "sensor.inverter_grid_voltage")}),
             )
         if request.method == "GET" and path.startswith("/api/history/period/"):
             return httpx.Response(

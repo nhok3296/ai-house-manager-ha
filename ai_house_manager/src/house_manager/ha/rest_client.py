@@ -144,17 +144,21 @@ class HARestClient:
                 resp.raise_for_status()
                 data = resp.json()
                 return data if isinstance(data, list) else []
-            except (httpx.RemoteProtocolError, httpx.ConnectError) as exc:
-                # Supervisor proxy / HA keep-alive pool occasionally drops idle sockets; reset & retry once
+            except httpx.ConnectError as exc:
+                # Safe retry ONLY when TCP/TLS connection failed BEFORE request bytes were sent.
+                # NEVER blindly retry on RemoteProtocolError or ReadTimeout because HA may have
+                # already accepted and executed a non-idempotent command (pump/heater/toggle/script).
                 if attempt == 0:
                     logger.debug(
-                        "Retrying HA call_service %s.%s after transient %s",
+                        "Retrying HA call_service %s.%s after pre-send ConnectError",
                         domain,
                         service,
-                        type(exc).__name__,
                     )
                     await self.close()
                     continue
+                raise
+            except httpx.RemoteProtocolError:
+                await self.close()
                 raise
         return []
 

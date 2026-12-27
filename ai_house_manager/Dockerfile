@@ -4,7 +4,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONPATH=/app/src \
-    HA_ADDON=1
+    HA_ADDON=1 \
+    TZ=Asia/Ho_Chi_Minh
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

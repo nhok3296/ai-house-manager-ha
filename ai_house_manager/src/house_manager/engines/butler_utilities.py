@@ -3159,20 +3159,23 @@ class ButlerUtilitiesEngine:
             domain = eid.split(".", 1)[0]
             service = str(item["service"])
             if self._sup.current_mode in ("stage2_basic", "full_auto") or force:
-                exec_res = await self._sup.action_gateway.execute_plan(
+                dispatch_out = await self._sup.dispatch_governed_actions(
                     [
                         ProposedAction(
                             domain=domain,
                             service=service,
                             entity_id=eid,
-                            data=dict(item.get("service_data") or {}),
+                            data={k: v for k, v in dict(item.get("service_data") or {}).items() if not str(k).startswith("_")},
                             reason=item.get("message") or f"Thực hiện lịch tiện ích: {item['name']}",
                             manager="butler_custom",
+                            auto_confirm=bool(item.get("auto_confirm", False)),
                         )
                     ],
-                    mode=self._sup.current_mode,
+                    server_origin="user_preset_rule",
+                    summary=f"Tiện ích theo lịch: {item['name']}",
+                    reason=item.get("message") or f"Thực hiện lịch tiện ích: {item['name']}",
                 )
-                action_results = [r.to_dict() for r in exec_res]
+                action_results = [r.to_dict() for r in dispatch_out["exec_results"]]
             if channel != "none":
                 dev_name = self._sup.notifier.resolve_device_name(eid) if self._sup.notifier else eid
                 msg = str(item.get("message") or f"Dạ đến giờ {item['time']}, em đã thực hiện '{item['name']}' cho {dev_name} rồi ạ.")
@@ -3201,20 +3204,23 @@ class ButlerUtilitiesEngine:
             act_srv = str(item.get("action_service") or "").strip()
             if act_eid and "." in act_eid and act_srv and (self._sup.current_mode in ("stage2_basic", "full_auto") or force):
                 act_domain = act_eid.split(".", 1)[0]
-                exec_res = await self._sup.action_gateway.execute_plan(
+                dispatch_out = await self._sup.dispatch_governed_actions(
                     [
                         ProposedAction(
                             domain=act_domain,
                             service=act_srv,
                             entity_id=act_eid,
-                            data=dict(item.get("action_data") or {}),
+                            data={k: v for k, v in dict(item.get("action_data") or {}).items() if not str(k).startswith("_")},
                             reason=f"Tự động theo tiện ích '{item['name']}' ({dev_name} = {cur_state})",
                             manager="butler_custom",
+                            auto_confirm=bool(item.get("auto_confirm", False)),
                         )
                     ],
-                    mode=self._sup.current_mode,
+                    server_origin="user_preset_rule",
+                    summary=f"Tiện ích theo dõi trạng thái: {item['name']}",
+                    reason=f"Tự động theo tiện ích '{item['name']}' ({dev_name} = {cur_state})",
                 )
-                action_results = [r.to_dict() for r in exec_res]
+                action_results = [r.to_dict() for r in dispatch_out["exec_results"]]
             if channel != "none":
                 raw_msg = str(item.get("message") or f"Dạ {dev_name} đang ở trạng thái {cur_state} ạ.")
                 try:

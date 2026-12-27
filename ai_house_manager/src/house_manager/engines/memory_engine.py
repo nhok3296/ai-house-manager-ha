@@ -108,7 +108,8 @@ class MemoryEngine:
                 entity_id TEXT NOT NULL,
                 ai_state TEXT,
                 user_state TEXT,
-                note TEXT
+                note TEXT,
+                source TEXT NOT NULL DEFAULT 'user_manual'
             );
             CREATE TABLE IF NOT EXISTS anomalies (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -204,6 +205,14 @@ class MemoryEngine:
                 await self._conn.execute(f"ALTER TABLE action_results ADD COLUMN {col_name} {col_type}")
                 migrated = True
         if migrated:
+            await self._conn.commit()
+
+        async with self._conn.execute("PRAGMA table_info(user_overrides)") as cur:
+            ov_cols = {row["name"] for row in await cur.fetchall()}
+        if "source" not in ov_cols:
+            await self._conn.execute(
+                "ALTER TABLE user_overrides ADD COLUMN source TEXT NOT NULL DEFAULT 'user_manual'"
+            )
             await self._conn.commit()
 
         # Optional FTS5 unified full-text index (graceful fallback if SQLite compiled without FTS5)
@@ -685,6 +694,18 @@ class MemoryEngine:
             "last_used_at": ts,
         }
 
+    async def deactivate_procedural(self, pattern_key: str) -> bool:
+        clean_key = str(pattern_key).strip().lower()
+        async with self._write_lock:
+            if self._conn is None:
+                return False
+            cur = await self._conn.execute(
+                "UPDATE procedural_memories SET active = 0 WHERE pattern_key = ?", (clean_key,)
+            )
+            await self._delete_fts_locked(f"procedural:{clean_key}")
+            await self._conn.commit()
+            return (cur.rowcount or 0) > 0
+
     async def get_procedural_memories(self, *, active_only: bool = True, limit: int = 30) -> list[dict[str, Any]]:
         if self._conn is None:
             return []
@@ -1111,20 +1132,37 @@ class MemoryEngine:
         user_state: str | None,
         note: str = "",
         *,
+        source: str = "user_manual",
         ts: float | None = None,
     ) -> None:
         ov_ts = float(ts) if ts is not None else time.time()
+        src_clean = str(source or "user_manual").strip().lower() or "user_manual"
         async with self._write_lock:
             if self._conn is None:
                 return
             await self._conn.execute(
                 """
-                INSERT INTO user_overrides (ts, entity_id, ai_state, user_state, note)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO user_overrides (ts, entity_id, ai_state, user_state, note, source)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (ov_ts, entity_id, ai_state, user_state, note),
+                (ov_ts, entity_id, ai_state, user_state, note, src_clean),
             )
             await self._conn.commit()
+
+    async def check_integrity(self) -> dict[str, Any]:
+        """Run SQLite PRAGMA quick_check for 24/7 database integrity health."""
+        if self._conn is None:
+            return {"ok": False, "result": "disconnected", "db_size_bytes": 0}
+        try:
+            async with self._conn.execute("PRAGMA quick_check") as cur:
+                rows = await cur.fetchall()
+            results = [str(r[0]) for r in rows] if rows else []
+            ok = results == ["ok"]
+            size_bytes = self._db_path.stat().st_size if self._db_path.exists() else 0
+            return {"ok": ok, "result": ", ".join(results) or "empty", "db_size_bytes": size_bytes}
+        except Exception as exc:
+            logger.error("SQLite integrity check failed: %s", exc)
+            return {"ok": False, "result": f"{type(exc).__name__}: {exc}", "db_size_bytes": 0}
 
     async def prune_old_records(self, keep_days: int = 30, max_rows: int = 5000) -> int:
         """Keep SQLite DB compact for 24/7 HA Add-on operation on SD/eMMC storage."""
@@ -1142,6 +1180,19 @@ class MemoryEngine:
                     (max(100, max_rows),),
                 )
                 deleted += max(0, cur2.rowcount or 0)
+            # Prune old resolved/expired pending_approvals & old execution_plans if tables exist
+            for tbl, col, extra_where in (
+                ("pending_approvals", "created_at", "AND status NOT IN ('pending', 'processing')"),
+                ("execution_plans", "created_at", ""),
+            ):
+                async with self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name = ?", (tbl,)
+                ) as tcur:
+                    if await tcur.fetchone() is not None:
+                        cur_p = await self._conn.execute(
+                            f"DELETE FROM {tbl} WHERE {col} < ? {extra_where}", (cutoff,)
+                        )
+                        deleted += max(0, cur_p.rowcount or 0)
             # Expire stale semantic memories
             cur_exp = await self._conn.execute(
                 "UPDATE semantic_memories SET active = 0 WHERE active = 1 AND expires_at IS NOT NULL AND expires_at < ?",
@@ -1302,14 +1353,22 @@ class MemoryEngine:
         return [dict(r) for r in rows]
 
     async def get_learned_preferences(self, days: int = 30, limit: int = 12) -> list[dict[str, Any]]:
-        """Distill recurring manual user adjustments + explicit semantic preferences into household habits."""
+        """Distill recurring manual user adjustments in explicit Asia/Ho_Chi_Minh timezone into household habits."""
         if self._conn is None:
             return []
         import datetime
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ict_tz: datetime.tzinfo = ZoneInfo("Asia/Ho_Chi_Minh")
+        except ZoneInfoNotFoundError:
+            ict_tz = datetime.timezone(datetime.timedelta(hours=7), "Asia/Ho_Chi_Minh")
 
         cutoff = time.time() - (max(1, days) * 86400.0)
         async with self._conn.execute(
-            "SELECT ts, entity_id, user_state, note FROM user_overrides WHERE ts >= ? ORDER BY id DESC LIMIT 400",
+            "SELECT ts, entity_id, user_state, note, source FROM user_overrides "
+            "WHERE ts IS NOT NULL AND ts >= ? AND COALESCE(source, 'user_manual') = 'user_manual' "
+            "ORDER BY id DESC LIMIT 400",
             (cutoff,),
         ) as cur:
             rows = await cur.fetchall()
@@ -1321,9 +1380,12 @@ class MemoryEngine:
             if not eid or not ust or ust.lower() in ("unknown", "unavailable", "none"):
                 continue
             try:
-                hr = datetime.datetime.fromtimestamp(float(r["ts"])).hour
+                ts_val = float(r["ts"])
+                if ts_val <= 0:
+                    continue
+                hr = datetime.datetime.fromtimestamp(ts_val, tz=ict_tz).hour
             except Exception:
-                hr = 12
+                continue
             period = "ban đêm (21h-06h)" if (hr >= 21 or hr < 6) else "ban ngày (06h-21h)"
             key = (eid, period)
             counts = buckets.setdefault(key, {})

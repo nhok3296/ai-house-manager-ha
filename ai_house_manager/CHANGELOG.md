@@ -1,5 +1,25 @@
 # Changelog
 
+## 3.0.1 — Hardening Toàn diện (ApprovalQueue Atomic Lock, GitHub Actions CI, Bảo mật & An toàn Nhà thật, Vận hành 24/7)
+- **Khóa nguyên tử & Phục hồi sau Restart cho `ApprovalQueue` (P1)**:
+  - Chuyển đổi trạng thái `pending → processing` bằng câu lệnh SQLite nguyên tử `UPDATE ... WHERE id=? AND status='pending' AND expires_at>=?` kèm kiểm tra `rowcount == 1`, đảm bảo kể cả 12+ yêu cầu `Approve` gửi song song thì chỉ có **duy nhất 1 yêu cầu** được thực thi lệnh xuống Home Assistant.
+  - Chống tranh chấp đồng thời `Approve` vs `Reject` bằng cập nhật điều kiện nguyên tử.
+  - Bổ sung cột `started_at` (tự migrate an toàn) và cơ chế phục hồi `recover_interrupted()` khi Add-on khởi động lại: mọi đề xuất còn kẹt ở trạng thái `processing` được chuyển sang `failed` kèm lưu ý kiểm tra thiết bị thủ công (**tuyệt đối không tự chạy lại lệnh có thể đã gửi tới HA**).
+  - Phân tách đầy đủ 7 trạng thái `pending` / `processing` / `approved` / `failed` / `blocked` / `expired` / `rejected` và luôn kiểm tra lại Kill Switch / chế độ `OBSERVE` sau khi giữ khóa.
+- **Đóng kín toàn bộ lỗ hổng Bảo mật, Ma trận Tự chủ & An toàn Nhà thật (P1)**:
+  - Định tuyến cả `Supervisor.run_manager_cycle()` (`ai_proactive`) và `ButlerUtilities._execute_custom_item()` (`user_preset_rule`) đi qua cổng ma trận tự chủ duy nhất `dispatch_governed_actions()` (không còn đường vòng bỏ qua `ApprovalQueue` ở `SUGGEST` hay hàng `A3`).
+  - Loại bỏ retry mù trên `httpx.RemoteProtocolError` trong `HARestClient.call_service()` (chỉ retry `httpx.ConnectError` trước khi gửi gói tin, tuyệt đối không gửi lặp lệnh khi kết quả từ HA không rõ ràng).
+  - Bổ sung bộ giới hạn tần suất HTTP API (`_APIRateLimiter` trả `429 Too Many Requests` + `Retry-After`) và khóa `proxy_headers=False` ở cả `main.py` lẫn `entrypoint.py`; loại bỏ toàn bộ khóa nội bộ bắt đầu bằng `_`, `command_origin` và `auto_confirm` khỏi payload API/LLM.
+  - Siết chặt `PolicyEngine` & `ActionGateway`: chặn điều khiển thiết bị khi HA mất kết nối / chưa đồng bộ / entity `unavailable`/`unknown` (đặc biệt bảo vệ bình nước nóng và máy bơm `switch.*`), chặn AI tự tắt điều hòa trong phòng đang có người hoặc phòng `unknown`, và chặn `ProactiveEngine`/`PlanningEngine` cắt tải khi dữ liệu cảm biến `stale` hoặc pin yếu nhưng PV đang tăng sạc bù.
+  - Nâng cấp `ReasoningEngine` nhận diện yêu cầu mơ hồ (`needs_clarification` + `clarifying_question`), lọc bỏ hành động vi phạm `PolicyEngine` (`rejected_unsafe_actions`), báo trung thực khi tool trả thiếu dữ liệu (`missing_data`), và sửa lỗi tranh chấp `model_override` đồng thời trên `ModelRouter`.
+- **Chuẩn hóa Múi giờ & Quản lý Thói quen `LearningEngine` (P2)**:
+  - Chuẩn hóa toàn bộ tính toán thời gian theo múi giờ tường minh `Asia/Ho_Chi_Minh` (kèm `ENV TZ=Asia/Ho_Chi_Minh` trong `Dockerfile`), xử lý chính xác ca đêm vắt qua nửa đêm (`23:30` và `00:30` cùng 1 đêm không bị tính thành 2 ngày), bỏ qua an toàn timestamp thiếu/lỗi.
+  - Bổ sung cột `source` trên `user_overrides`, chỉ học từ thao tác thủ công `user_manual` (loại trừ AI, automation, sự cố thiết bị và chớp `unavailable/unknown`), đồng thời bổ sung API sửa/xóa thói quen `PUT/DELETE /learning/habits/{mem_key}`.
+- **Ổn định vận hành 24/7 (P2) & CI Tự động (P1)**:
+  - Ghi log đầy đủ mọi ngoại lệ background task trong `Supervisor`, cách ly lỗi callback `_on_event` trong `HAWebSocketClient` (không làm đứt vòng WebSocket), giới hạn trần hàng đợi `_pending_batch` trong `EventEngine`, dọn bộ nhớ định kỳ ở `ZaloNotifier`/`ProactiveEngine`/`ActionGateway`, bổ sung `MemoryEngine.check_integrity()` (`PRAGMA quick_check`) và tự dọn bản ghi `pending_approvals` / `execution_plans` cũ.
+  - Bổ sung workflow GitHub Actions (`.github/workflows/ci.yml`) tự kiểm tra cú pháp Python, import, YAML/JSON, quét lộ secret/token, kiểm tra cú pháp JS Web UI, và chạy toàn bộ `pytest` với cổng **0 failed / 0 errors / 0 skipped**.
+  - Tách biệt rõ ràng bộ benchmark logic tất định 12 tình huống biên (`tests/test_benchmark_deterministic.py`) và bộ đánh giá LLM thực tế (`tests/benchmark_real_llm.py`, không dùng mock).
+
 ## 3.0.0 — Nâng cấp Quản gia AI Toàn diện (HomeStateModel, Bộ nhớ 5 tầng FTS5, Suy luận ReAct, Tự chủ 3 cấp, Lập kế hoạch, Chủ động & Học hỏi)
 - **Nhận thức ngữ cảnh tất định (`HomeStateModel` + `/api/template` + `GET /home-state`)**:
   - Đếm chính xác 100% thiết bị theo phạm vi quản lý (tự loại bỏ group entity & LED chẩn đoán, không cắt ngọn `[:25]`), tách biệt trạng thái thành viên ở nhà (`person.*`) với hiện diện cấp phòng (`occupied` / `empty` / `unknown`, hỗ trợ sẵn ESP32/BLE room tracking).

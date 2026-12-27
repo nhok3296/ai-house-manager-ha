@@ -237,9 +237,40 @@ class PlanningEngine:
             )
 
         # 2. For ACs running in occupied/unknown rooms during low SOC/low PV:
-        #    NEVER blindly turn off AC on people! Propose gentle +1°C adjustment (<= 28°C) marked sensitive for approval!
+        #    NEVER blindly turn off AC on people, NEVER shed when telemetry is stale/disconnected,
+        #    and NEVER panic-shed when battery is already charging from rising PV!
+        fresh = hs.get("data_freshness") or {}
+        pred = en.get("prediction") or {}
+        telemetry_trustworthy = (
+            fresh.get("ha_connected") is not False
+            and not fresh.get("is_stale_snapshot", False)
+            and bool(pred.get("soc_fresh", True))
+        )
+        is_charging_from_pv = en.get("battery_flow") == "charging"
         soc = en.get("battery_soc_pct")
-        if soc is not None and soc <= 45.0:
+        if not telemetry_trustworthy:
+            steps.append(
+                {
+                    "step": 3.5,
+                    "name": "Kiểm tra độ tươi dữ liệu cảm biến",
+                    "status": "skipped_unsafe",
+                    "summary": "Dữ liệu SOC/HA chưa đủ tin cậy hoặc đang stale — không tự động cắt/điều chỉnh tải điều hòa.",
+                }
+            )
+            actions = []
+        elif is_charging_from_pv:
+            steps.append(
+                {
+                    "step": 3.5,
+                    "name": "Đánh giá xu hướng PV đang sạc bù pin",
+                    "status": "done",
+                    "summary": (
+                        f"Pin đang được sạc từ điện mặt trời (PV={en.get('pv_power_kw')} kW, "
+                        f"dòng pin={en.get('battery_power_kw')} kW) — giữ ổn định điều hòa phòng có người."
+                    ),
+                }
+            )
+        elif soc is not None and soc <= 45.0:
             for ac in climates_on:
                 eid = ac["entity_id"]
                 if eid in empty_ac_ids:

@@ -54,9 +54,11 @@ class EventEngine:
         important_domains: list[str] | None = None,
         ignored_attributes: list[str] | None = None,
         battery_soc_entity: str | None = None,
+        max_pending_batch: int = 200,
     ) -> None:
         self._dedup_window_sec = dedup_window_sec
         self._batch_window_sec = batch_window_sec
+        self._max_pending_batch = max(10, int(max_pending_batch))
         self._battery_soc_entity = (battery_soc_entity or "").strip().lower()
         self._important_domains = set(
             important_domains
@@ -81,6 +83,7 @@ class EventEngine:
             "noise_dropped": 0,
             "important_queued": 0,
             "batches_dispatched": 0,
+            "batch_overflow_dropped": 0,
         }
 
     def on_batch(self, callback: BatchCallback) -> None:
@@ -329,7 +332,21 @@ class EventEngine:
         return "normal"
 
     async def _enqueue_for_batch(self, event: NormalizedEvent) -> None:
-        self._pending_batch.append(event)
+        if len(self._pending_batch) >= self._max_pending_batch:
+            if event.severity == "critical":
+                # Preserve critical event by evicting the oldest non-critical item
+                evict_idx = next(
+                    (i for i, e in enumerate(self._pending_batch) if e.severity != "critical"),
+                    0,
+                )
+                self._pending_batch.pop(evict_idx)
+                self.stats["batch_overflow_dropped"] += 1
+                self._pending_batch.append(event)
+            else:
+                self.stats["batch_overflow_dropped"] += 1
+                return
+        else:
+            self._pending_batch.append(event)
         if event.severity == "critical":
             # Flush immediately for critical events
             if self._batch_task and not self._batch_task.done():

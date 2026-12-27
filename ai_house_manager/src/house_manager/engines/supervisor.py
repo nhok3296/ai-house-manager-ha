@@ -77,7 +77,10 @@ class Supervisor:
         self._utilities_task: asyncio.Task[None] | None = None
         self._started_at = time.time()
         self._last_ha_sync_ok = False
+        self._ha_sync_failed = False
         self._last_ai_ok = False
+        self._sqlite_integrity: dict[str, Any] = {"ok": True, "result": "pending"}
+        self._bg_task_errors: int = 0
         self._eval_lock = asyncio.Lock()
         self._vision_lock = asyncio.Lock()
         self._runtime_mode: str = config.mode
@@ -323,16 +326,40 @@ class Supervisor:
             await self.utilities._persist_feature_toggles()
         logger.info("Hot-reloaded house_profile, settings, and policies from %s", cfg_dir)
 
+    def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            return
+        if exc is not None:
+            self._bg_task_errors += 1
+            logger.error(
+                "Unhandled exception in background task '%s': %s: %s",
+                task.get_name(),
+                type(exc).__name__,
+                exc,
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
     async def _dispatch_event_batch(self, batch: list[NormalizedEvent]) -> None:
         """Schedule event batch processing off the WebSocket reader loop so LLM calls never stall WS heartbeats."""
         task = asyncio.create_task(self.handle_event_batch(batch), name="event_batch_dispatch")
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(self._on_bg_task_done)
 
     async def start(self) -> None:
-        """Initialize memory, sync HA states, and launch background WS + watchdog."""
+        """Initialize memory, recover interrupted approvals, sync HA states, and launch background WS + watchdog."""
         await self.memory_engine.initialize()
+        if hasattr(self.memory_engine, "check_integrity"):
+            self._sqlite_integrity = await self.memory_engine.check_integrity()
+            if not self._sqlite_integrity.get("ok"):
+                logger.error("SQLite integrity check reported issue: %s", self._sqlite_integrity)
         await self.approval_queue.initialize()
+        if hasattr(self.approval_queue, "recover_interrupted"):
+            await self.approval_queue.recover_interrupted()
         await self.learning_engine.initialize()
         await self.planning_engine.initialize()
         if hasattr(self.memory_engine, "prune_old_records"):
@@ -369,10 +396,15 @@ class Supervisor:
             )
 
     async def _on_state_changed(self, entity_id: str, state_obj: dict[str, Any]) -> None:
-        """Update ContextEngine and detect if the user manually overrode a recent AI action."""
+        """Update ContextEngine and detect genuine manual user overrides (ignoring device faults/unavailable flips)."""
         prev_obj = self.context_engine.get_state(entity_id)
         await self.context_engine.update_state(entity_id, state_obj)
+        old_state_l = str((prev_obj or {}).get("state") or "").strip().lower()
         new_state = state_obj.get("state")
+        new_state_l = str(new_state or "").strip().lower()
+        # Never treat device disconnect/reconnect/fault transitions as manual user preferences
+        if old_state_l in ("unavailable", "unknown") or new_state_l in ("unavailable", "unknown", ""):
+            return
         recent = self.action_gateway.get_recent_ai_target(entity_id, window_sec=300.0)
 
         # Detect manual temperature or HVAC mode adjustment on climate.* entities
@@ -508,11 +540,13 @@ class Supervisor:
             states = await self.ha_rest.get_states()
             self.context_engine.load_all_states(states)
             self._last_ha_sync_ok = True
+            self._ha_sync_failed = False
             logger.info("Synced %d entities from Home Assistant.", len(states))
             await self.refresh_telemetry_last_reported()
             return True
         except Exception as exc:
             self._last_ha_sync_ok = False
+            self._ha_sync_failed = True
             self.context_engine.clear_live_last_reported(f"Mất kết nối HA REST: {exc}")
             logger.error("Failed to sync HA states: %s", exc)
             await self.memory_engine.log_anomaly("supervisor", "high", f"Mất kết nối HA REST: {exc}")
@@ -1071,10 +1105,12 @@ class Supervisor:
             await self.memory_engine.log_decision(plan_dict)
             return {"plan": plan_dict, "execution": []}
 
-        # In readonly mode, PolicyEngine still logs/blocks any action; Gateway will not execute
-        results = await self.action_gateway.execute_plan(
+        # Always route manager actions through Single Autonomy Gate (3x4x4 matrix + ApprovalQueue + PolicyEngine)
+        dispatch_out = await self.dispatch_governed_actions(
             plan.actions,
-            mode=self._runtime_mode,
+            server_origin="ai_proactive",
+            summary=plan.summary or f"Đề xuất từ {manager_name}",
+            reason=plan.summary or f"Đề xuất tự động từ {manager_name}",
             context_overrides={
                 "climate_user_override_protected": snapshot["climate_user_override_protected"],
                 "fan_user_override_protected": snapshot["fan_user_override_protected"],
@@ -1085,8 +1121,12 @@ class Supervisor:
                 "used_fallback": plan.used_fallback,
             },
         )
+        results = dispatch_out["exec_results"]
+        pending_approval = dispatch_out["pending_approval"]
         exec_dicts = [r.to_dict() for r in results]
         plan_dict["execution"] = exec_dicts
+        if pending_approval is not None:
+            plan_dict["pending_approval"] = pending_approval
         await self.memory_engine.log_decision(plan_dict)
         # Schedule auto-off for deterrent lights turned ON from off -> on by security_manager
         if manager_name == "security_manager":
@@ -1107,6 +1147,7 @@ class Supervisor:
         return {
             "plan": plan_dict,
             "execution": exec_dicts,
+            "pending_approval": pending_approval,
         }
 
     async def _capture_explicit_chat_preference(self, msg_clean: str) -> dict[str, Any] | None:
@@ -1203,13 +1244,18 @@ class Supervisor:
 
         exec_results: list[Any] = []
         run_list = to_execute + to_deny
+        merged_overrides = dict(context_overrides or {})
+        if self._ha_sync_failed:
+            merged_overrides["ha_connected"] = False
+        if isinstance(hs.get("rooms"), dict):
+            merged_overrides.setdefault("rooms", hs["rooms"])
         if run_list:
             if len(run_list) > 5:
                 exec_results = await self.action_gateway.execute_plan_paced(
                     run_list,
                     mode=self._runtime_mode,
                     batch_size=5,
-                    context_overrides=context_overrides,
+                    context_overrides=merged_overrides,
                     ai_meta=ai_meta,
                     plan_id=plan_id,
                 )
@@ -1217,7 +1263,7 @@ class Supervisor:
                 exec_results = await self.action_gateway.execute_plan(
                     run_list,
                     mode=self._runtime_mode,
-                    context_overrides=context_overrides,
+                    context_overrides=merged_overrides,
                     ai_meta=ai_meta,
                     plan_id=plan_id,
                 )
@@ -1729,4 +1775,7 @@ class Supervisor:
             "zalo_enabled": self.notifier.enabled if self.notifier is not None else False,
             "entity_count": self.context_engine.entity_count,
             "event_stats": self.event_engine.stats,
+            "sqlite_integrity": self._sqlite_integrity,
+            "bg_task_errors": self._bg_task_errors,
+            "active_bg_tasks": len(self._bg_tasks),
         }

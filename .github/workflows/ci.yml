@@ -1,0 +1,201 @@
+name: AI House Manager CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Syntax, Security, Config & Pytest (Zero-Skip Gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (matches Dockerfile)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "ai_house_manager/requirements.txt"
+
+      - name: Set up Node.js (for Web UI JS syntax check)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install runtime & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r ai_house_manager/requirements.txt
+          pip install "pytest>=8.3.0" "pytest-asyncio>=0.24.0"
+
+      - name: Check Python syntax (compileall)
+        run: |
+          python -m compileall -q ai_house_manager/src ai_house_manager/entrypoint.py ai_house_manager/tests
+
+      - name: Verify Python module imports
+        env:
+          PYTHONPATH: ai_house_manager/src:ai_house_manager
+        run: |
+          python - <<'PY'
+          import importlib
+          import pkgutil
+          import house_manager
+          import entrypoint
+
+          imported = ["entrypoint", "house_manager"]
+          for mod in pkgutil.walk_packages(house_manager.__path__, prefix="house_manager."):
+              importlib.import_module(mod.name)
+              imported.append(mod.name)
+          print(f"Verified {len(imported)} Python modules imported cleanly.")
+          PY
+
+      - name: Validate YAML, JSON & run.sh LF endings
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import yaml
+
+          root = Path(".")
+          yaml_files = sorted(list(root.rglob("*.yaml")) + list(root.rglob("*.yml")))
+          for yf in yaml_files:
+              if ".git" in yf.parts:
+                  continue
+              data = yaml.safe_load(yf.read_text(encoding="utf-8"))
+              assert data is not None, f"Empty YAML file: {yf}"
+          print(f"Validated {len(yaml_files)} YAML files.")
+
+          json_files = [jf for jf in sorted(root.rglob("*.json")) if ".git" not in jf.parts]
+          for jf in json_files:
+              json.loads(jf.read_text(encoding="utf-8"))
+          print(f"Validated {len(json_files)} JSON files.")
+
+          run_sh = Path("ai_house_manager/run.sh").read_bytes()
+          assert b"\r\n" not in run_sh, "ai_house_manager/run.sh must use LF line endings!"
+          print("Validated ai_house_manager/run.sh LF line endings.")
+          PY
+
+      - name: Scan tracked files for leaked tokens or secrets
+        run: |
+          python - <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          secret_patterns = [
+              ("JWT / HA Long-Lived Token", re.compile(r"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}")),
+              ("OpenAI / Proxy Live Key", re.compile(r"\bsk-(?:proj-|live-)?[A-Za-z0-9]{24,}\b")),
+              ("GitHub Personal Access Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b")),
+              ("Private Key Block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+              ("Zalo Bot Live Token", re.compile(r"\bbot\d{8,}:[A-Za-z0-9_-]{20,}\b")),
+          ]
+          findings = []
+          for rel in tracked:
+              p = Path(rel)
+              if not p.is_file():
+                  continue
+              if p.name == ".env" or p.suffix.lower() in (".db", ".sqlite", ".sqlite3", ".pem", ".key"):
+                  findings.append(f"Forbidden sensitive file tracked in git: {rel}")
+                  continue
+              try:
+                  text = p.read_text(encoding="utf-8", errors="ignore")
+              except Exception:
+                  continue
+              for label, rx in secret_patterns:
+                  for m in rx.finditer(text):
+                      findings.append(f"{label} detected in {rel}: {m.group(0)[:18]}...")
+          if findings:
+              print("SECRET SCAN FAILED:", file=sys.stderr)
+              for f in findings:
+                  print(f"  - {f}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Secret scan clean across {len(tracked)} tracked files.")
+          PY
+
+      - name: Check Web UI embedded JavaScript syntax
+        run: |
+          python - <<'PY'
+          import re
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          html = Path("ai_house_manager/src/house_manager/gui/web/index.html").read_text(encoding="utf-8")
+          scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.DOTALL | re.IGNORECASE)
+          assert scripts, "No <script> block found in index.html"
+          for idx, js in enumerate(scripts, 1):
+              if not js.strip():
+                  continue
+              with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+                  tf.write(js)
+                  tf_path = tf.name
+              subprocess.run(["node", "--check", tf_path], check=True)
+          print(f"Validated {len(scripts)} embedded JS block(s) with node --check.")
+          PY
+
+      - name: Run full pytest suite (fail on any error, failure, or skipped test)
+        working-directory: ai_house_manager
+        run: |
+          pytest tests/ -v --strict-markers --junitxml=pytest-report.xml
+          python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          tree = ET.parse("pytest-report.xml")
+          suites = list(tree.getroot().iter("testsuite"))
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          print(f"Pytest JUnit Summary: total={total}, failures={failures}, errors={errors}, skipped={skipped}")
+          if total == 0 or failures > 0 or errors > 0 or skipped > 0:
+              print("CI ZERO-SKIP GATE FAILED: every test must run and pass!", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Publish test summary
+        if: always()
+        working-directory: ai_house_manager
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          report = Path("pytest-report.xml")
+          summary_path = os.getenv("GITHUB_STEP_SUMMARY")
+          if report.exists() and summary_path:
+              suites = list(ET.parse(report).getroot().iter("testsuite"))
+              total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+              failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+              errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+              skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+              passed = total - failures - errors - skipped
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(
+                      f"## AI House Manager CI Summary\n"
+                      f"- **Passed**: {passed}/{total}\n"
+                      f"- **Failed**: {failures}\n"
+                      f"- **Errors**: {errors}\n"
+                      f"- **Skipped**: {skipped}\n"
+                  )
+          PY
+
+      - name: Upload JUnit report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-report
+          path: ai_house_manager/pytest-report.xml
+          if-no-files-found: ignore

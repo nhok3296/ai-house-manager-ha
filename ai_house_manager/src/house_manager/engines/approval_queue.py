@@ -51,6 +51,7 @@ class ApprovalQueue:
                     actions_json TEXT NOT NULL,
                     plan_id TEXT,
                     ai_meta_json TEXT,
+                    started_at REAL,
                     resolved_at REAL,
                     resolved_by TEXT,
                     resolution_note TEXT,
@@ -59,7 +60,44 @@ class ApprovalQueue:
                 CREATE INDEX IF NOT EXISTS idx_approvals_status_exp ON pending_approvals(status, expires_at);
                 """
             )
+            async with conn.execute("PRAGMA table_info(pending_approvals)") as cur:
+                cols = {row["name"] for row in await cur.fetchall()}
+            if "started_at" not in cols:
+                await conn.execute("ALTER TABLE pending_approvals ADD COLUMN started_at REAL")
             await conn.commit()
+
+    async def recover_interrupted(self, now_ts: float | None = None) -> int:
+        """Recover rows stuck in 'processing' after an unexpected crash or Add-on restart.
+
+        NEVER re-executes commands that may have already been transmitted to Home Assistant;
+        transitions orphaned 'processing' rows cleanly to 'failed' with manual verification advice.
+        """
+        await self.initialize()
+        conn = getattr(self._memory, "_conn", None)
+        if conn is None:
+            return 0
+        now = float(now_ts) if now_ts is not None else time.time()
+        note = (
+            "Bị gián đoạn khi Add-on khởi động lại lúc đang thực thi (processing) — "
+            "không tự chạy lại để tránh gửi lặp lệnh tới Home Assistant; vui lòng kiểm tra thiết bị thủ công."
+        )
+        async with self._memory._write_lock:
+            cur = await conn.execute(
+                """
+                UPDATE pending_approvals
+                SET status = 'failed', resolved_at = ?, resolution_note = ?
+                WHERE status = 'processing'
+                """,
+                (now, note),
+            )
+            count = max(0, cur.rowcount or 0)
+            if count > 0:
+                await conn.commit()
+                logger.warning(
+                    "ApprovalQueue recovered %d interrupted 'processing' item(s) as 'failed' (no auto-retry).",
+                    count,
+                )
+            return count
 
     async def expire_stale(self, now_ts: float | None = None) -> int:
         conn = getattr(self._memory, "_conn", None)
@@ -209,30 +247,84 @@ class ApprovalQueue:
         resolved_by: str = "user",
         now_ts: float | None = None,
     ) -> dict[str, Any]:
-        """Approve a pending item — MANDATORILY re-validates TTL, Kill Switch & PolicyEngine on LIVE state!"""
+        """Atomically claim `pending -> processing` in SQLite, re-validate Kill Switch/mode/Policy live,
+        and guarantee strictly at most ONE concurrent request executes the actions."""
+        await self.initialize()
         now = float(now_ts) if now_ts is not None else time.time()
-        item = await self.get_item(approval_id, now_ts=now)
-        if item is None:
-            return {"ok": False, "error": f"Không tìm thấy đề xuất '{approval_id}'"}
-        if item["status"] == "expired" or now > float(item["expires_at"]):
-            await self._update_status(approval_id, "expired", resolved_by, "Đề xuất đã quá hạn (TTL)", [], now)
-            return {"ok": False, "status": "expired", "error": "Đề xuất đã hết hạn (TTL), từ chối thực thi để bảo đảm an toàn"}
-        if item["status"] != "pending":
-            return {"ok": False, "status": item["status"], "error": f"Đề xuất đã ở trạng thái '{item['status']}'"}
+        conn = getattr(self._memory, "_conn", None)
+        if conn is None:
+            return {"ok": False, "error": "Bộ nhớ SQLite chưa sẵn sàng"}
 
-        # Mandatory Kill Switch & PolicyEngine live re-validation BEFORE execution!
+        # Step 1: Atomic expire + conditional pending -> processing claim under single SQLite write lock
+        claimed_item: dict[str, Any] | None = None
+        existing_status: str | None = None
+        async with self._memory._write_lock:
+            await conn.execute(
+                """
+                UPDATE pending_approvals
+                SET status = 'expired', resolved_at = ?, resolution_note = 'Quá thời hạn chờ duyệt (TTL)'
+                WHERE id = ? AND status = 'pending' AND expires_at < ?
+                """,
+                (now, approval_id, now),
+            )
+            cur = await conn.execute(
+                """
+                UPDATE pending_approvals
+                SET status = 'processing', started_at = ?, resolved_by = ?,
+                    resolution_note = 'Đang kiểm tra an toàn và thực thi...'
+                WHERE id = ? AND status = 'pending' AND expires_at >= ?
+                """,
+                (now, resolved_by, approval_id, now),
+            )
+            won_claim = (cur.rowcount or 0) == 1
+            await conn.commit()
+
+            async with conn.execute("SELECT * FROM pending_approvals WHERE id = ?", (approval_id,)) as rcur:
+                row = await rcur.fetchone()
+            if row is None:
+                return {"ok": False, "error": f"Không tìm thấy đề xuất '{approval_id}'"}
+            row_dict = self._row_to_dict(dict(row))
+            if won_claim:
+                claimed_item = row_dict
+            else:
+                existing_status = str(row_dict.get("status") or "unknown")
+
+        if claimed_item is None:
+            if existing_status == "expired":
+                return {
+                    "ok": False,
+                    "status": "expired",
+                    "error": "Đề xuất đã hết hạn (TTL), từ chối thực thi để bảo đảm an toàn",
+                }
+            if existing_status == "processing":
+                return {
+                    "ok": False,
+                    "status": "processing",
+                    "error": "Đề xuất đang được xử lý bởi một yêu cầu khác, từ chối chạy trùng lặp",
+                }
+            return {
+                "ok": False,
+                "status": existing_status,
+                "error": f"Đề xuất đã ở trạng thái '{existing_status}'",
+            }
+
+        item = claimed_item
+        # Step 2: Mandatory live Kill Switch & OBSERVE mode re-check AFTER winning exclusive claim
         policy = self._gateway._policy
+        finish_ts = float(now_ts) if now_ts is not None else time.time()
         if policy.kill_switch_active:
             err = "Kill Switch khẩn cấp đang BẬT — từ chối thực thi đề xuất đã duyệt"
-            await self._update_status(approval_id, "blocked", resolved_by, err, [], now)
-            return {"ok": False, "status": "blocked", "error": err, "execution": []}
+            await self._finalize_from_processing(approval_id, "blocked", resolved_by, err, [], finish_ts)
+            updated = await self.get_item(approval_id, now_ts=finish_ts) or item
+            return {"ok": False, "status": "blocked", "error": err, "item": updated, "execution": []}
 
+        # Step 3: Execute actions with guaranteed terminal state transition (never stuck in 'processing')
         actions = [
             ProposedAction(
                 domain=str(a["domain"]),
                 service=str(a["service"]),
                 entity_id=a.get("entity_id"),
-                data=dict(a.get("data") or {}),
+                data={k: v for k, v in dict(a.get("data") or {}).items() if not str(k).startswith("_")},
                 reason=str(a.get("reason") or item["summary"]),
                 manager=str(a.get("manager") or "api_gateway"),
                 expected_state=a.get("expected_state"),
@@ -242,35 +334,48 @@ class ApprovalQueue:
         ]
 
         ai_meta = item.get("ai_meta") or {}
-        if len(actions) > 5:
-            exec_res = await self._gateway.execute_plan_paced(
-                actions,
-                mode=mode,
-                batch_size=5,
-                ai_meta=ai_meta,
-                is_user_approved=True,
-                plan_id=item.get("plan_id"),
-            )
-        else:
-            exec_res = await self._gateway.execute_plan(
-                actions,
-                mode=mode,
-                ai_meta=ai_meta,
-                is_user_approved=True,
-                plan_id=item.get("plan_id"),
-            )
-        exec_dicts = [r.to_dict() for r in exec_res]
-        any_executed = any(r.allowed and r.executed for r in exec_res)
-        all_blocked = bool(exec_res) and all(not r.allowed for r in exec_res)
-        final_status = "blocked" if all_blocked else ("approved" if any_executed or not exec_res else "failed")
-        note = (
-            exec_res[0].policy_reason
-            if all_blocked
-            else ("Đã duyệt và thực thi thành công" if any_executed else "Duyệt nhưng thực thi thất bại")
-        )
-        await self._update_status(approval_id, final_status, resolved_by, note, exec_dicts, now)
+        exec_res: list[Any] = []
+        exec_dicts: list[dict[str, Any]] = []
+        try:
+            if len(actions) > 5:
+                exec_res = await self._gateway.execute_plan_paced(
+                    actions,
+                    mode=mode,
+                    batch_size=5,
+                    ai_meta=ai_meta,
+                    is_user_approved=True,
+                    plan_id=item.get("plan_id"),
+                )
+            else:
+                exec_res = await self._gateway.execute_plan(
+                    actions,
+                    mode=mode,
+                    ai_meta=ai_meta,
+                    is_user_approved=True,
+                    plan_id=item.get("plan_id"),
+                )
+            exec_dicts = [r.to_dict() for r in exec_res]
+            any_executed = any(r.allowed and r.executed for r in exec_res)
+            all_blocked = bool(exec_res) and all(not r.allowed for r in exec_res)
+            final_status = "blocked" if all_blocked else ("approved" if any_executed or not exec_res else "failed")
+            if all_blocked:
+                note = exec_res[0].policy_reason
+            elif any_executed or not exec_res:
+                note = "Đã duyệt và thực thi thành công"
+            else:
+                first_err = next((r.error for r in exec_res if r.error), None)
+                note = f"Duyệt nhưng thực thi thất bại{f': {first_err}' if first_err else ''}"
+        except Exception as exc:
+            logger.exception("Unexpected error executing approved item %s", approval_id)
+            final_status = "failed"
+            note = f"Lỗi hệ thống khi thực thi sau duyệt: {type(exc).__name__}: {exc}"
+            any_executed = False
+            all_blocked = False
 
-        updated = await self.get_item(approval_id, now_ts=now) or item
+        finish_ts = float(now_ts) if now_ts is not None else time.time()
+        await self._finalize_from_processing(approval_id, final_status, resolved_by, note, exec_dicts, finish_ts)
+
+        updated = await self.get_item(approval_id, now_ts=finish_ts) or item
         if hasattr(self._memory, "log_episode"):
             await self._memory.log_episode(
                 "approval_decision",
@@ -278,11 +383,11 @@ class ApprovalQueue:
                 outcome=final_status,
                 details={"approval_id": approval_id, "execution": exec_dicts},
                 importance=0.75,
-                ts=now,
+                ts=finish_ts,
             )
         await self._notify_callbacks(updated)
         return {
-            "ok": not all_blocked and any_executed,
+            "ok": (final_status == "approved"),
             "status": final_status,
             "note": note,
             "item": updated,
@@ -297,27 +402,81 @@ class ApprovalQueue:
         resolved_by: str = "user",
         now_ts: float | None = None,
     ) -> dict[str, Any]:
+        """Atomically transition `pending -> rejected` so concurrent Approve & Reject never race."""
+        await self.initialize()
         now = float(now_ts) if now_ts is not None else time.time()
-        item = await self.get_item(approval_id, now_ts=now)
-        if item is None:
-            return {"ok": False, "error": f"Không tìm thấy đề xuất '{approval_id}'"}
-        if item["status"] != "pending":
-            return {"ok": False, "status": item["status"], "error": f"Đề xuất đã ở trạng thái '{item['status']}'"}
+        conn = getattr(self._memory, "_conn", None)
+        if conn is None:
+            return {"ok": False, "error": "Bộ nhớ SQLite chưa sẵn sàng"}
 
         note = reason.strip() or "Người dùng từ chối đề xuất"
-        await self._update_status(approval_id, "rejected", resolved_by, note, [], now)
-        updated = await self.get_item(approval_id, now_ts=now) or item
+        won_reject = False
+        row_dict: dict[str, Any] | None = None
+        async with self._memory._write_lock:
+            await conn.execute(
+                """
+                UPDATE pending_approvals
+                SET status = 'expired', resolved_at = ?, resolution_note = 'Quá thời hạn chờ duyệt (TTL)'
+                WHERE id = ? AND status = 'pending' AND expires_at < ?
+                """,
+                (now, approval_id, now),
+            )
+            cur = await conn.execute(
+                """
+                UPDATE pending_approvals
+                SET status = 'rejected', resolved_at = ?, resolved_by = ?, resolution_note = ?, execution_json = '[]'
+                WHERE id = ? AND status = 'pending' AND expires_at >= ?
+                """,
+                (now, resolved_by, note, approval_id, now),
+            )
+            won_reject = (cur.rowcount or 0) == 1
+            await conn.commit()
+
+            async with conn.execute("SELECT * FROM pending_approvals WHERE id = ?", (approval_id,)) as rcur:
+                row = await rcur.fetchone()
+            if row is not None:
+                row_dict = self._row_to_dict(dict(row))
+
+        if row_dict is None:
+            return {"ok": False, "error": f"Không tìm thấy đề xuất '{approval_id}'"}
+        if not won_reject:
+            cur_st = str(row_dict.get("status") or "unknown")
+            return {"ok": False, "status": cur_st, "error": f"Đề xuất đã ở trạng thái '{cur_st}'"}
+
         if hasattr(self._memory, "log_episode"):
             await self._memory.log_episode(
                 "approval_decision",
-                f"Người dùng từ chối đề xuất: {item['summary']}",
+                f"Người dùng từ chối đề xuất: {row_dict['summary']}",
                 outcome="rejected",
                 details={"approval_id": approval_id, "reason": note},
                 importance=0.8,
                 ts=now,
             )
-        await self._notify_callbacks(updated)
-        return {"ok": True, "status": "rejected", "note": note, "item": updated}
+        await self._notify_callbacks(row_dict)
+        return {"ok": True, "status": "rejected", "note": note, "item": row_dict}
+
+    async def _finalize_from_processing(
+        self,
+        approval_id: str,
+        status: str,
+        resolved_by: str,
+        note: str,
+        execution: list[dict[str, Any]],
+        ts: float,
+    ) -> None:
+        conn = getattr(self._memory, "_conn", None)
+        if conn is None:
+            return
+        async with self._memory._write_lock:
+            await conn.execute(
+                """
+                UPDATE pending_approvals
+                SET status = ?, resolved_at = ?, resolved_by = ?, resolution_note = ?, execution_json = ?
+                WHERE id = ? AND status = 'processing'
+                """,
+                (status, ts, resolved_by, note, json.dumps(execution, ensure_ascii=False), approval_id),
+            )
+            await conn.commit()
 
     async def _update_status(
         self,

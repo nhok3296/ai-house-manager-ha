@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import asynccontextmanager
 import hmac
 import os
+import threading
+import time
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -122,6 +125,64 @@ def build_supervisor(config: AppConfig) -> Supervisor:
 
 _TRUSTED_LOCAL_PEERS: frozenset[str] = frozenset({"127.0.0.1", "::1", "172.30.32.2"})
 
+_EXPENSIVE_API_PREFIXES: tuple[str, ...] = (
+    "/ai/",
+    "/approvals/",
+    "/actions/",
+    "/model/",
+    "/setup/",
+    "/safety/",
+    "/plans/",
+    "/proactive/",
+    "/security/",
+    "/managers/",
+)
+
+
+class _APIRateLimiter:
+    """Bounded per-IP sliding-window HTTP rate limiter protecting API & LLM endpoints from bursts."""
+
+    def __init__(
+        self,
+        *,
+        general_per_min: int = 240,
+        mutation_per_min: int = 60,
+        window_sec: float = 60.0,
+    ) -> None:
+        self.general_per_min = max(0, int(general_per_min))
+        self.mutation_per_min = max(0, int(mutation_per_min))
+        self.window_sec = max(0.05, float(window_sec))
+        self._lock = threading.Lock()
+        self._hits: dict[tuple[str, str], deque[float]] = {}
+
+    def check(self, peer_ip: str, method: str, path: str, now_ts: float | None = None) -> tuple[bool, int]:
+        """Return (allowed, retry_after_sec)."""
+        is_mutating = method.upper() in ("POST", "PUT", "PATCH", "DELETE")
+        is_expensive = is_mutating and any(path.startswith(p) for p in _EXPENSIVE_API_PREFIXES)
+        bucket = "mutation" if is_expensive else "general"
+        limit = self.mutation_per_min if is_expensive else self.general_per_min
+        if limit <= 0:
+            return True, 0
+        now = float(now_ts) if now_ts is not None else time.time()
+        cutoff = now - self.window_sec
+        key = (peer_ip or "unknown", bucket)
+        with self._lock:
+            if len(self._hits) > 512:
+                stale_keys = [k for k, dq in self._hits.items() if not dq or dq[-1] < cutoff]
+                for k in stale_keys:
+                    self._hits.pop(k, None)
+            dq = self._hits.get(key)
+            if dq is None:
+                dq = deque()
+                self._hits[key] = dq
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= limit:
+                retry_after = int(max(1, round((dq[0] + self.window_sec) - now)))
+                return False, retry_after
+            dq.append(now)
+            return True, 0
+
 
 def _check_request_auth(request: Request, configured_token: str) -> JSONResponse | None:
     """Fail-closed API auth middleware trusting ONLY real TCP peer IP (loopback or HA Ingress 172.30.32.2).
@@ -165,8 +226,12 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="AI House Manager",
-        version=str(config.settings.get("app", {}).get("version", "3.0.0")),
+        version=str(config.settings.get("app", {}).get("version", "3.0.1")),
         lifespan=lifespan,
+    )
+    app.state.api_rate_limiter = _APIRateLimiter(
+        general_per_min=int(os.getenv("API_RATE_LIMIT_PER_MIN", "240")),
+        mutation_per_min=int(os.getenv("API_MUTATION_RATE_LIMIT_PER_MIN", "60")),
     )
 
     @app.middleware("http")
@@ -175,6 +240,21 @@ def create_app() -> FastAPI:
         denied = _check_request_auth(request, env_token)
         if denied is not None:
             return denied
+        limiter: _APIRateLimiter | None = getattr(app.state, "api_rate_limiter", None)
+        if limiter is not None and request.url.path != "/":
+            peer_ip = (request.client.host if request.client else "").strip()
+            allowed, retry_after = limiter.check(peer_ip, request.method, request.url.path)
+            if not allowed:
+                return JSONResponse(
+                    status_code=429,
+                    headers={"Retry-After": str(retry_after)},
+                    content={
+                        "detail": (
+                            f"Vượt quá giới hạn tần suất gọi API ({request.method} {request.url.path}). "
+                            f"Vui lòng thử lại sau {retry_after} giây."
+                        )
+                    },
+                )
         return await call_next(request)
 
     app.include_router(router)
@@ -190,5 +270,6 @@ if __name__ == "__main__":
         "house_manager.main:app",
         host=cfg.env.app_host,
         port=cfg.env.app_port,
+        proxy_headers=False,
         reload=False,
     )

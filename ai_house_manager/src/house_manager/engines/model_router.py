@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from dataclasses import dataclass, field
@@ -162,16 +163,29 @@ class ModelRouter:
         candidates = self.resolve_route(t_norm)
         last_err = ""
 
+        call_fn = self._brain._call_provider
+        try:
+            sig = inspect.signature(call_fn)
+            supports_model_override = (
+                "model_override" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            supports_model_override = False
+
         for idx, (prov, pref_model) in enumerate(candidates):
             t0 = time.perf_counter()
             stats.calls += 1
-            orig_model: str | None = None
             try:
-                # Temporarily steer AI Proxy alias (auto-fast / auto-smart) without mutating permanent settings
-                if prov == "ai_proxy_router" and pref_model and hasattr(self._brain, "ai_proxy_model"):
-                    orig_model = self._brain.ai_proxy_model
-                    self._brain.ai_proxy_model = pref_model
-                raw, model_used = await self._brain._call_provider(prov, system_prompt, user_payload)
+                if supports_model_override and pref_model:
+                    raw, model_used = await call_fn(
+                        prov,
+                        system_prompt,
+                        user_payload,
+                        model_override=pref_model,
+                    )
+                else:
+                    raw, model_used = await call_fn(prov, system_prompt, user_payload)
                 lat_ms = int(round((time.perf_counter() - t0) * 1000.0))
                 p_tok = self._estimate_tokens(system_prompt + user_payload)
                 c_tok = self._estimate_tokens(raw)
@@ -203,9 +217,6 @@ class ModelRouter:
                 last_err = f"{prov}: {type(exc).__name__}: {exc}"
                 logger.warning("ModelRouter tier=%s failed on %s: %s", t_norm, prov, last_err)
                 continue
-            finally:
-                if orig_model is not None:
-                    self._brain.ai_proxy_model = orig_model
 
         return {
             "ok": False,

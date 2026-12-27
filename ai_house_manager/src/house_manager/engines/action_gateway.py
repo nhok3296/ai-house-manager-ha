@@ -90,11 +90,27 @@ class ActionGateway:
 
     def _get_entity_lock(self, entity_id: str | None) -> asyncio.Lock:
         key = (entity_id or "__system__").strip().lower()
+        # Keep lock table bounded over 24/7 uptime by pruning unlocked entries if > 512
+        if len(self._entity_locks) > 512:
+            for k in [k for k, lk in self._entity_locks.items() if k != key and not lk.locked()]:
+                self._entity_locks.pop(k, None)
         lock = self._entity_locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
             self._entity_locks[key] = lock
         return lock
+
+    def _prune_recent_ai_targets(self, max_age_sec: float = 1800.0) -> None:
+        if len(self._recent_ai_targets) <= 64:
+            return
+        now = time.time()
+        expired = [
+            eid
+            for eid, info in self._recent_ai_targets.items()
+            if not info.get("in_flight") and (now - float(info.get("ts") or 0.0)) > max_age_sec
+        ]
+        for eid in expired:
+            self._recent_ai_targets.pop(eid, None)
 
     def attach_memory(self, memory_engine: Any) -> None:
         self._memory = memory_engine
@@ -226,16 +242,19 @@ class ActionGateway:
         max_actions = int((self._policy._policies.get("limits") or {}).get("max_actions_per_plan", 5))
 
         for idx, action in enumerate(actions):
+            self._prune_recent_ai_targets()
             lock = self._get_entity_lock(action.entity_id)
             async with lock:
                 snapshot = self._context.build_snapshot()
                 all_states = self._context.get_all_states()
-                if all_states:
-                    snapshot["known_entity_ids"] = set(all_states.keys())
+                snapshot["known_entity_ids"] = set(all_states.keys())
+                snapshot["require_entity_verification"] = True
+                before_obj = self._context.get_state(action.entity_id) if action.entity_id else None
+                if before_obj is not None:
+                    snapshot["target_entity_state"] = before_obj
                 if context_overrides:
                     snapshot.update(context_overrides)
 
-                before_obj = self._context.get_state(action.entity_id) if action.entity_id else None
                 before_state = self._extract_display_state(action, before_obj)
 
                 rate_limit_reserved = False
