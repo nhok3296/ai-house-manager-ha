@@ -1,6 +1,6 @@
 app:
   name: "AI House Manager"
-  version: "2.5.0"
+  version: "2.6.0"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"
@@ -135,6 +135,12 @@ butler_utilities:
     enabled: true
     confirm_away_minutes: 15
     auto_turn_off: true
+  camera_occupancy_auto_off:
+    enabled: true
+    confirm_empty_minutes: 10
+    vision_verify_before_off: true
+    recheck_if_occupied_minutes: 5
+    zones: []
   smart_curtain:
     enabled: true
     open_morning: "08:00"

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.6.0 — Tự tắt đèn & quạt khu vực trống bằng Camera (AI Vision xác minh 2 lớp)
+- **Tiện ích mới `camera_occupancy_auto_off` (đa nhà, tùy chỉnh từng khu vực)**:
+  - Tự động theo dõi các khu vực chung có camera (như **Phòng khách**, **Sân xe** — tự nhận diện thông minh từ `house_profile.rooms` & `camera_map`, đồng thời cho phép tự thêm/sửa/xóa/bật-tắt từng khu vực ngay trên giao diện **Tiện ích**).
+  - **Cơ chế chống tắt nhầm 2 lớp & siêu tiết kiệm CPU**:
+    1. Khi tất cả đèn/quạt trong khu vực đang tắt → **không chụp ảnh, không gọi AI Vision** (0% tải).
+    2. Chỉ khi đèn hoặc quạt đang bật mà cảm biến người trên camera báo trống liên tục đủ thời gian chờ (mặc định 10 phút) → mới chụp ảnh từ camera và gửi **AI Vision (`check_room_occupancy_image`)** xác minh xem có người đang ngồi yên trên ghế/sofa hay không (nếu có người → giữ nguyên đèn/quạt và lùi lịch kiểm tra; nếu xác nhận trống → tự tắt đèn/quạt đang bật, ghi đầy đủ vào **Lịch sử**, và nhắn 1 tin tổng hợp gọn gàng lên Zalo).
+  - An toàn tuyệt đối: chỉ tắt `light.*` và `fan.*` được gán trong khu vực, không bao giờ tắt nhầm đèn cổng/ban công ngoài trời hay điều khiển thiết bị cấm.
+
 ## 2.5.0 — Chi tiết lệnh điều khiển trong Lịch sử & Chế độ Giờ ngủ trưa yên tĩnh (chỉ gửi Zalo)
 - **Lịch sử Quyết định & Thực thi hiển thị rõ từng thiết bị và lệnh điều khiển**:
   - Bảng **Quyết định gần đây của Quản gia**: mọi dòng **Có lệnh** nay hiển thị đầy đủ số lượng lệnh (`Có 1 lệnh`, `Có 2 lệnh`...), tên thiết bị thân thiện, thao tác + thông số cụ thể (ví dụ `Điều hòa phòng Nguyễn • Chỉnh nhiệt độ → 27°C`, `Đèn trần bếp • Tắt đèn`, `Rèm phòng Nguyễn • Đóng rèm`), trạng thái thực thi (`Đã chạy`, `Chặn Policy`, `Lỗi`), chuyển đổi `trước → sau` và lý do cụ thể.

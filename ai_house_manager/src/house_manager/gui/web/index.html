@@ -1872,6 +1872,60 @@
             </div>
           </div>
 
+          <!-- CARD 2B: CAMERA OCCUPANCY AUTO-OFF (COMMON AREAS: LIVING ROOM, GARAGE, ETC.) -->
+          <div class="card">
+            <div class="card-head">
+              <span class="card-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                Tự tắt đèn/quạt khu vực trống bằng Camera
+              </span>
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <span class="badge badge-sky" id="cam-occ-count-pill">0 khu vực</span>
+                <button class="btn btn-sm btn-primary" id="btn-open-cam-zone">+ Thêm khu vực</button>
+              </div>
+            </div>
+            <div style="font-size:12.5px; color:var(--text-secondary); margin-bottom:10px;">
+              Khi đèn hoặc quạt đang bật mà cảm biến người trên camera báo trống liên tục quá thời gian chờ, Quản gia chụp ảnh xác minh lại bằng <strong>AI Vision</strong> trước khi tắt để không tắt nhầm lúc người ngồi yên.
+            </div>
+
+            <div id="cam-zone-form-wrap" style="display:none; padding:14px; border-radius:var(--radius-md); background:rgba(11,18,34,0.88); border:1px solid rgba(56,189,248,0.35); margin-bottom:12px;">
+              <div style="font-weight:600; font-size:13.5px; margin-bottom:10px;" id="cz-form-title">Thêm khu vực camera</div>
+              <input type="hidden" id="cz-id"/>
+              <div class="setup-form-grid" style="margin-bottom:10px;">
+                <div>
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Tên khu vực *</label>
+                  <input id="cz-name" class="select" style="width:100%;" placeholder="VD: Phòng khách, Sân xe"/>
+                </div>
+                <div>
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Camera xác minh (camera.*)</label>
+                  <input id="cz-camera" class="select mono" style="width:100%;" list="ha-entities-datalist" placeholder="camera.phong_khach"/>
+                </div>
+                <div>
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Cảm biến người (ngăn cách dấu phẩy)</label>
+                  <input id="cz-sensors" class="select mono" style="width:100%;" list="ha-entities-datalist" placeholder="binary_sensor.phong_khach_person_occupancy"/>
+                </div>
+                <div>
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Chờ trống trước khi tắt (phút)</label>
+                  <input id="cz-minutes" type="number" min="1" max="120" class="select mono" style="width:100%;" value="10"/>
+                </div>
+                <div style="grid-column:1/-1;">
+                  <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Đèn &amp; quạt cần tự tắt (light.*, fan.*, ngăn cách dấu phẩy) *</label>
+                  <input id="cz-targets" class="select mono" style="width:100%;" list="ha-entities-datalist" placeholder="light.den_downlight, light.den_led_ray, fan.livingroom_fan"/>
+                </div>
+                <div style="grid-column:1/-1; display:flex; align-items:center; gap:10px;">
+                  <label class="switch"><input type="checkbox" id="cz-vision" checked/><span class="slider"></span></label>
+                  <span style="font-size:12.5px; color:var(--text-secondary);">Xác minh lại bằng ảnh Camera AI Vision trước khi tắt (chống tắt nhầm khi ngồi yên)</span>
+                </div>
+              </div>
+              <div style="display:flex; justify-content:flex-end; gap:8px;">
+                <button type="button" class="btn btn-sm" id="btn-cancel-cam-zone">Đóng</button>
+                <button type="button" class="btn btn-sm btn-primary" id="btn-save-cam-zone">Lưu khu vực</button>
+              </div>
+            </div>
+
+            <div class="two-col-grid" id="camera-occupancy-grid"></div>
+          </div>
+
           <div class="card">
             <div class="card-head">
               <span class="card-label">
@@ -2157,6 +2211,7 @@
       { key: 'daily_briefing', title: 'Bản tin Quản gia cuối ngày', desc: 'Báo gọn trạng thái khóa cửa chính, cửa ngoài, thiết bị đang bật, pin lưu trữ (nếu có) và thành viên đang ở nhà' },
       { key: 'battery_alerts', title: 'Cảnh báo pin lưu trữ điện mặt trời', desc: 'Tự báo khi pin sạc đầy, tụt yếu, sắp cạn (+ loa khẩn cấp), và cảnh báo sớm nếu cuối chiều pin không đủ dùng qua đêm' },
       { key: 'room_away', title: 'Kiểm tra từng phòng vắng chủ (tự tắt điện quên)', desc: 'Khi chủ phòng ngủ vắng nhà quá thời gian xác nhận và phòng trống → tự tắt đèn/quạt/điều hòa quên tắt; giữ nguyên phòng đang tích Có khách' },
+      { key: 'camera_occupancy_auto_off', title: 'Tự tắt đèn/quạt khu vực trống bằng Camera (AI Vision)', desc: 'Theo dõi camera khu vực chung (Phòng khách, Sân xe...): khi không thấy người liên tục quá thời gian chờ và AI Vision xác nhận trống → tự tắt đèn/quạt đang bật' },
       { key: 'away_mode', title: 'Chế độ Cả nhà đi vắng', desc: 'Khi tất cả thành viên đều ra ngoài: tự tắt thiết bị trong nhà quên tắt (trừ phòng Có khách), nhắc cửa chưa đóng và tăng cảnh giác camera' },
       { key: 'smart_curtain', title: 'Rèm che nắng tự động theo khung giờ', desc: 'Tự đóng/mở các rèm motor đã khai báo theo 4 khung giờ cấu hình; né mở khi máy chiếu đang phát hoặc phòng Có khách' },
       { key: 'morning_ac_off', title: 'Tắt điều hòa buổi sáng', desc: 'Tự tắt các điều hòa đang chạy theo danh sách khai báo vào buổi sáng; tự động giữ nguyên phòng đang tích Có khách' },
@@ -2185,6 +2240,7 @@
       warn_time: 'Giờ nhắc trước khi robot chạy (HH:MM)',
       return_idle_time: 'Giờ cho robot về dock (HH:MM)',
       confirm_away_minutes: 'Số phút xác nhận vắng nhà',
+      confirm_empty_minutes: 'Số phút khu vực trống trước khi tắt (phút)',
       remind_hour: 'Giờ nhắc bảo trì (0–23)',
     };
 
@@ -2194,6 +2250,7 @@
       security_manager: 'An ninh',
       security_vision: 'AI Vision',
       security_vision_deterrent: 'Đèn an ninh',
+      butler_camera_occupancy: 'Camera khu vực trống',
       environment_manager: 'Môi trường',
       butler_chat: 'Chat Quản gia',
       butler_custom: 'Tiện ích tự thêm',
@@ -2925,6 +2982,105 @@
       } catch (e) { showToast('Lỗi cập nhật phòng có khách: ' + e.message, 'err'); }
     };
 
+    function openCamZoneForm(editZone = null) {
+      loadHAEntityDatalist();
+      const wrap = $('cam-zone-form-wrap');
+      if (!wrap) return;
+      wrap.style.display = 'block';
+      if (editZone) {
+        $('cz-form-title').textContent = `Chỉnh sửa khu vực: ${editZone.name}`;
+        $('cz-id').value = editZone.id || '';
+        $('cz-name').value = editZone.name || '';
+        $('cz-camera').value = editZone.camera_entity || '';
+        $('cz-sensors').value = (editZone.occupancy_sensors || []).join(', ');
+        $('cz-targets').value = (editZone.target_entities || []).join(', ');
+        $('cz-minutes').value = editZone.confirm_empty_minutes ?? 10;
+        $('cz-vision').checked = editZone.vision_verify !== false;
+      } else {
+        $('cz-form-title').textContent = 'Thêm khu vực camera tự tắt đèn/quạt';
+        $('cz-id').value = '';
+        $('cz-name').value = '';
+        $('cz-camera').value = '';
+        $('cz-sensors').value = '';
+        $('cz-targets').value = '';
+        $('cz-minutes').value = '10';
+        $('cz-vision').checked = true;
+      }
+      wrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+
+    $('btn-open-cam-zone').addEventListener('click', () => openCamZoneForm(null));
+    $('btn-cancel-cam-zone').addEventListener('click', () => { $('cam-zone-form-wrap').style.display = 'none'; });
+    $('btn-save-cam-zone').addEventListener('click', async function() {
+      this.disabled = true;
+      const payload = {
+        id: $('cz-id').value.trim() || null,
+        name: $('cz-name').value.trim(),
+        enabled: true,
+        camera_entity: $('cz-camera').value.trim(),
+        occupancy_sensors: $('cz-sensors').value.split(',').map(s => s.trim()).filter(Boolean),
+        target_entities: $('cz-targets').value.split(',').map(s => s.trim()).filter(Boolean),
+        confirm_empty_minutes: Number($('cz-minutes').value || 10),
+        vision_verify: Boolean($('cz-vision').checked),
+      };
+      try {
+        const r = await api('/utilities/camera-occupancy/zone', { method: 'POST', body: JSON.stringify(payload) });
+        $('cam-zone-form-wrap').style.display = 'none';
+        if (r.status) renderUtilities(r.status);
+        showToast(`Đã lưu khu vực "${payload.name}"!`, 'ok');
+      } catch (e) {
+        showToast('Lỗi lưu khu vực camera: ' + e.message, 'err');
+      } finally { this.disabled = false; }
+    });
+
+    window.editCamZone = function(zid) {
+      const list = (_lastUtilitiesState && _lastUtilitiesState.camera_occupancy_zones) || [];
+      const found = list.find(z => z.id === zid);
+      if (found) openCamZoneForm(found);
+    };
+
+    window.toggleCamZone = async function(zid, checked) {
+      const list = (_lastUtilitiesState && _lastUtilitiesState.camera_occupancy_zones) || [];
+      const found = list.find(z => z.id === zid);
+      if (!found) return;
+      try {
+        const r = await api('/utilities/camera-occupancy/zone', {
+          method: 'POST',
+          body: JSON.stringify({ ...found, enabled: checked }),
+        });
+        if (r.status) renderUtilities(r.status);
+        showToast(`${checked ? 'Đã bật' : 'Đã tắt'} tự tắt đèn/quạt cho ${found.name}`, 'ok');
+      } catch (e) { showToast('Lỗi đổi trạng thái khu vực: ' + e.message, 'err'); }
+    };
+
+    window.deleteCamZone = async function(zid, name) {
+      if (!confirm(`Xóa khu vực "${name}" khỏi danh sách tự tắt bằng camera?`)) return;
+      try {
+        const r = await api(`/utilities/camera-occupancy/zone/${encodeURIComponent(zid)}`, { method: 'DELETE' });
+        if (r.status) renderUtilities(r.status);
+        showToast(`Đã xóa khu vực "${name}"`, 'ok');
+      } catch (e) { showToast('Lỗi xóa khu vực: ' + e.message, 'err'); }
+    };
+
+    window.checkCamZoneNow = async function(zid, btnEl) {
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const r = await api(`/utilities/camera-occupancy/zone/${encodeURIComponent(zid)}/check`, {
+          method: 'POST',
+          body: JSON.stringify({ execute_if_empty: false }),
+        });
+        const res = r.result || {};
+        const vis = res.vision || {};
+        const msg = res.is_occupied
+          ? `${res.name}: Đang có người (${vis.description || 'Cảm biến camera đang bật'})`
+          : `${res.name}: Khu vực đang trống (${vis.description || 'Không phát hiện người'})`;
+        showToast(msg, res.is_occupied ? 'info' : 'ok');
+        if (r.status) renderUtilities(r.status);
+      } catch (e) {
+        showToast('Lỗi kiểm tra camera: ' + e.message, 'err');
+      } finally { if (btnEl) btnEl.disabled = false; }
+    };
+
     function renderCustomUtilities(customList) {
       const list = customList || [];
       const badge = $('badge-custom-count');
@@ -3050,6 +3206,63 @@
         </div>
       `;
       }).join('');
+
+      // Camera occupancy auto-off zones (Living room, Garage, etc.)
+      const camZones = u.camera_occupancy_zones || [];
+      const czPill = $('cam-occ-count-pill');
+      if (czPill) czPill.textContent = `${camZones.length} khu vực`;
+      const czGrid = $('camera-occupancy-grid');
+      if (czGrid) {
+        if (!camZones.length) {
+          czGrid.innerHTML = `<div style="grid-column:1/-1; padding:14px; border-radius:var(--radius-md); background:rgba(15,23,42,0.55); border:1px dashed var(--border-subtle); color:var(--text-secondary); font-size:12.5px;">Chưa có khu vực camera nào. Bấm <strong>"+ Thêm khu vực"</strong> để gán Camera + Đèn/Quạt cần tự tắt khi phòng trống.</div>`;
+        } else {
+          czGrid.innerHTML = camZones.map(z => {
+            const actList = z.active_devices || [];
+            let stBadge = '<span class="badge badge-muted">Thiết bị đang tắt</span>';
+            if (!z.enabled) {
+              stBadge = '<span class="badge badge-muted">Đang tắt theo dõi</span>';
+            } else if (z.sensor_occupied === true) {
+              stBadge = '<span class="badge badge-green">Đang có người</span>';
+            } else if (actList.length > 0) {
+              stBadge = z.empty_minutes > 0
+                ? `<span class="badge badge-amber">Trống ${z.empty_minutes}/${z.confirm_empty_minutes} phút</span>`
+                : `<span class="badge badge-sky">Đang theo dõi (${z.confirm_empty_minutes}p)</span>`;
+            }
+            const vis = z.last_vision;
+            const visLine = vis && vis.description
+              ? `<div style="font-size:11.5px; color:var(--accent-sky); margin-top:4px;">AI Vision: ${esc(vis.description)}</div>`
+              : '';
+            const actTxt = actList.length > 0
+              ? `Đang bật (${actList.length}): ${actList.join(', ')}`
+              : `Giám sát: ${(z.target_names || z.target_entities || []).join(', ')}`;
+            return `
+              <div class="card" style="background:rgba(11,18,34,0.78); padding:13px 14px; border:1px solid var(--border-subtle);">
+                <div class="card-head" style="margin-bottom:6px;">
+                  <strong style="font-size:13.5px;">${esc(z.name)}</strong>
+                  ${stBadge}
+                </div>
+                <div class="mono" style="font-size:11px; color:var(--text-muted); margin-bottom:6px;">
+                  ${esc([z.camera_entity, ...(z.occupancy_sensors || [])].filter(Boolean).join(' • '))}
+                </div>
+                <div style="font-size:12px; color:var(--text-secondary); margin-bottom:8px;">
+                  ${esc(actTxt)}${visLine}
+                </div>
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; border-top:1px solid var(--border-subtle); padding-top:8px;">
+                  <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                    <button class="btn btn-sm btn-sky" onclick="checkCamZoneNow('${esc(z.id)}', this)">Kiểm tra camera</button>
+                    <button class="btn btn-sm" onclick="editCamZone('${esc(z.id)}')">Sửa</button>
+                    <button class="btn btn-sm" style="color:#fca5a5;" data-id="${esc(z.id)}" data-name="${esc(z.name)}" onclick="deleteCamZone(this.dataset.id, this.dataset.name)">Xóa</button>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" ${z.enabled ? 'checked' : ''} onchange="toggleCamZone('${esc(z.id)}', this.checked)"/>
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+            `;
+          }).join('');
+        }
+      }
 
       // Per-room guest checkboxes & away status
       const rooms = u.rooms_status || [];

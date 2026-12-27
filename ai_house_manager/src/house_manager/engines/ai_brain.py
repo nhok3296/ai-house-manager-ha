@@ -1247,6 +1247,111 @@ class AIBrain:
             error=last_err,
         )
 
+    async def check_room_occupancy_image(
+        self,
+        camera_key: str,
+        image_bytes: bytes,
+        area_name: str,
+        *,
+        media_playing: bool = False,
+        max_width: int = 800,
+        quality: int = 78,
+    ) -> dict[str, Any]:
+        """Use AI Vision to check whether ANY human is currently inside a room/zone before auto-turning off lights/fans."""
+        if not image_bytes:
+            return {
+                "verified": False,
+                "has_person": False,
+                "confidence": 0.0,
+                "description": "Không lấy được ảnh từ camera",
+                "provider_used": "",
+                "model_used": "",
+                "error": "No image bytes",
+            }
+
+        b64_images = [self._compress_jpeg_b64(image_bytes, max_width=max_width, quality=quality)]
+        sys_prompt = (
+            "You are a smart-home room occupancy verifier checking whether an area is EMPTY before turning off lights/fans. "
+            "Inspect the attached camera image carefully. "
+            "RULES: "
+            "1) Set has_person=true if ANY human person is visible ANYWHERE in the frame — including sitting still on a sofa/chair, "
+            "lying down, partially visible behind furniture/car/motorbike, standing in a corner, or in dim lighting. "
+            "2) Be conservative: when genuinely unsure whether a human silhouette is present, prefer has_person=true so lights are NEVER turned off on a person! "
+            "3) Set has_person=false ONLY when you can clearly see the room/yard has NO people inside (only furniture, parked vehicles, walls, pets/shadows). "
+            "Output ONLY valid JSON with concise natural Vietnamese description: "
+            '{"has_person": bool, "confidence": float(0..1), "description": str}'
+        )
+        tv_note = " Note: A TV/media player is currently playing in this area — check sofa/seating extra carefully." if media_playing else ""
+        user_text = f"Check occupancy for area '{area_name}' (camera '{camera_key}').{tv_note} Return ONLY the JSON object."
+
+        def _vision_ready(prov: str) -> bool:
+            p = prov.lower().strip()
+            if p == "9router":
+                return bool(self.ninerouter_base_url)
+            if p == "ai_proxy_router":
+                return bool(self.ai_proxy_base_url)
+            if p == "ollama":
+                return bool(self.ollama_base_url and self.ollama_vision_model.strip())
+            return False
+
+        candidates: list[str] = []
+        if not self.using_fallback and _vision_ready(self.provider):
+            candidates.append(self.provider)
+        if (
+            self.fallback_provider
+            and self.fallback_provider != self.provider
+            and _vision_ready(self.fallback_provider)
+            and self.fallback_provider not in candidates
+        ):
+            candidates.append(self.fallback_provider)
+
+        if not candidates:
+            return {
+                "verified": False,
+                "has_person": False,
+                "confidence": 0.0,
+                "description": "Chưa có AI Vision sẵn sàng",
+                "provider_used": "",
+                "model_used": "",
+                "error": "No vision model available",
+            }
+
+        last_err = ""
+        for prov in candidates:
+            try:
+                raw, model_used = await self._call_vision_provider(prov, sys_prompt, user_text, b64_images)
+                parsed = self._try_parse_json_object(raw)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Invalid occupancy Vision JSON")
+                has_p = bool(parsed.get("has_person", parsed.get("has_real_person", False)))
+                try:
+                    conf = max(0.0, min(1.0, float(parsed.get("confidence", 0.8))))
+                except (TypeError, ValueError):
+                    conf = 0.8
+                desc = str(parsed.get("description") or parsed.get("reason") or "").strip()
+                return {
+                    "verified": True,
+                    "has_person": has_p,
+                    "confidence": conf,
+                    "description": desc or ("Phát hiện có người trong khu vực" if has_p else "Khu vực trống, không thấy người"),
+                    "provider_used": prov,
+                    "model_used": model_used,
+                    "error": None,
+                }
+            except Exception as exc:
+                last_err = self._classify_failure_reason(prov, exc)
+                logger.debug("Occupancy vision check failed on %s (%s): %s", prov, camera_key, last_err)
+
+        return {
+            "verified": False,
+            "has_person": False,
+            "confidence": 0.0,
+            "description": f"Không xác minh được ảnh ({last_err})",
+            "provider_used": "",
+            "model_used": "",
+            "error": last_err,
+        }
+
     async def _call_vision_provider(
         self,
         provider: str,

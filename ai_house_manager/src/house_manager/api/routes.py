@@ -149,6 +149,22 @@ class BuiltinUtilityConfigRequest(BaseModel):
     updates: dict[str, Any] = Field(default_factory=dict)
 
 
+class CameraOccupancyZoneRequest(BaseModel):
+    id: str | None = None
+    name: str
+    enabled: bool = True
+    camera_entity: str = ""
+    occupancy_sensors: list[str] | str = Field(default_factory=list)
+    target_entities: list[str] | str = Field(default_factory=list)
+    media_players: list[str] | str = Field(default_factory=list)
+    confirm_empty_minutes: int = 10
+    vision_verify: bool = True
+
+
+class CameraOccupancyCheckRequest(BaseModel):
+    execute_if_empty: bool = False
+
+
 class TTSTestRequest(BaseModel):
     message: str = "Xin chào cả nhà, Quản gia AI đã kết nối loa phòng khách thành công ạ."
 
@@ -865,6 +881,44 @@ async def set_room_guest(body: RoomGuestRequest, request: Request) -> dict[str, 
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return sup.utilities.get_status()
+
+
+@router.get("/utilities/camera-occupancy")
+async def list_camera_occupancy_zones(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return {"zones": sup.utilities.get_camera_occupancy_status()}
+
+
+@router.post("/utilities/camera-occupancy/zone")
+async def upsert_camera_occupancy_zone(body: CameraOccupancyZoneRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        zone = await sup.utilities.upsert_camera_occupancy_zone(body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"zone": zone, "status": sup.utilities.get_status()}
+
+
+@router.delete("/utilities/camera-occupancy/zone/{zone_id}")
+async def delete_camera_occupancy_zone(zone_id: str, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        await sup.utilities.delete_camera_occupancy_zone(zone_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"deleted": zone_id, "status": sup.utilities.get_status()}
+
+
+@router.post("/utilities/camera-occupancy/zone/{zone_id}/check")
+async def check_camera_occupancy_zone(zone_id: str, body: CameraOccupancyCheckRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        res = await sup.utilities.check_camera_occupancy_zone_now(
+            zone_id, execute_if_empty=bool(body.execute_if_empty)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"result": res, "status": sup.utilities.get_status()}
 
 
 @router.post("/utilities/maintenance/mark")

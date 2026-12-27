@@ -188,7 +188,7 @@ class ZaloNotifier:
 
         # Avoid duplicate per-device Zalo spam for routines/vision alerts that already send a dedicated summary/photo notice
         mgr = str(action_rec.get("manager") or "").lower()
-        if mgr in ("butler_away", "butler_room_away", "butler_robot", "security_vision_deterrent"):
+        if mgr in ("butler_away", "butler_room_away", "butler_camera_occupancy", "butler_robot", "security_vision_deterrent"):
             return False
 
         # Natural phrasing by action type

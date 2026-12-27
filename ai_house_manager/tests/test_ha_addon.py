@@ -80,7 +80,7 @@ def test_addon_manifests_and_ingress_ui_paths() -> None:
 
     addon_cfg = yaml.safe_load((ADDON_ROOT / "config.yaml").read_text(encoding="utf-8"))
     assert addon_cfg["slug"] == "ai_house_manager"
-    assert addon_cfg["version"] == "2.5.0"
+    assert addon_cfg["version"] == "2.6.0"
     assert "ai_proxy_base_url" in addon_cfg["options"]
     assert "ai_proxy_api_key" in addon_cfg["options"]
     assert "ai_proxy_model" in addon_cfg["options"]
@@ -2328,6 +2328,200 @@ async def test_v250_audit_history_details_and_nap_quiet_hours(tmp_path: Path, mo
         assert st_after["nap_quiet_window"]["end_time"] == "14:30"
         assert sup.utilities.is_nap_quiet_active(datetime.datetime(2026, 12, 27, 12, 15)) is False
         assert sup.utilities.is_nap_quiet_active(datetime.datetime(2026, 12, 27, 14, 15)) is True
+    finally:
+        await sup.stop()
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_v260_camera_occupancy_auto_off_living_room_and_garage(tmp_path: Path, monkeypatch) -> None:
+    import datetime
+    from types import SimpleNamespace
+    from house_manager.api.routes import (
+        CameraOccupancyCheckRequest,
+        CameraOccupancyZoneRequest,
+        check_camera_occupancy_zone,
+        delete_camera_occupancy_zone,
+        upsert_camera_occupancy_zone,
+    )
+
+    cfg_dir = tmp_path / "cfg_v260"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+
+    cfg = AppConfig(base_dir=tmp_path)
+    cfg.house_profile["house"]["members"] = {"person.nguyen": "Nguyễn"}
+    cfg.house_profile["house"]["friendly_names"] = {
+        "light.den_downlight": "Đèn trần phòng khách",
+        "light.den_led_ray": "Đèn LED ray phòng khách",
+        "fan.livingroom_fan": "Quạt phòng khách",
+        "light.den_downlight_san_xe": "Đèn trần sân xe",
+        "light.den_cong": "Đèn cổng",
+    }
+    cfg.house_profile["house"]["doors"]["exterior_security_lights"] = [
+        "light.den_cong",
+        "light.den_downlight_san_xe",
+        "light.den_ban_cong_trai",
+        "light.den_ban_cong_phai",
+    ]
+    cfg.house_profile["rooms"] = {
+        "phong_khach": {
+            "name": "Phòng khách",
+            "lights": ["light.den_downlight", "light.den_led_ray"],
+            "fans": ["fan.livingroom_fan"],
+            "cameras": ["camera.phong_khach"],
+            "sensors": ["binary_sensor.phong_khach_person_occupancy"],
+            "media_players": ["media_player.tv_phong_khach"],
+        },
+        "ngoai_that_san_xe": {
+            "name": "Ngoại thất & Sân xe",
+            "lights": ["light.den_cong", "light.den_downlight_san_xe", "light.den_ban_cong_trai", "light.den_ban_cong_phai"],
+            "cameras": ["camera.san_xe", "camera.truoc_cong", "camera.thoat_hiem"],
+            "sensors": ["binary_sensor.san_xe_person_occupancy", "binary_sensor.truoc_cong_person_occupancy"],
+        },
+    }
+    cfg.settings["security_vision"]["camera_map"] = {
+        "truoc_cong": {"camera": "camera.truoc_cong", "label": "Trước cổng", "deterrent_light": "light.den_cong", "is_public_sidewalk": True},
+        "san_xe": {"camera": "camera.san_xe", "label": "Sân xe", "deterrent_light": "light.den_downlight_san_xe", "is_public_sidewalk": False},
+        "thoat_hiem": {"camera": "camera.thoat_hiem", "label": "Lối thoát hiểm", "deterrent_light": None, "is_public_sidewalk": False},
+        "phong_khach": {"camera": "camera.phong_khach", "label": "Phòng khách", "deterrent_light": "light.den_downlight", "is_public_sidewalk": False},
+    }
+
+    class _CamOccHA:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, dict[str, Any]]] = []
+            self.snapshot_calls: list[str] = []
+            self.states: dict[str, dict[str, Any]] = {
+                "person.nguyen": {"entity_id": "person.nguyen", "state": "home", "attributes": {}},
+                "light.den_downlight": {"entity_id": "light.den_downlight", "state": "off", "attributes": {}},
+                "light.den_led_ray": {"entity_id": "light.den_led_ray", "state": "off", "attributes": {}},
+                "fan.livingroom_fan": {"entity_id": "fan.livingroom_fan", "state": "off", "attributes": {}},
+                "light.den_downlight_san_xe": {"entity_id": "light.den_downlight_san_xe", "state": "off", "attributes": {}},
+                "light.den_cong": {"entity_id": "light.den_cong", "state": "on", "attributes": {}},
+                "binary_sensor.phong_khach_person_occupancy": {"entity_id": "binary_sensor.phong_khach_person_occupancy", "state": "off", "attributes": {}},
+                "binary_sensor.san_xe_person_occupancy": {"entity_id": "binary_sensor.san_xe_person_occupancy", "state": "off", "attributes": {}},
+                "media_player.tv_phong_khach": {"entity_id": "media_player.tv_phong_khach", "state": "idle", "attributes": {}},
+            }
+
+        async def call_service(self, domain: str, service: str, data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            payload = dict(data or {})
+            self.calls.append((domain, service, payload))
+            eid = payload.get("entity_id")
+            if eid and eid in self.states and service == "turn_off":
+                self.states[eid] = {**self.states[eid], "state": "off"}
+            return []
+
+        async def get_state(self, entity_id: str) -> dict[str, Any]:
+            return self.states.get(entity_id, {"entity_id": entity_id, "state": "off", "attributes": {}})
+
+        async def get_camera_snapshot(self, camera_entity_id: str) -> bytes:
+            self.snapshot_calls.append(camera_entity_id)
+            return b"\xff\xd8\xff\xe0FAKEJPEG"
+
+        async def close(self) -> None:
+            pass
+
+    class _DummyWS:
+        connected = True
+        reconnect_count = 0
+        last_message_age_sec = 0.0
+        _on_reconnect = None
+
+        def stop(self):
+            pass
+
+    ha = _CamOccHA()
+    ctx = ContextEngine(house_profile=cfg.house_profile)
+    ctx.load_all_states(list(ha.states.values()))
+    pe = PolicyEngine(cfg.policies)
+    gw = ActionGateway(ha, pe, ctx, verify_timeout_sec=1.0, verify_poll_interval_sec=0.05)  # type: ignore[arg-type]
+    mem = MemoryEngine(tmp_path / "v260.db")
+    await mem.initialize()
+    notifier = ZaloNotifier(ha, enabled=True, dedup_sec=0.0)  # type: ignore[arg-type]
+    notifier.attach_context(ctx)
+    gw.attach_memory(mem)
+    gw.attach_notifier(notifier)
+    brain = AIBrain()
+    vision_responses: dict[str, dict[str, Any]] = {}
+
+    async def _fake_check_occ(camera_key: str, image_bytes: bytes, area_name: str, **kwargs) -> dict[str, Any]:
+        return vision_responses.get(
+            camera_key,
+            {"verified": True, "has_person": False, "confidence": 0.95, "description": "Phòng trống không có người", "model_used": "test-vision"},
+        )
+
+    monkeypatch.setattr(brain, "check_room_occupancy_image", _fake_check_occ)
+    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw, mem, notifier=notifier)  # type: ignore[arg-type]
+    sup.set_mode("full_auto")
+    fake_req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(supervisor=sup)))
+
+    try:
+        # 1. Auto-derived zones cover phong_khach and san_xe ONLY (never den_cong or ban_cong!)
+        zones, src = sup.utilities.get_camera_occupancy_zones()
+        assert src == "auto"
+        by_id = {z["id"]: z for z in zones}
+        assert set(by_id.keys()) == {"phong_khach", "san_xe"}
+        assert set(by_id["phong_khach"]["target_entities"]) == {"light.den_downlight", "light.den_led_ray", "fan.livingroom_fan"}
+        assert by_id["san_xe"]["target_entities"] == ["light.den_downlight_san_xe"]
+        assert "light.den_cong" not in by_id["san_xe"]["target_entities"]
+
+        # 2. All lights/fans OFF -> zero snapshot / zero Vision calls!
+        dt_ev = datetime.datetime(2026, 12, 27, 20, 0)
+        res0 = await sup.utilities._check_camera_occupancy_auto_off(now_ts=1000.0, now_dt=dt_ev)
+        assert res0 == {}
+        assert ha.snapshot_calls == []
+
+        # 3. Turn ON living room light + fan & garage light; sensor=off for 11 min, BUT Vision sees person sitting still in living room!
+        for eid in ("light.den_downlight", "fan.livingroom_fan", "light.den_downlight_san_xe"):
+            ha.states[eid]["state"] = "on"
+            await ctx.update_state(eid, ha.states[eid])
+        vision_responses["phong_khach"] = {"verified": True, "has_person": True, "confidence": 0.92, "description": "Có người ngồi trên sofa xem TV"}
+        vision_responses["san_xe"] = {"verified": True, "has_person": False, "confidence": 0.96, "description": "Sân xe trống, chỉ có xe máy đỗ"}
+
+        # First tick starts empty timer (t=2000)
+        assert await sup.utilities._check_camera_occupancy_auto_off(now_ts=2000.0, now_dt=dt_ev) == {}
+        # After 11 min (t=2660): Vision protects living room (person on sofa!), turns off garage light ONLY!
+        res1 = await sup.utilities._check_camera_occupancy_auto_off(now_ts=2660.0, now_dt=dt_ev)
+        assert "phong_khach" not in res1
+        assert res1.get("san_xe") == ["light.den_downlight_san_xe"]
+        assert ha.states["light.den_downlight"]["state"] == "on"
+        assert ha.states["fan.livingroom_fan"]["state"] == "on"
+        assert ha.states["light.den_downlight_san_xe"]["state"] == "off"
+        assert ha.states["light.den_cong"]["state"] == "on"  # gate light untouched!
+
+        # 4. Person leaves sofa -> after 5-min recheck (t=3000), Vision confirms living room EMPTY -> turns off BOTH light & fan!
+        ha.calls.clear()
+        vision_responses["phong_khach"] = {"verified": True, "has_person": False, "confidence": 0.94, "description": "Phòng khách trống"}
+        res2 = await sup.utilities._check_camera_occupancy_auto_off(now_ts=3000.0, now_dt=dt_ev)
+        assert set(res2.get("phong_khach") or []) == {"light.den_downlight", "fan.livingroom_fan"}
+        assert ha.states["light.den_downlight"]["state"] == "off"
+        assert ha.states["fan.livingroom_fan"]["state"] == "off"
+        # Grouped summary: exactly 1 Zalo message (not 2 separate per-device spams)
+        assert len([c for c in ha.calls if c[0] == "zalo_bot"]) == 1
+        # Logged in Audit decisions with full actions
+        decs = await mem.get_recent_decisions(limit=5)
+        assert any(d["manager"] == "butler_camera_occupancy" and len(d["actions"]) == 2 for d in decs)
+
+        # 5. API manual check + upsert + delete + persistence
+        chk = await check_camera_occupancy_zone("phong_khach", CameraOccupancyCheckRequest(execute_if_empty=False), fake_req)  # type: ignore[arg-type]
+        assert chk["result"]["is_occupied"] is False
+        up = await upsert_camera_occupancy_zone(
+            CameraOccupancyZoneRequest(
+                id="bep_test",
+                name="Bếp test",
+                camera_entity="camera.phong_khach",
+                occupancy_sensors=["binary_sensor.phong_khach_person_occupancy"],
+                target_entities=["light.den_downlight", "lock.should_be_filtered"],
+                confirm_empty_minutes=12,
+            ),
+            fake_req,  # type: ignore[arg-type]
+        )
+        # Safety invariant strips non-light/fan entities like lock.*
+        assert up["zone"]["target_entities"] == ["light.den_downlight"]
+        await delete_camera_occupancy_zone("bep_test", fake_req)  # type: ignore[arg-type]
+        assert all(z["id"] != "bep_test" for z in sup.utilities.get_camera_occupancy_zones()[0])
     finally:
         await sup.stop()
         await mem.close()

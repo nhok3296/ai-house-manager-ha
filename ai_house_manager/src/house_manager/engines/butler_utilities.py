@@ -31,6 +31,7 @@ ROOM_GUESTS_STORAGE_KEY = "butler_room_guests"
 BATTERY_STATE_STORAGE_KEY = "butler_battery_alert_state"
 FEATURE_TOGGLES_STORAGE_KEY = "butler_feature_toggles"
 CUSTOM_UTILITIES_STORAGE_KEY = "butler_custom_utilities"
+CAMERA_OCCUPANCY_ZONES_STORAGE_KEY = "butler_camera_occupancy_zones"
 
 CUSTOM_UTILITY_TYPES: tuple[str, ...] = (
     "schedule_action",
@@ -47,6 +48,7 @@ ALL_UTILITY_KEYS: tuple[str, ...] = (
     "daily_briefing",
     "battery_alerts",
     "room_away",
+    "camera_occupancy_auto_off",
     "away_mode",
     "smart_curtain",
     "morning_ac_off",
@@ -124,6 +126,12 @@ class ButlerUtilitiesEngine:
         self._custom_state_prev: dict[str, str] = {}
         self._custom_state_since: dict[str, float | None] = {}
         self._custom_last_trigger_ts: dict[str, float] = {}
+
+        # Camera-verified empty area auto-off (e.g. Phòng khách, Sân xe — multi-home configurable)
+        self._cam_occ_zones_override: list[dict[str, Any]] | None = None
+        self._cam_occ_empty_since: dict[str, float | None] = {}
+        self._cam_occ_handled: dict[str, bool] = {}
+        self._cam_occ_last_vision: dict[str, dict[str, Any]] = {}
 
         self._sync_room_dicts()
 
@@ -517,6 +525,18 @@ class ButlerUtilitiesEngine:
                 if isinstance(it, dict) and it.get("type") in CUSTOM_UTILITY_TYPES
             ]
 
+        # 6. Persisted camera occupancy auto-off zones (if customized via Web UI)
+        try:
+            saved_cam_zones = await mem.get_house_profile(CAMERA_OCCUPANCY_ZONES_STORAGE_KEY)
+        except Exception:
+            saved_cam_zones = None
+        if isinstance(saved_cam_zones, dict) and isinstance(saved_cam_zones.get("zones"), list):
+            self._cam_occ_zones_override = [
+                self._normalize_camera_occupancy_zone(z)
+                for z in saved_cam_zones["zones"]
+                if isinstance(z, dict)
+            ]
+
     async def _persist_rain_state(self, now_ts: float) -> None:
         mem = getattr(self._sup, "memory_engine", None)
         if mem is None or not hasattr(mem, "save_house_profile"):
@@ -810,6 +830,11 @@ class ButlerUtilitiesEngine:
             room_res = await self._check_room_away(now_ts, now_dt=now_dt)
             if room_res:
                 triggered["room_away"] = room_res
+
+        if self.is_enabled("camera_occupancy_auto_off", True):
+            cam_occ_res = await self._check_camera_occupancy_auto_off(now_ts, now_dt=now_dt)
+            if cam_occ_res:
+                triggered["camera_occupancy_auto_off"] = cam_occ_res
 
         if self.is_enabled("away_mode", True):
             away_res = await self._check_away_mode(now_ts, snapshot)
@@ -1508,6 +1533,497 @@ class ButlerUtilitiesEngine:
                 results_by_room[rid] = active_eids
 
         return results_by_room
+
+    # --- 4a2. Camera-Verified Empty Zone Auto-Off (Common areas: Phòng khách, Sân xe, ...) ---
+    def _normalize_camera_occupancy_zone(self, raw: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._cfg.get("camera_occupancy_auto_off") or {}
+        default_min = max(1, int(cfg.get("confirm_empty_minutes", 10)))
+        default_vis = bool(cfg.get("vision_verify_before_off", True))
+        zid = str(raw.get("id") or "").strip().lower().replace(" ", "_") or f"zone_{uuid.uuid4().hex[:6]}"
+        name = str(raw.get("name") or zid).strip()
+        cam = str(raw.get("camera_entity") or "").strip()
+        raw_sensors = raw.get("occupancy_sensors") or []
+        if isinstance(raw_sensors, str):
+            raw_sensors = [x.strip() for x in raw_sensors.split(",") if x.strip()]
+        sensors = [str(s).strip() for s in raw_sensors if str(s).strip()]
+        raw_targets = raw.get("target_entities") or []
+        if isinstance(raw_targets, str):
+            raw_targets = [x.strip() for x in raw_targets.split(",") if x.strip()]
+        # Safety invariant: only allow lights and fans in camera occupancy auto-off
+        targets = [
+            str(e).strip()
+            for e in raw_targets
+            if str(e).strip().startswith(("light.", "fan."))
+        ]
+        raw_media = raw.get("media_players") or []
+        if isinstance(raw_media, str):
+            raw_media = [x.strip() for x in raw_media.split(",") if x.strip()]
+        media = [str(m).strip() for m in raw_media if str(m).strip()]
+        try:
+            c_min = max(1, min(120, int(raw.get("confirm_empty_minutes", default_min))))
+        except (TypeError, ValueError):
+            c_min = default_min
+        return {
+            "id": zid,
+            "name": name,
+            "enabled": bool(raw.get("enabled", True)),
+            "camera_entity": cam,
+            "occupancy_sensors": list(dict.fromkeys(sensors)),
+            "target_entities": list(dict.fromkeys(targets)),
+            "media_players": list(dict.fromkeys(media)),
+            "confirm_empty_minutes": c_min,
+            "vision_verify": bool(raw.get("vision_verify", default_vis)),
+        }
+
+    def _auto_derive_camera_occupancy_zones(self) -> list[dict[str, Any]]:
+        """Generically derive common-area camera occupancy zones from house_profile.rooms + camera_map (zero hardcoded IDs)."""
+        rooms_cfg = (self._sup.config.house_profile or {}).get("rooms") or {}
+        cam_map = ((self._sup.config.settings or {}).get("security_vision") or {}).get("camera_map") or {}
+        sec_lights = self._exterior_security_lights()
+        member_profiles = self._house().get("member_profiles") or {}
+        bedroom_ids = {r["room_id"] for r in self._managed_bedrooms()}
+        for prof in member_profiles.values():
+            if isinstance(prof, dict) and prof.get("room"):
+                bedroom_ids.add(str(prof["room"]))
+
+        cam_meta_by_entity: dict[str, tuple[str, dict[str, Any]]] = {}
+        for ck, cv in cam_map.items():
+            if isinstance(cv, dict) and cv.get("camera"):
+                cam_meta_by_entity[str(cv["camera"]).strip()] = (str(ck), cv)
+
+        derived: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for rid, rcfg in rooms_cfg.items():
+            if not isinstance(rcfg, dict) or rid in bedroom_ids:
+                continue
+            cams = [str(c).strip() for c in (rcfg.get("cameras") or []) if str(c).strip()]
+            if not cams:
+                continue
+            room_lights = [str(e).strip() for e in (rcfg.get("lights") or []) if str(e).strip().startswith("light.")]
+            room_fans = [str(e).strip() for e in (rcfg.get("fans") or []) if str(e).strip().startswith("fan.")]
+            room_sensors = [str(s).strip() for s in (rcfg.get("sensors") or []) if str(s).strip()]
+            room_media = [str(m).strip() for m in (rcfg.get("media_players") or []) if str(m).strip()]
+
+            if len(cams) == 1:
+                cam_eid = cams[0]
+                ck, cmeta = cam_meta_by_entity.get(cam_eid, (cam_eid.split(".", 1)[-1], {}))
+                if cmeta.get("is_public_sidewalk"):
+                    continue
+                det_light = str(cmeta.get("deterrent_light") or "").strip()
+                targets = [
+                    e for e in room_lights if (e not in sec_lights or e == det_light)
+                ] + room_fans
+                if not targets:
+                    continue
+                person_sensors = [s for s in room_sensors if "person" in s.lower()]
+                if not person_sensors:
+                    guess = f"binary_sensor.{ck}_person_occupancy"
+                    if self._sup.context_engine.get_state(guess) is not None:
+                        person_sensors = [guess]
+                zid = str(rid)
+                if zid in seen_ids:
+                    continue
+                seen_ids.add(zid)
+                derived.append(
+                    self._normalize_camera_occupancy_zone(
+                        {
+                            "id": zid,
+                            "name": str(rcfg.get("name") or cmeta.get("label") or zid),
+                            "camera_entity": cam_eid,
+                            "occupancy_sensors": person_sensors,
+                            "target_entities": targets,
+                            "media_players": room_media,
+                        }
+                    )
+                )
+            else:
+                # Multi-camera area (e.g. exterior + garage): only attach non-sidewalk cameras with an explicit room light
+                for cam_eid in cams:
+                    ck, cmeta = cam_meta_by_entity.get(cam_eid, (cam_eid.split(".", 1)[-1], {}))
+                    if cmeta.get("is_public_sidewalk"):
+                        continue
+                    det_light = str(cmeta.get("deterrent_light") or "").strip()
+                    if not det_light or not det_light.startswith("light."):
+                        continue
+                    targets = [det_light] + room_fans
+                    person_sensors = [
+                        s for s in room_sensors if "person" in s.lower() and ck.lower() in s.lower()
+                    ]
+                    if not person_sensors:
+                        guess = f"binary_sensor.{ck}_person_occupancy"
+                        if self._sup.context_engine.get_state(guess) is not None:
+                            person_sensors = [guess]
+                    zid = ck
+                    if zid in seen_ids:
+                        continue
+                    seen_ids.add(zid)
+                    derived.append(
+                        self._normalize_camera_occupancy_zone(
+                            {
+                                "id": zid,
+                                "name": str(cmeta.get("label") or ck),
+                                "camera_entity": cam_eid,
+                                "occupancy_sensors": person_sensors,
+                                "target_entities": targets,
+                                "media_players": [],
+                            }
+                        )
+                    )
+        return derived
+
+    def get_camera_occupancy_zones(self) -> tuple[list[dict[str, Any]], str]:
+        """Return (zones, source) where source is 'custom' (UI/SQLite), 'config' (settings.yaml), or 'auto'."""
+        if self._cam_occ_zones_override is not None:
+            return [dict(z) for z in self._cam_occ_zones_override], "custom"
+        cfg = self._cfg.get("camera_occupancy_auto_off") or {}
+        cfg_zones = cfg.get("zones")
+        if isinstance(cfg_zones, list) and cfg_zones:
+            return [self._normalize_camera_occupancy_zone(z) for z in cfg_zones if isinstance(z, dict)], "config"
+        return self._auto_derive_camera_occupancy_zones(), "auto"
+
+    async def _persist_camera_occupancy_zones(self) -> None:
+        mem = getattr(self._sup, "memory_engine", None)
+        if mem is None or not hasattr(mem, "save_house_profile"):
+            return
+        try:
+            await mem.save_house_profile(
+                CAMERA_OCCUPANCY_ZONES_STORAGE_KEY,
+                {"zones": self._cam_occ_zones_override or []},
+            )
+        except Exception as exc:
+            logger.debug("Could not persist camera occupancy zones: %s", exc)
+
+    async def upsert_camera_occupancy_zone(self, payload: dict[str, Any]) -> dict[str, Any]:
+        zones, _ = self.get_camera_occupancy_zones()
+        norm = self._normalize_camera_occupancy_zone(payload)
+        if not norm["camera_entity"] and not norm["occupancy_sensors"]:
+            raise ValueError("Cần chọn ít nhất Camera hoặc Cảm biến phát hiện người cho khu vực.")
+        if not norm["target_entities"]:
+            raise ValueError("Cần chọn ít nhất 1 đèn (light.*) hoặc quạt (fan.*) cần tự tắt.")
+        updated = False
+        new_list: list[dict[str, Any]] = []
+        for z in zones:
+            if z["id"] == norm["id"]:
+                new_list.append(norm)
+                updated = True
+            else:
+                new_list.append(z)
+        if not updated:
+            new_list.append(norm)
+        self._cam_occ_zones_override = new_list
+        self._cam_occ_empty_since.pop(norm["id"], None)
+        self._cam_occ_handled.pop(norm["id"], None)
+        await self._persist_camera_occupancy_zones()
+        return norm
+
+    async def delete_camera_occupancy_zone(self, zone_id: str) -> bool:
+        zones, _ = self.get_camera_occupancy_zones()
+        new_list = [z for z in zones if z["id"] != zone_id]
+        if len(new_list) == len(zones):
+            raise ValueError(f"Không tìm thấy khu vực '{zone_id}'")
+        self._cam_occ_zones_override = new_list
+        self._cam_occ_empty_since.pop(zone_id, None)
+        self._cam_occ_handled.pop(zone_id, None)
+        self._cam_occ_last_vision.pop(zone_id, None)
+        await self._persist_camera_occupancy_zones()
+        return True
+
+    def _zone_sensor_status(self, sensors: list[str]) -> tuple[bool, bool]:
+        """Return (any_occupied, has_valid_online_sensor)."""
+        any_occ = False
+        valid_online = False
+        for s in sensors:
+            st = str((self._sup.context_engine.get_state(s) or {}).get("state", "unknown")).lower()
+            if st in ("on", "home", "detected", "true"):
+                any_occ = True
+                valid_online = True
+            elif st in ("off", "not_home", "clear", "false"):
+                valid_online = True
+        return any_occ, valid_online
+
+    async def _verify_zone_with_camera_vision(self, zone: dict[str, Any]) -> dict[str, Any]:
+        cam_eid = str(zone.get("camera_entity") or "").strip()
+        if not cam_eid:
+            return {"verified": False, "has_person": False, "confidence": 0.0, "description": "Chưa gán camera"}
+        try:
+            img_bytes = await self._sup.ha_rest.get_camera_snapshot(cam_eid)
+        except Exception as exc:
+            logger.debug("Camera snapshot failed for occupancy zone %s (%s): %s", zone["id"], cam_eid, exc)
+            return {
+                "verified": False,
+                "has_person": False,
+                "confidence": 0.0,
+                "description": f"Không chụp được ảnh từ {cam_eid}",
+                "error": str(exc),
+            }
+        media_playing = any(
+            str((self._sup.context_engine.get_state(m) or {}).get("state", "")).lower() == "playing"
+            for m in (zone.get("media_players") or [])
+        )
+        res = await self._sup.ai_brain.check_room_occupancy_image(
+            camera_key=zone["id"],
+            image_bytes=img_bytes,
+            area_name=zone["name"],
+            media_playing=media_playing,
+        )
+        self._cam_occ_last_vision[zone["id"]] = {
+            "ts": time.time(),
+            "verified": bool(res.get("verified")),
+            "has_person": bool(res.get("has_person")),
+            "confidence": float(res.get("confidence", 0.0)),
+            "description": str(res.get("description") or ""),
+            "model_used": str(res.get("model_used") or ""),
+        }
+        return res
+
+    async def check_camera_occupancy_zone_now(self, zone_id: str, *, execute_if_empty: bool = False) -> dict[str, Any]:
+        """Manually inspect a camera occupancy zone right now (for Web UI test button)."""
+        zones, _ = self.get_camera_occupancy_zones()
+        zone = next((z for z in zones if z["id"] == zone_id), None)
+        if not zone:
+            raise ValueError(f"Không tìm thấy khu vực '{zone_id}'")
+        sensor_occ, sensor_online = self._zone_sensor_status(zone.get("occupancy_sensors") or [])
+        active_eids = [
+            e
+            for e in (zone.get("target_entities") or [])
+            if str((self._sup.context_engine.get_state(e) or {}).get("state", "off")).lower()
+            not in ("off", "unavailable", "unknown")
+        ]
+        vision = await self._verify_zone_with_camera_vision(zone) if zone.get("camera_entity") else None
+        is_occupied = sensor_occ or bool((vision or {}).get("verified") and (vision or {}).get("has_person"))
+        turned_off: list[str] = []
+        if execute_if_empty and not is_occupied and active_eids:
+            if (vision and vision.get("verified") and not vision.get("has_person")) or (not vision and sensor_online):
+                turned_off = await self._turn_off_zone_targets(
+                    zone,
+                    active_eids,
+                    now_dt=datetime.datetime.now(),
+                    mins=0,
+                    vision_desc=(vision or {}).get("description", ""),
+                )
+        return {
+            "zone_id": zone_id,
+            "name": zone["name"],
+            "sensor_occupied": sensor_occ,
+            "sensor_online": sensor_online,
+            "vision": vision,
+            "is_occupied": is_occupied,
+            "active_entities": active_eids,
+            "turned_off": turned_off,
+        }
+
+    async def _turn_off_zone_targets(
+        self,
+        zone: dict[str, Any],
+        active_eids: list[str],
+        *,
+        now_dt: datetime.datetime | None,
+        mins: int,
+        vision_desc: str = "",
+    ) -> list[str]:
+        actions: list[ProposedAction] = []
+        reason_txt = (
+            f"Camera {zone['name']} xác nhận không có người"
+            + (f" hơn {mins} phút" if mins > 0 else "")
+            + " nên em tắt giúp cho tiết kiệm điện ạ."
+        )
+        for eid in active_eids:
+            domain = eid.split(".", 1)[0]
+            if domain not in ("light", "fan"):
+                continue
+            actions.append(
+                ProposedAction(
+                    domain=domain,
+                    service="turn_off",
+                    entity_id=eid,
+                    reason=reason_txt,
+                    manager="butler_camera_occupancy",
+                    expected_state="off",
+                )
+            )
+        if not actions:
+            return []
+
+        turned_off: list[str] = []
+        exec_dicts: list[dict[str, Any]] = []
+        if self._sup.current_mode in ("stage2_basic", "full_auto"):
+            for i in range(0, len(actions), 5):
+                exec_res = await self._sup.action_gateway.execute_plan(actions[i : i + 5], mode=self._sup.current_mode)
+                exec_dicts.extend(r.to_dict() for r in exec_res)
+                turned_off.extend(r.entity_id for r in exec_res if r.allowed and r.executed and r.entity_id)
+
+        mem = getattr(self._sup, "memory_engine", None)
+        if mem is not None and hasattr(mem, "log_decision"):
+            await mem.log_decision(
+                {
+                    "manager": "butler_camera_occupancy",
+                    "summary": f"[{zone['name']}] Camera xác nhận khu vực trống"
+                    + (f" ({vision_desc})" if vision_desc else "")
+                    + f" → tắt {len(turned_off) or len(actions)} thiết bị.",
+                    "risk_level": "low",
+                    "no_action_needed": False,
+                    "actions": [
+                        {
+                            "domain": a.domain,
+                            "service": a.full_service,
+                            "entity_id": a.entity_id,
+                            "data": dict(a.data or {}),
+                            "reason": a.reason,
+                            "expected_state": a.expected_state,
+                        }
+                        for a in actions
+                    ],
+                    "execution": exec_dicts,
+                }
+            )
+
+        if turned_off:
+            names = [self._sup.notifier.resolve_device_name(e) if self._sup.notifier else e for e in turned_off]
+            if self._sup.notifier is not None:
+                dur_part = f" hơn {mins} phút" if mins > 0 else ""
+                await self._sup.notifier.send(
+                    title=f"💡 Quản gia tắt thiết bị khu vực {zone['name']}",
+                    message=(
+                        f"Dạ em kiểm tra camera {zone['name']} không thấy có người{dur_part} "
+                        f"nên em đã tắt giúp: {', '.join(names)} cho tiết kiệm điện ạ."
+                    ),
+                    scenario="camera_occupancy_auto_off",
+                    required_substrings=[zone["name"], *names],
+                    now_dt=now_dt,
+                )
+        elif self._sup.current_mode == "readonly" and self._sup.notifier is not None:
+            names = [self._sup.notifier.resolve_device_name(e) if self._sup.notifier else e for e in active_eids]
+            await self._sup.notifier.send(
+                title=f"💡 {zone['name']} đang trống nhưng còn bật thiết bị",
+                message=(
+                    f"Dạ em thấy khu vực {zone['name']} không có người hơn {max(1, mins)} phút "
+                    f"nhưng vẫn đang bật: {', '.join(names)}. Gia đình kiểm tra tắt giúp em nhé ạ!"
+                ),
+                scenario="camera_occupancy_warn",
+                required_substrings=[zone["name"], *names],
+                now_dt=now_dt,
+            )
+        return turned_off
+
+    async def _check_camera_occupancy_auto_off(
+        self,
+        now_ts: float,
+        now_dt: datetime.datetime | None = None,
+    ) -> dict[str, list[str]]:
+        cfg = self._cfg.get("camera_occupancy_auto_off") or {}
+        recheck_sec = max(60.0, float(cfg.get("recheck_if_occupied_minutes", 5)) * 60.0)
+        zones, _ = self.get_camera_occupancy_zones()
+        results_by_zone: dict[str, list[str]] = {}
+
+        for zone in zones:
+            zid = zone["id"]
+            if not zone.get("enabled", True):
+                self._cam_occ_empty_since[zid] = None
+                self._cam_occ_handled[zid] = False
+                continue
+
+            active_eids = [
+                e
+                for e in (zone.get("target_entities") or [])
+                if str((self._sup.context_engine.get_state(e) or {}).get("state", "off")).lower()
+                not in ("off", "unavailable", "unknown")
+            ]
+            # Zero CPU / zero Vision calls when all target lights/fans in this zone are already OFF
+            if not active_eids:
+                self._cam_occ_empty_since[zid] = None
+                self._cam_occ_handled[zid] = False
+                continue
+
+            sensors = zone.get("occupancy_sensors") or []
+            sensor_occ, sensor_online = self._zone_sensor_status(sensors)
+            if sensor_occ:
+                self._cam_occ_empty_since[zid] = None
+                self._cam_occ_handled[zid] = False
+                continue
+
+            # If sensor-only mode (no camera Vision) and sensors are offline/unavailable, never blindly turn off!
+            vision_enabled = bool(zone.get("vision_verify", True)) and bool(zone.get("camera_entity"))
+            if not vision_enabled and not sensor_online:
+                self._cam_occ_empty_since[zid] = None
+                continue
+
+            delay_sec = max(60.0, float(zone.get("confirm_empty_minutes", 10)) * 60.0)
+            since = self._cam_occ_empty_since.get(zid)
+            if since is None:
+                self._cam_occ_empty_since[zid] = now_ts
+                continue
+
+            if (now_ts - since) < delay_sec:
+                continue
+
+            if self._cam_occ_handled.get(zid):
+                continue
+
+            vision_desc = ""
+            if vision_enabled:
+                vis = await self._verify_zone_with_camera_vision(zone)
+                if vis.get("verified"):
+                    if vis.get("has_person"):
+                        # Camera sees someone sitting/standing still -> DO NOT turn off; wait recheck_sec before checking again
+                        self._cam_occ_empty_since[zid] = now_ts - max(0.0, delay_sec - recheck_sec)
+                        logger.info(
+                            "Camera occupancy [%s]: AI Vision detected person (%s) — keeping %s ON",
+                            zone["name"],
+                            vis.get("description", ""),
+                            active_eids,
+                        )
+                        continue
+                    vision_desc = str(vis.get("description") or "")
+                else:
+                    # Vision unavailable: only fall back to turning off if an online occupancy sensor confirmed empty
+                    if not sensor_online:
+                        self._cam_occ_empty_since[zid] = now_ts - max(0.0, delay_sec - recheck_sec)
+                        continue
+
+            self._cam_occ_handled[zid] = True
+            mins = max(1, int(round(delay_sec / 60.0)))
+            turned_off = await self._turn_off_zone_targets(
+                zone,
+                active_eids,
+                now_dt=now_dt,
+                mins=mins,
+                vision_desc=vision_desc,
+            )
+            results_by_zone[zid] = turned_off or active_eids
+
+        return results_by_zone
+
+    def get_camera_occupancy_status(self) -> list[dict[str, Any]]:
+        zones, source = self.get_camera_occupancy_zones()
+        now_ts = time.time()
+        out: list[dict[str, Any]] = []
+        for z in zones:
+            zid = z["id"]
+            sensor_occ, sensor_online = self._zone_sensor_status(z.get("occupancy_sensors") or [])
+            active_names: list[str] = []
+            for eid in z.get("target_entities") or []:
+                st = str((self._sup.context_engine.get_state(eid) or {}).get("state", "off")).lower()
+                if st not in ("off", "unavailable", "unknown"):
+                    nm = self._sup.notifier.resolve_device_name(eid) if self._sup.notifier else eid
+                    active_names.append(nm)
+            since = self._cam_occ_empty_since.get(zid)
+            empty_min = int((now_ts - since) // 60) if (since is not None and active_names) else 0
+            target_names = [
+                self._sup.notifier.resolve_device_name(e) if self._sup.notifier else e
+                for e in (z.get("target_entities") or [])
+            ]
+            out.append(
+                {
+                    **z,
+                    "source": source,
+                    "target_names": target_names,
+                    "active_devices": active_names,
+                    "sensor_occupied": sensor_occ if sensor_online else None,
+                    "empty_minutes": empty_min,
+                    "last_vision": self._cam_occ_last_vision.get(zid),
+                }
+            )
+        return out
 
     # --- 4b. Smart Away Mode ---
     async def _check_away_mode(self, now_ts: float, snapshot: dict[str, Any]) -> dict[str, Any] | None:
@@ -2854,6 +3370,12 @@ class ButlerUtilitiesEngine:
                 "schedule": f"Sau {int((self._cfg.get('room_away') or {}).get('confirm_away_minutes', 15))} phút vắng",
                 "editable": {"confirm_away_minutes": int((self._cfg.get("room_away") or {}).get("confirm_away_minutes", 15))},
             },
+            "camera_occupancy_auto_off": {
+                "applicable": bool(self.get_camera_occupancy_zones()[0]),
+                "hint": "Thêm khu vực camera (VD: Phòng khách, Sân xe) ngay ở bảng phía dưới để tự tắt đèn/quạt khi trống",
+                "schedule": f"Chờ {int((self._cfg.get('camera_occupancy_auto_off') or {}).get('confirm_empty_minutes', 10))} phút trống • Xác minh Camera AI",
+                "editable": {"confirm_empty_minutes": int((self._cfg.get("camera_occupancy_auto_off") or {}).get("confirm_empty_minutes", 10))},
+            },
             "away_mode": {
                 "applicable": True,
                 "hint": "Phù hợp mọi ngôi nhà có person.*",
@@ -3008,6 +3530,7 @@ class ButlerUtilitiesEngine:
             "members_away": away,
             "room_guests": dict(self._room_guests),
             "rooms_status": self.get_rooms_away_status(),
+            "camera_occupancy_zones": self.get_camera_occupancy_status(),
             "fridge_open_sec": fridge_open_sec,
             "open_exterior_doors": open_all,
             "open_exposed_doors": open_exposed,
