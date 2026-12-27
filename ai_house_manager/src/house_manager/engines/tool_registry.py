@@ -113,6 +113,14 @@ class ToolRegistry:
             ),
             self._tool_inspect_camera,
         )
+        self.register(
+            ToolSpec(
+                name="get_situational_context",
+                description="Lấy ngữ cảnh tình huống 3 tầng có TTL (chế độ sinh hoạt/ngủ/khách, phòng vừa rời, nguy cơ mưa phơi đồ) và đánh giá chất lượng dữ liệu theo từng miền (chỉ đọc).",
+                parameters={"type": "object", "properties": {}, "required": []},
+            ),
+            self._tool_get_situational_context,
+        )
 
     def register(
         self,
@@ -291,4 +299,16 @@ class ToolRegistry:
         return {
             "camera_key": cam_key,
             "vision": (out or {}).get("vision") or {},
+        }
+
+    async def _tool_get_situational_context(self, _args: dict[str, Any]) -> dict[str, Any]:
+        ctx_model = getattr(self._sup, "context_model", None)
+        if ctx_model is None:
+            return {"available": False}
+        sit = ctx_model.build_context()
+        return {
+            "available": True,
+            "summary": ctx_model.to_compact_llm_context(sit),
+            "active_assertions": sit["inferred_context"].get("active_assertions") or [],
+            "data_quality": sit.get("data_quality") or {},
         }

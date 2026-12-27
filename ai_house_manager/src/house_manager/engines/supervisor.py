@@ -14,6 +14,7 @@ from house_manager.engines.approval_queue import ApprovalQueue
 from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
 from house_manager.engines.butler_voice import ButlerVoiceEngine
 from house_manager.engines.context_engine import ContextEngine
+from house_manager.engines.context_model import SituationalContextModel
 from house_manager.engines.entity_filter import (
     DEFAULT_ENTITY_FILTER_CONFIG,
     collect_referenced_entities,
@@ -134,6 +135,8 @@ class Supervisor:
         self.approval_queue.on_resolution(self.learning_engine.record_approval_feedback)
         self.planning_engine = PlanningEngine(self)
         self.proactive_engine = ProactiveEngine(self)
+        # Phase 1.1: Read-only Situational Context Model & Action-Demand DataQuality (zero execution changes)
+        self.context_model = SituationalContextModel(self)
         self.apply_entity_filter()
 
     def collect_referenced_entities(self) -> set[str]:
@@ -484,6 +487,8 @@ class Supervisor:
         """Update ContextEngine and detect genuine manual user overrides (ignoring device faults/unavailable flips)."""
         prev_obj = self.context_engine.get_state(entity_id)
         await self.context_engine.update_state(entity_id, state_obj)
+        if hasattr(self, "context_model"):
+            self.context_model.observe_state_change(entity_id, prev_obj, state_obj)
         old_state_l = str((prev_obj or {}).get("state") or "").strip().lower()
         new_state = state_obj.get("state")
         new_state_l = str(new_state or "").strip().lower()
