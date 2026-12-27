@@ -20,7 +20,9 @@ from house_manager.engines.incident_manager import IncidentManager
 from house_manager.engines.learning_engine import LearningEngine
 from house_manager.engines.memory_engine import MemoryEngine
 from house_manager.engines.model_router import ModelRouter
+from house_manager.engines.notification_gateway import NotificationGateway
 from house_manager.engines.notifier import CAMERA_LABELS, ZaloNotifier
+from house_manager.version import APP_VERSION, get_build_commit, get_build_info
 from house_manager.engines.planning_engine import PlanningEngine
 from house_manager.engines.policy_engine import (
     ProposedAction,
@@ -128,10 +130,15 @@ class Supervisor:
         self.learning_engine = LearningEngine(self.memory_engine, min_occurrences=3, min_distinct_days=2)
         self.approval_queue.on_resolution(self.learning_engine.record_approval_feedback)
         self.planning_engine = PlanningEngine(self)
+        self.notification_gateway = NotificationGateway(
+            notifier=self.notifier,
+            memory_engine=self.memory_engine,
+        )
         self.incident_manager = IncidentManager(
             self.memory_engine,
             notifier=self.notifier,
             base_config=config.settings.get("monitoring"),
+            notification_gateway=self.notification_gateway,
         )
         self.proactive_engine = ProactiveEngine(self)
 
@@ -392,7 +399,20 @@ class Supervisor:
         self._ws_task = asyncio.create_task(self.ha_ws.run_forever(), name="ha_ws_listener")
         self._watchdog_task = asyncio.create_task(self._watchdog_loop(), name="supervisor_watchdog")
         self._utilities_task = asyncio.create_task(self._utilities_loop(), name="butler_utilities_loop")
-        logger.info("Supervisor started in mode=%s", self._runtime_mode)
+        binfo = get_build_info(
+            db_path=self.config.db_file,
+            config_dir=self.config.config_dir,
+            is_ha_addon=self.config.is_ha_addon,
+        )
+        logger.info(
+            "Supervisor started: version=%s commit=%s mode=%s pid=%s db=%s config_dir=%s",
+            binfo["version"],
+            binfo["commit_sha"],
+            self._runtime_mode,
+            binfo["pid"],
+            binfo.get("db_path"),
+            binfo.get("config_dir"),
+        )
         if synced and self.notifier is not None and self.notifier.notify_on_startup:
             await self.notifier.send(
                 title="🤖 AI House Manager đã khởi động",
@@ -560,6 +580,26 @@ class Supervisor:
             await self.memory_engine.log_anomaly("supervisor", "high", f"Mất kết nối HA REST: {exc}")
             return False
 
+    async def _refresh_monitoring_metadata(self, extra_eids: list[str] | None = None) -> None:
+        """Enrich HA integration/config_entry/area metadata for uncached telemetry/unavailable/unknown entities."""
+        if not hasattr(self.ha_rest, "fetch_entity_monitoring_metadata"):
+            return
+        try:
+            all_st = self.context_engine.get_all_states()
+            cached_meta = self.context_engine._entity_metadata
+            meta_targets = [eid for eid in (extra_eids or []) if eid not in cached_meta] + [
+                eid
+                for eid, obj in all_st.items()
+                if str(obj.get("state") or "").strip().lower() in ("unavailable", "unknown")
+                and eid not in cached_meta
+            ]
+            if meta_targets:
+                meta_map = await self.ha_rest.fetch_entity_monitoring_metadata(meta_targets[:80])
+                if meta_map:
+                    self.context_engine.update_entity_metadata(meta_map)
+        except Exception as exc:
+            logger.debug("Optional monitoring metadata refresh skipped: %s", exc)
+
     async def refresh_telemetry_last_reported(self) -> dict[str, Any]:
         """Query live in-memory `last_reported` via POST /api/template for continuous telemetry sensors.
 
@@ -578,6 +618,7 @@ class Supervisor:
                 error="HARestClient không hỗ trợ fetch_last_reported",
             )
         if not eids:
+            await self._refresh_monitoring_metadata([])
             return self.context_engine.record_telemetry_refresh(
                 requested_entities=[],
                 live_last_reported={},
@@ -590,20 +631,7 @@ class Supervisor:
                 live_last_reported=mapping,
                 ok=True,
             )
-            # Optionally enrich integration/area metadata only for entities not yet cached (avoids redundant HA template calls)
-            if hasattr(self.ha_rest, "fetch_entity_monitoring_metadata"):
-                all_st = self.context_engine.get_all_states()
-                cached_meta = self.context_engine._entity_metadata
-                meta_targets = [eid for eid in eids if eid not in cached_meta] + [
-                    eid
-                    for eid, obj in all_st.items()
-                    if str(obj.get("state") or "").strip().lower() in ("unavailable", "unknown")
-                    and eid not in cached_meta
-                ]
-                if meta_targets:
-                    meta_map = await self.ha_rest.fetch_entity_monitoring_metadata(meta_targets[:80])
-                    if meta_map:
-                        self.context_engine.update_entity_metadata(meta_map)
+            await self._refresh_monitoring_metadata(eids)
             return res
         except Exception as exc:
             logger.debug("Telemetry last_reported template refresh failed: %s", exc)
@@ -625,19 +653,26 @@ class Supervisor:
         )
 
     async def get_monitoring_overview(self) -> dict[str, Any]:
-        """Return full monitoring dashboard payload: open incidents, recovery history, exclusions, and rules."""
+        """Return full monitoring dashboard payload: build info, open incidents, recovery history, exclusions, decisions & rules."""
         hs = self.get_home_state()
         dh = hs.get("device_health") or {}
         open_inc = await self.incident_manager.list_incidents(status="open", limit=100)
         resolved_inc = await self.incident_manager.list_incidents(status="resolved", limit=60)
+        recent_decisions = await self.notification_gateway.list_recent_decisions(limit=50)
         by_sev = {"critical": 0, "warning": 0, "informational": 0}
         for inc in open_inc:
             sev = str(inc.get("severity") or "warning").lower()
             if sev in by_sev:
                 by_sev[sev] += 1
         return {
+            "build_info": get_build_info(
+                db_path=self.config.db_file,
+                config_dir=self.config.config_dir,
+                is_ha_addon=self.config.is_ha_addon,
+            ),
             "open_incidents": open_inc,
             "recovery_history": resolved_inc,
+            "notification_decisions": recent_decisions,
             "open_counts": {**by_sev, "total": len(open_inc)},
             "offline_entities": dh.get("offline_entities") or [],
             "stale_entities": dh.get("stale_entities") or [],
@@ -1152,11 +1187,24 @@ class Supervisor:
             return {"plan": plan_dict, "execution": []}
 
         if plan.risk_level in ("high", "critical") and self.notifier is not None:
-            await self.notifier.report_anomaly(
-                manager_name,
-                plan.risk_level,
-                plan.summary or "Phát hiện rủi ro mức cao",
+            sum_l = str(plan.summary or "").lower()
+            # Never allow LLM managers to bypass IncidentManager for device offline/unknown/stale monitoring alerts!
+            is_monitoring_topic = any(
+                k in sum_l
+                for k in ("unknown", "unavailable", "stale", "đứng số", "telemetry", "mất kết nối", "offline")
             )
+            if is_monitoring_topic:
+                logger.info(
+                    "Suppressed direct LLM manager monitoring anomaly bypass (%s): %s",
+                    manager_name,
+                    plan.summary,
+                )
+            else:
+                await self.notifier.report_anomaly(
+                    manager_name,
+                    plan.risk_level,
+                    plan.summary or "Phát hiện rủi ro mức cao",
+                )
 
         if plan.no_action_needed or not plan.actions:
             await self.memory_engine.log_decision(plan_dict)
@@ -1811,8 +1859,16 @@ class Supervisor:
 
     def get_health(self) -> dict[str, Any]:
         ai_status = self.ai_brain.get_status()
+        binfo = get_build_info(
+            db_path=self.config.db_file,
+            config_dir=self.config.config_dir,
+            is_ha_addon=self.config.is_ha_addon,
+        )
         return {
             "status": "ok" if (self._last_ha_sync_ok or not self.config.env.ha_token) else "degraded",
+            "version": binfo["version"],
+            "commit_sha": binfo["commit_sha"],
+            "build_info": binfo,
             "mode": self._runtime_mode,
             "autonomy_mode": self.autonomy_mode,
             "kill_switch": self.get_kill_switch_state(),

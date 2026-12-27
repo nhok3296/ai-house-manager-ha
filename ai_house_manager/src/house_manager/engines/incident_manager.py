@@ -1,8 +1,11 @@
-"""Incident Manager & Monitoring Policy: persistent SQLite incident lifecycle, grouping, escalation, and recovery."""
+"""Incident Manager & Monitoring Policy: persistent SQLite incident lifecycle, atomic concurrency lock,
+configurable default exclusions, grouping, 6h cooldown, escalation, and one-shot recovery via NotificationGateway."""
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import fnmatch
 import json
 import logging
 import time
@@ -10,9 +13,15 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from house_manager.engines.notification_gateway import (
+    MonitoringNotificationRequest,
+    NotificationGateway,
+)
+
 logger = logging.getLogger(__name__)
 
 MONITORING_CONFIG_STORAGE_KEY = "monitoring_config"
+MONITORING_CONFIG_SCHEMA_VERSION = 2
 
 VALID_SEVERITIES: tuple[str, ...] = ("critical", "warning", "informational")
 SEVERITY_RANK: dict[str, int] = {
@@ -28,7 +37,93 @@ VALID_SENSOR_PROFILES: tuple[str, ...] = (
     "event_driven",
 )
 
+# Generic default exclusion patterns (ZERO hardcoded house-specific entity IDs in core logic!).
+# Fully editable/removable/addable by the user via Web UI & `/monitoring/exclusions` API.
+DEFAULT_EXCLUDED_PATTERNS: list[dict[str, Any]] = [
+    {
+        "id": "excl_last_camera",
+        "pattern": "*last_camera*",
+        "match_on": "both",
+        "scope": "no_zalo",
+        "reason": "Cảm biến sự kiện camera (Last Camera) — hiển thị dashboard, không gửi Zalo",
+        "enabled": True,
+    },
+    {
+        "id": "excl_last_camera_name",
+        "pattern": "*last camera*",
+        "match_on": "name",
+        "scope": "no_zalo",
+        "reason": "Cảm biến sự kiện camera (Last Camera) — hiển thị dashboard, không gửi Zalo",
+        "enabled": True,
+    },
+    {
+        "id": "excl_object_classification",
+        "pattern": "*object_classification*",
+        "match_on": "both",
+        "scope": "no_zalo",
+        "reason": "Cảm biến phân loại đối tượng AI (Object Classification) — không gửi Zalo",
+        "enabled": True,
+    },
+    {
+        "id": "excl_object_classification_name",
+        "pattern": "*object classification*",
+        "match_on": "name",
+        "scope": "no_zalo",
+        "reason": "Cảm biến phân loại đối tượng AI (Object Classification) — không gửi Zalo",
+        "enabled": True,
+    },
+    {
+        "id": "excl_classification_suffix",
+        "pattern": "*_classification*",
+        "match_on": "entity_id",
+        "scope": "no_zalo",
+        "reason": "Cảm biến phân loại đối tượng AI — không gửi Zalo",
+        "enabled": True,
+    },
+    {
+        "id": "excl_aux_battery_voltage",
+        "pattern": "*_battery_voltage*",
+        "match_on": "both",
+        "scope": "non_core_only",
+        "reason": "Cảm biến điện áp pin phụ — chỉ hiển thị dashboard, không gửi Zalo",
+        "enabled": True,
+    },
+    {
+        "id": "excl_aux_voltage",
+        "pattern": "sensor.*_voltage*",
+        "match_on": "entity_id",
+        "scope": "non_core_only",
+        "reason": "Cảm biến điện áp phụ (ngoài hệ thống inverter chính) — không gửi Zalo",
+        "enabled": True,
+    },
+    {
+        "id": "excl_aux_battery",
+        "pattern": "sensor.*_battery*",
+        "match_on": "entity_id",
+        "scope": "non_core_only",
+        "reason": "Cảm biến pin thiết bị phụ (cửa/cảm biến rời) — không gửi Zalo",
+        "enabled": True,
+    },
+    {
+        "id": "excl_load_power",
+        "pattern": "sensor.*_power",
+        "match_on": "entity_id",
+        "scope": "non_core_only",
+        "reason": "Cảm biến công suất thiết bị phụ thuộc tải — không báo stale & không gửi Zalo",
+        "enabled": True,
+    },
+    {
+        "id": "excl_load_current",
+        "pattern": "sensor.*_current",
+        "match_on": "entity_id",
+        "scope": "non_core_only",
+        "reason": "Cảm biến dòng điện thiết bị phụ thuộc tải — không báo stale & không gửi Zalo",
+        "enabled": True,
+    },
+]
+
 DEFAULT_MONITORING_CONFIG: dict[str, Any] = {
+    "config_schema_version": MONITORING_CONFIG_SCHEMA_VERSION,
     "default_cooldown_sec": 21600,  # 6 hours default anti-spam cooldown
     "escalation_after_sec": 21600,  # 6 hours before escalating still-open critical/warning incident
     "max_escalations": 3,
@@ -39,31 +134,112 @@ DEFAULT_MONITORING_CONFIG: dict[str, Any] = {
         "load_dependent": None,  # Never flagged stale when load is constant/zero
         "event_driven": None,  # Never flagged stale
     },
+    # Strict v3.1.1 policy: ONLY genuine security cameras, locks, alarms, configured security doors,
+    # core inverter telemetry, and configured essential automation sensors trigger Zalo alerts.
+    # All unconfigured generic sensors/switches/lights/climates default to `informational` (dashboard only).
     "domain_severity": {
         "lock": "critical",
         "alarm_control_panel": "critical",
-        "camera": "warning",
-        "binary_sensor": "warning",
-        "sensor": "warning",
-        "climate": "warning",
+        "camera": "critical",
+        "binary_sensor": "informational",
+        "sensor": "informational",
+        "climate": "informational",
         "light": "informational",
         "fan": "informational",
-        "switch": "warning",
+        "switch": "informational",
         "cover": "informational",
         "media_player": "informational",
         "weather": "informational",
     },
+    "excluded_patterns": copy.deepcopy(DEFAULT_EXCLUDED_PATTERNS),
     "muted_entities": {},  # entity_id -> reason
     "entity_overrides": {},  # entity_id -> {severity, stale_threshold_min, sensor_profile, muted, mute_reason}
 }
 
+# Legacy v3.1.0 domain severities that caused noisy warnings on unconfigured sensors/switches
+_LEGACY_V1_NOISY_DOMAINS: tuple[str, ...] = ("sensor", "binary_sensor", "switch", "climate")
+
+
+def _normalize_exclusion_rule(raw: Any, idx: int = 0) -> dict[str, Any] | None:
+    if isinstance(raw, str):
+        pat = raw.strip().lower()
+        if not pat:
+            return None
+        return {
+            "id": f"rule_{idx}_{abs(hash(pat)) % 100000}",
+            "pattern": pat,
+            "match_on": "both",
+            "scope": "no_zalo",
+            "reason": f"Khớp quy tắc loại trừ mặc định ({pat})",
+            "enabled": True,
+        }
+    if not isinstance(raw, dict):
+        return None
+    pat = str(raw.get("pattern") or "").strip().lower()
+    if not pat:
+        return None
+    rid = str(raw.get("id") or f"rule_{uuid.uuid4().hex[:8]}").strip()
+    match_on = str(raw.get("match_on") or "both").strip().lower()
+    if match_on not in ("entity_id", "name", "both"):
+        match_on = "both"
+    scope = str(raw.get("scope") or "no_zalo").strip().lower()
+    if scope not in ("no_zalo", "non_core_only", "exclude_all"):
+        scope = "no_zalo"
+    return {
+        "id": rid,
+        "pattern": pat,
+        "match_on": match_on,
+        "scope": scope,
+        "reason": str(raw.get("reason") or f"Khớp quy tắc loại trừ ({pat})").strip(),
+        "enabled": bool(raw.get("enabled", True)),
+    }
+
+
+def match_exclusion_pattern(
+    entity_id: str,
+    friendly_name: str,
+    monitoring_config: dict[str, Any] | None,
+    *,
+    is_core_entity: bool = False,
+) -> dict[str, Any] | None:
+    """Return the first enabled exclusion pattern rule matching entity_id or friendly_name, or None."""
+    mcfg = monitoring_config or {}
+    rules = mcfg.get("excluded_patterns")
+    if rules is None:
+        rules = DEFAULT_EXCLUDED_PATTERNS
+    if not isinstance(rules, list):
+        return None
+
+    eid_l = str(entity_id or "").strip().lower()
+    name_l = str(friendly_name or "").strip().lower()
+
+    for raw in rules:
+        if not isinstance(raw, dict) or not raw.get("enabled", True):
+            continue
+        scope = str(raw.get("scope") or "no_zalo").strip().lower()
+        if scope == "non_core_only" and is_core_entity:
+            continue
+        pat = str(raw.get("pattern") or "").strip().lower()
+        if not pat:
+            continue
+        match_on = str(raw.get("match_on") or "both").strip().lower()
+        matched = False
+        if match_on in ("entity_id", "both") and eid_l and fnmatch.fnmatch(eid_l, pat):
+            matched = True
+        elif match_on in ("name", "both") and name_l and fnmatch.fnmatch(name_l, pat):
+            matched = True
+        if matched:
+            return raw
+    return None
+
 
 def merge_monitoring_config(base_cfg: dict[str, Any] | None, override_cfg: dict[str, Any] | None) -> dict[str, Any]:
-    """Deep-merge monitoring config safely over DEFAULT_MONITORING_CONFIG."""
+    """Deep-merge monitoring config safely over DEFAULT_MONITORING_CONFIG with v1->v2 schema migration."""
     out = copy.deepcopy(DEFAULT_MONITORING_CONFIG)
     for src in (base_cfg, override_cfg):
         if not isinstance(src, dict):
             continue
+        src_schema = int(src.get("config_schema_version") or 1)
         for scalar in ("default_cooldown_sec", "escalation_after_sec", "max_escalations", "offline_threshold_min"):
             if scalar in src and src[scalar] is not None:
                 try:
@@ -82,9 +258,26 @@ def merge_monitoring_config(base_cfg: dict[str, Any] | None, override_cfg: dict[
                             pass
         if isinstance(src.get("domain_severity"), dict):
             for dom, sev in src["domain_severity"].items():
+                dom_l = str(dom or "").strip().lower()
                 sev_l = str(sev or "").strip().lower()
-                if dom and sev_l in VALID_SEVERITIES:
-                    out["domain_severity"][str(dom).strip().lower()] = sev_l
+                if not dom_l or sev_l not in VALID_SEVERITIES:
+                    continue
+                # Auto-migrate legacy v1 (v3.1.0) noisy domain defaults so upgraded HA installs don't keep spamming!
+                if src_schema < MONITORING_CONFIG_SCHEMA_VERSION and dom_l in _LEGACY_V1_NOISY_DOMAINS and sev_l == "warning":
+                    out["domain_severity"][dom_l] = "informational"
+                elif src_schema < MONITORING_CONFIG_SCHEMA_VERSION and dom_l == "camera" and sev_l == "warning":
+                    out["domain_severity"][dom_l] = "critical"
+                else:
+                    out["domain_severity"][dom_l] = sev_l
+        if "excluded_patterns" in src and isinstance(src["excluded_patterns"], list):
+            normalized_rules: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for idx, r in enumerate(src["excluded_patterns"]):
+                nr = _normalize_exclusion_rule(r, idx)
+                if nr and nr["id"] not in seen_ids:
+                    seen_ids.add(nr["id"])
+                    normalized_rules.append(nr)
+            out["excluded_patterns"] = normalized_rules
         if isinstance(src.get("muted_entities"), dict):
             for eid, reason in src["muted_entities"].items():
                 e_clean = str(eid or "").strip().lower()
@@ -131,6 +324,8 @@ def merge_monitoring_config(base_cfg: dict[str, Any] | None, override_cfg: dict[
                     if cur.get("muted") or e_clean in out["muted_entities"]:
                         out["muted_entities"][e_clean] = cur["mute_reason"] or "Người dùng tắt giám sát"
                 out["entity_overrides"][e_clean] = cur
+
+    out["config_schema_version"] = MONITORING_CONFIG_SCHEMA_VERSION
     return out
 
 
@@ -161,10 +356,13 @@ class DetectedFault:
     entity_ids: list[str]
     entity_names: list[str]
     severity: str  # critical | warning | informational
-    verification_status: str  # verified | unverified | partial | integration_outage
+    verification_status: str  # verified | unverified | partial | integration_outage | integration_healthy
     title: str
     summary: str
+    sensor_profile: str = "general"
+    source_module: str = "proactive_engine"
     notify_allowed: bool = True
+    explicit_stale_override: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -181,23 +379,29 @@ def _fault_family(incident_type: str) -> str:
 
 
 class IncidentManager:
-    """SQLite-backed incident lifecycle manager preventing duplicate spam, supporting grouping,
-    6-hour cooldown, severity/duration escalation, HA restart continuity, and one-shot recovery notices."""
+    """SQLite-backed incident lifecycle manager with atomic concurrency lock, strict NotificationGateway
+    dispatching, 6h persistent anti-flap cooldown, grouping, escalation, HA restart continuity, and recovery."""
 
     def __init__(
         self,
         memory_engine: Any,
         notifier: Any | None = None,
         base_config: dict[str, Any] | None = None,
+        notification_gateway: NotificationGateway | None = None,
     ) -> None:
         self._memory = memory_engine
-        self._notifier = notifier
+        self.notification_gateway = notification_gateway or NotificationGateway(
+            notifier=notifier,
+            memory_engine=memory_engine,
+        )
         self._base_config = copy.deepcopy(base_config or {})
         self._config: dict[str, Any] = merge_monitoring_config(self._base_config, None)
+        self._reconcile_lock = asyncio.Lock()
         self._initialized = False
         self._stats: dict[str, int] = {
             "opened": 0,
             "suppressed_already_open": 0,
+            "suppressed_cooldown_flap": 0,
             "suppressed_informational": 0,
             "escalated": 0,
             "resolved": 0,
@@ -248,14 +452,45 @@ class IncidentManager:
                     ON monitoring_incidents(started_at);
                 """
             )
+            # Clean up any legacy duplicate open rows per fingerprint before enforcing partial UNIQUE index
+            await conn.execute(
+                """
+                UPDATE monitoring_incidents
+                SET status = 'resolved', resolved_at = last_seen_at, recovery_notified = 1
+                WHERE status = 'open'
+                  AND incident_id NOT IN (
+                      SELECT MIN(incident_id)
+                      FROM monitoring_incidents
+                      WHERE status = 'open'
+                      GROUP BY fingerprint
+                  )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_mon_incidents_open_fp_unique
+                    ON monitoring_incidents(fingerprint)
+                    WHERE status = 'open'
+                """
+            )
             await conn.commit()
 
-        # Load persisted monitoring configuration from SQLite if present
+        await self.notification_gateway.initialize()
+
+        # Load persisted monitoring configuration from SQLite & auto-migrate v1 -> v2 if needed
         if hasattr(self._memory, "get_house_profile"):
             try:
                 saved = await self._memory.get_house_profile(MONITORING_CONFIG_STORAGE_KEY)
                 if isinstance(saved, dict):
+                    needs_migration = int(saved.get("config_schema_version") or 1) < MONITORING_CONFIG_SCHEMA_VERSION
                     self._config = merge_monitoring_config(self._base_config, saved)
+                    if needs_migration:
+                        logger.info(
+                            "Auto-migrated persisted monitoring_config from schema v%s to v%s (strict informational defaults & exclusion patterns).",
+                            saved.get("config_schema_version", 1),
+                            MONITORING_CONFIG_SCHEMA_VERSION,
+                        )
+                        await self._persist_config()
             except Exception as exc:
                 logger.debug("Could not load persisted monitoring_config: %s", exc)
         self._initialized = True
@@ -265,9 +500,57 @@ class IncidentManager:
             await self._memory.save_house_profile(MONITORING_CONFIG_STORAGE_KEY, self._config)
 
     async def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
-        """Update global monitoring thresholds, cooldown, escalation, or domain severities."""
+        """Update global monitoring thresholds, cooldown, escalation, domain severities, or exclusion rules."""
         await self.initialize()
-        self._config = merge_monitoring_config(self._config, updates)
+        upd = dict(updates or {})
+        upd["config_schema_version"] = MONITORING_CONFIG_SCHEMA_VERSION
+        self._config = merge_monitoring_config(self._config, upd)
+        await self._persist_config()
+        return self.config
+
+    async def upsert_exclusion_pattern(
+        self,
+        *,
+        pattern: str,
+        match_on: str = "both",
+        scope: str = "no_zalo",
+        reason: str = "",
+        enabled: bool = True,
+        rule_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Add or update a configurable exclusion glob pattern (no code changes needed)."""
+        await self.initialize()
+        norm = _normalize_exclusion_rule(
+            {
+                "id": rule_id or f"excl_{uuid.uuid4().hex[:8]}",
+                "pattern": pattern,
+                "match_on": match_on,
+                "scope": scope,
+                "reason": reason or f"Loại trừ theo mẫu '{pattern}' — không gửi Zalo",
+                "enabled": enabled,
+            }
+        )
+        if norm is None:
+            raise ValueError("Mẫu loại trừ (pattern) không được để trống")
+        rules = list(self._config.get("excluded_patterns") or [])
+        replaced = False
+        for i, existing in enumerate(rules):
+            if existing.get("id") == norm["id"]:
+                rules[i] = norm
+                replaced = True
+                break
+        if not replaced:
+            rules.append(norm)
+        self._config["excluded_patterns"] = rules
+        await self._persist_config()
+        return self.config
+
+    async def delete_exclusion_pattern(self, rule_id: str) -> dict[str, Any]:
+        """Remove a configurable exclusion pattern by id."""
+        await self.initialize()
+        rid = str(rule_id or "").strip()
+        rules = [r for r in (self._config.get("excluded_patterns") or []) if str(r.get("id") or "") != rid]
+        self._config["excluded_patterns"] = rules
         await self._persist_config()
         return self.config
 
@@ -314,10 +597,12 @@ class IncidentManager:
             else:
                 raise ValueError(f"Loại cảm biến không hợp lệ: {sensor_profile}")
 
-        self._config = merge_monitoring_config(self._config, {"entity_overrides": {eid: ov}})
+        self._config = merge_monitoring_config(
+            self._config,
+            {"config_schema_version": MONITORING_CONFIG_SCHEMA_VERSION, "entity_overrides": {eid: ov}},
+        )
         await self._persist_config()
 
-        # If entity was just muted, cleanly resolve any open single-entity incident for it without recovery spam
         if ov.get("muted"):
             await self.close_incidents_for_muted_entity(eid, reason=ov.get("mute_reason") or "Người dùng tắt giám sát")
         return self.config
@@ -386,6 +671,46 @@ class IncidentManager:
             out.append(item)
         return out
 
+    async def _is_in_persistent_cooldown(
+        self,
+        conn: Any,
+        *,
+        fingerprint: str,
+        family: str,
+        entity_ids: list[str],
+        now: float,
+        cooldown_sec: float,
+    ) -> bool:
+        """Check SQLite for any recently notified incident (even resolved) within cooldown_sec to defeat flapping."""
+        if cooldown_sec <= 0:
+            return False
+        cutoff = now - cooldown_sec
+        async with conn.execute(
+            """
+            SELECT incident_type, entity_ids_json, fingerprint, last_notified_at
+            FROM monitoring_incidents
+            WHERE last_notified_at IS NOT NULL AND last_notified_at >= ?
+            ORDER BY last_notified_at DESC
+            LIMIT 200
+            """,
+            (cutoff,),
+        ) as cur:
+            rows = await cur.fetchall()
+        target_eids = set(entity_ids)
+        for r in rows:
+            rd = dict(r)
+            if rd.get("fingerprint") == fingerprint:
+                return True
+            if _fault_family(str(rd.get("incident_type") or "")) != family:
+                continue
+            try:
+                prev_eids = set(json.loads(rd.get("entity_ids_json") or "[]"))
+            except (TypeError, ValueError):
+                prev_eids = set()
+            if target_eids and prev_eids and target_eids.issubset(prev_eids):
+                return True
+        return False
+
     async def reconcile(
         self,
         detected_faults: list[DetectedFault],
@@ -396,16 +721,30 @@ class IncidentManager:
         now_ts: float | None = None,
         send_notifications: bool = True,
     ) -> dict[str, Any]:
-        """Reconcile current detected faults with persisted SQLite open incidents.
+        """Atomically reconcile current detected faults with persisted SQLite open incidents.
 
-        Guarantees:
-        - Opens 1 persistent incident per unique fingerprint; never duplicates on repeat scans or HA restarts.
-        - Sends alert ONLY on state transition (open) or genuine escalation (severity rise or >= cooldown_sec).
-        - Informational incidents (or `notify_allowed=False`) are tracked in SQLite/UI ONLY and NEVER spam notifications.
-        - Closes resolved incidents cleanly and sends EXACTLY ONE recovery notification per previously-alerted fault.
-        - Freezes recovery closure while `ha_connected=False`, and freezes `stale_telemetry` recovery when
-          the `/api/template` stale verification failed/expired or did not check the incident's entities.
+        Protected by `self._reconcile_lock` so two concurrent schedulers NEVER race or send duplicates.
         """
+        async with self._reconcile_lock:
+            return await self._reconcile_locked(
+                detected_faults,
+                ha_connected=ha_connected,
+                stale_check_verified=stale_check_verified,
+                unchecked_telemetry_entities=unchecked_telemetry_entities,
+                now_ts=now_ts,
+                send_notifications=send_notifications,
+            )
+
+    async def _reconcile_locked(
+        self,
+        detected_faults: list[DetectedFault],
+        *,
+        ha_connected: bool = True,
+        stale_check_verified: bool = True,
+        unchecked_telemetry_entities: set[str] | None = None,
+        now_ts: float | None = None,
+        send_notifications: bool = True,
+    ) -> dict[str, Any]:
         await self.initialize()
         conn = getattr(self._memory, "_conn", None)
         if conn is None:
@@ -444,18 +783,87 @@ class IncidentManager:
 
         # 1. Process currently active faults
         for fp, fault in fault_by_fp.items():
+            fam = _fault_family(fault.incident_type)
             existing = open_by_fp.get(fp)
+
+            # Fingerprint adoption: if metadata refined group_key (e.g. prefix:zha -> integration:zha:cid)
+            # for the EXACT same entity set in the same family, adopt the existing open incident in place!
+            if existing is None and fault.entity_ids:
+                f_set = set(fault.entity_ids)
+                for old_fp, cand in list(open_by_fp.items()):
+                    if old_fp in fault_by_fp:
+                        continue
+                    if _fault_family(str(cand.get("incident_type") or "")) != fam:
+                        continue
+                    if set(cand.get("entity_ids") or []) == f_set:
+                        async with self._memory._write_lock:
+                            await conn.execute(
+                                "UPDATE monitoring_incidents SET fingerprint = ?, group_key = ? WHERE incident_id = ?",
+                                (fp, fault.group_key, cand["incident_id"]),
+                            )
+                            await conn.commit()
+                        cand["fingerprint"] = fp
+                        cand["group_key"] = fault.group_key
+                        open_by_fp.pop(old_fp, None)
+                        open_by_fp[fp] = cand
+                        existing = cand
+                        break
+
             if existing is None:
                 # State transition: healthy -> fault -> OPEN new incident
                 inc_id = f"inc_{uuid.uuid4().hex[:10]}"
                 should_notify = fault.notify_allowed and fault.severity in ("critical", "warning")
                 sent = False
-                if send_notifications and should_notify and self._notifier is not None:
-                    sent = await self._send_incident_alert(fault, is_escalation=False, duration_sec=0.0)
-                    if sent:
-                        notifications_sent += 1
+
+                if should_notify and send_notifications:
+                    in_flap_cd = await self._is_in_persistent_cooldown(
+                        conn,
+                        fingerprint=fp,
+                        family=fam,
+                        entity_ids=fault.entity_ids,
+                        now=now,
+                        cooldown_sec=cooldown_sec,
+                    )
+                    if in_flap_cd:
+                        self._stats["suppressed_cooldown_flap"] += 1
+                        await self.notification_gateway.record_decision(
+                            decision="suppressed",
+                            entity_ids=fault.entity_ids,
+                            incident_id=inc_id,
+                            fingerprint=fp,
+                            classification=fault.incident_type,
+                            severity=fault.severity,
+                            sensor_profile=fault.sensor_profile,
+                            source_module=fault.source_module,
+                            reason=f"cooldown_active_after_flap ({int(cooldown_sec)}s)",
+                            ts=now,
+                            emit_log=True,
+                        )
+                    else:
+                        sent = await self._dispatch_open_or_escalation(
+                            inc_id=inc_id,
+                            fault=fault,
+                            is_escalation=False,
+                            duration_sec=0.0,
+                            now_ts=now,
+                        )
+                        if sent:
+                            notifications_sent += 1
                 elif not should_notify:
                     self._stats["suppressed_informational"] += 1
+                    await self.notification_gateway.record_decision(
+                        decision="suppressed",
+                        entity_ids=fault.entity_ids,
+                        incident_id=inc_id,
+                        fingerprint=fp,
+                        classification=fault.incident_type,
+                        severity=fault.severity,
+                        sensor_profile=fault.sensor_profile,
+                        source_module=fault.source_module,
+                        reason="informational_or_notify_disabled_dashboard_only",
+                        ts=now,
+                        emit_log=True,
+                    )
 
                 async with self._memory._write_lock:
                     await conn.execute(
@@ -484,13 +892,19 @@ class IncidentManager:
                             now,
                             1 if sent else 0,
                             now if sent else None,
-                            json.dumps(fault.metadata, ensure_ascii=False),
+                            json.dumps(
+                                {
+                                    **(fault.metadata or {}),
+                                    "sensor_profile": fault.sensor_profile,
+                                    "source_module": fault.source_module,
+                                },
+                                ensure_ascii=False,
+                            ),
                         ),
                     )
                     await conn.commit()
 
                 # Close any superseded single-entity incidents now subsumed into this grouped incident
-                fam = _fault_family(fault.incident_type)
                 if len(fault.entity_ids) >= 2 or fault.incident_type == "integration_disconnected":
                     async with self._memory._write_lock:
                         for old_fp, old_inc in list(open_by_fp.items()):
@@ -522,6 +936,7 @@ class IncidentManager:
                         "fingerprint": fp,
                         "incident_type": fault.incident_type,
                         "severity": fault.severity,
+                        "sensor_profile": fault.sensor_profile,
                         "title": fault.title,
                         "summary": fault.summary,
                         "entity_ids": fault.entity_ids,
@@ -546,7 +961,9 @@ class IncidentManager:
                     and last_notified > 0
                     and (now - last_notified) >= max(cooldown_sec, esc_after_sec)
                 )
-                should_escalate = (fault.notify_allowed and sev_upgraded and new_sev in ("critical", "warning")) or can_time_escalate
+                should_escalate = (
+                    fault.notify_allowed and sev_upgraded and new_sev in ("critical", "warning")
+                ) or can_time_escalate
 
                 sent = False
                 new_esc_level = esc_level
@@ -554,13 +971,15 @@ class IncidentManager:
                 new_last_notified = existing.get("last_notified_at")
 
                 if should_escalate:
-                    if send_notifications and self._notifier is not None:
-                        sent = await self._send_incident_alert(
-                            fault,
+                    if send_notifications:
+                        sent = await self._dispatch_open_or_escalation(
+                            inc_id=str(existing["incident_id"]),
+                            fault=fault,
                             is_escalation=True,
                             duration_sec=duration_sec,
                             severity_upgraded=sev_upgraded,
                             old_severity=old_sev,
+                            now_ts=now,
                         )
                         if sent:
                             notifications_sent += 1
@@ -613,7 +1032,14 @@ class IncidentManager:
                             new_notified_count,
                             new_last_notified,
                             new_esc_level,
-                            json.dumps(fault.metadata, ensure_ascii=False),
+                            json.dumps(
+                                {
+                                    **(fault.metadata or {}),
+                                    "sensor_profile": fault.sensor_profile,
+                                    "source_module": fault.source_module,
+                                },
+                                ensure_ascii=False,
+                            ),
                             existing["incident_id"],
                         ),
                     )
@@ -630,7 +1056,7 @@ class IncidentManager:
                 open_eids = set(open_eids_list)
 
                 # NEVER close an open `stale_telemetry` incident if the stale check failed/expired
-                # or did not verify one of its entities in this cycle (prevents false recovery + re-open flapping!)
+                # or did not verify one of its entities in this cycle!
                 if inc_type == "stale_telemetry":
                     if not stale_check_verified or any(e.lower() in unchecked_eids for e in open_eids_list):
                         continue
@@ -651,9 +1077,9 @@ class IncidentManager:
                         await conn.commit()
                     continue
 
-                # Determine which entities ACTUALLY recovered (excluding any still down in the same family)
                 still_active_eids = active_eids_by_family.get(fam, set())
                 open_names_list = [str(n) for n in (open_inc.get("entity_names") or open_eids_list)]
+                recovered_eids = [eid for eid in open_eids_list if eid not in still_active_eids]
                 recovered_names = [
                     open_names_list[i] if i < len(open_names_list) else eid
                     for i, eid in enumerate(open_eids_list)
@@ -669,14 +1095,15 @@ class IncidentManager:
                     and not already_rec_notified
                     and (bool(recovered_names) or not open_eids_list)
                     and str(open_inc.get("severity") or "") in ("critical", "warning")
-                    and self._notifier is not None
                 )
                 rec_sent = False
                 if should_send_recovery:
-                    rec_sent = await self._send_recovery_notice(
-                        open_inc,
-                        duration_sec,
-                        recovered_names=recovered_names or None,
+                    rec_sent = await self._dispatch_recovery(
+                        open_inc=open_inc,
+                        duration_sec=duration_sec,
+                        recovered_eids=recovered_eids or open_eids_list,
+                        recovered_names=recovered_names or open_names_list,
+                        now_ts=now,
                     )
                     if rec_sent:
                         notifications_sent += 1
@@ -700,7 +1127,7 @@ class IncidentManager:
                         "incident_id": open_inc["incident_id"],
                         "fingerprint": fp,
                         "title": open_inc["title"],
-                        "entity_ids": open_inc.get("entity_ids") or [],
+                        "entity_ids": open_eids_list,
                         "started_at": open_inc["started_at"],
                         "resolved_at": now,
                         "duration_sec": round(duration_sec, 1),
@@ -717,17 +1144,17 @@ class IncidentManager:
             "notifications_sent": notifications_sent,
         }
 
-    async def _send_incident_alert(
+    async def _dispatch_open_or_escalation(
         self,
-        fault: DetectedFault,
         *,
+        inc_id: str,
+        fault: DetectedFault,
         is_escalation: bool,
         duration_sec: float,
         severity_upgraded: bool = False,
         old_severity: str = "",
+        now_ts: float | None = None,
     ) -> bool:
-        if self._notifier is None:
-            return False
         sev_vi = {"critical": "NGHIÊM TRỌNG", "warning": "Cảnh báo", "informational": "Thông tin"}.get(
             fault.severity, fault.severity
         )
@@ -739,49 +1166,75 @@ class IncidentManager:
             )
             title = f"{fault.title} — {prefix}"
             msg = f"[{sev_vi}] {fault.summary}\n• Tình trạng đã kéo dài {format_duration_vi(duration_sec)} và vẫn chưa phục hồi."
+            reason = (
+                f"severity_upgrade:{old_severity}->{fault.severity}"
+                if severity_upgraded
+                else f"persistence_escalation:{int(duration_sec)}s"
+            )
         else:
             title = fault.title
             msg = f"[{sev_vi}] {fault.summary}"
+            reason = f"state_transition_open:{fault.verification_status}"
 
-        return bool(
-            await self._notifier.send(
-                title=title,
-                message=msg,
-                scenario=f"incident_{fault.incident_type}",
-                skip_ai_voice=True,
-                topic_key=f"inc:{fault.fingerprint}:{'esc' if is_escalation else 'open'}",
-                dedup_sec=30.0,  # Deduplication & 6h cooldown are owned authoritatively by IncidentManager!
-            )
+        req = MonitoringNotificationRequest(
+            incident_id=inc_id,
+            fingerprint=fault.fingerprint,
+            entity_ids=list(fault.entity_ids),
+            entity_names=list(fault.entity_names),
+            classification=fault.incident_type,
+            severity=fault.severity,
+            sensor_profile=fault.sensor_profile,
+            source_module=fault.source_module,
+            reason=reason,
+            title=title,
+            message=msg,
+            is_escalation=is_escalation,
+            is_recovery=False,
+            explicit_stale_override=fault.explicit_stale_override,
+            metadata=dict(fault.metadata or {}),
         )
+        return await self.notification_gateway.dispatch_monitoring(req, now_ts=now_ts)
 
-    async def _send_recovery_notice(
+    async def _dispatch_recovery(
         self,
-        inc: dict[str, Any],
-        duration_sec: float,
         *,
-        recovered_names: list[str] | None = None,
+        open_inc: dict[str, Any],
+        duration_sec: float,
+        recovered_eids: list[str],
+        recovered_names: list[str],
+        now_ts: float | None = None,
     ) -> bool:
-        if self._notifier is None:
-            return False
-        names = [str(n) for n in (recovered_names or inc.get("entity_names") or inc.get("entity_ids") or [])]
-        target_txt = ", ".join(names[:5]) + (f" (+{len(names) - 5} thiết bị khác)" if len(names) > 5 else "")
-        dur_txt = format_duration_vi(duration_sec)
-        return bool(
-            await self._notifier.send(
-                title="✅ Thiết bị đã hoạt động trở lại",
-                message=(
-                    f"Dạ {target_txt} đã phục hồi và hoạt động ổn định trở lại rồi ạ.\n"
-                    f"• Tổng thời gian sự cố: {dur_txt}."
-                ),
-                scenario="incident_recovery",
-                skip_ai_voice=True,
-                topic_key=f"inc_rec:{inc['incident_id']}",
-                dedup_sec=60.0,
-            )
+        target_txt = ", ".join(recovered_names[:5]) + (
+            f" (+{len(recovered_names) - 5} thiết bị khác)" if len(recovered_names) > 5 else ""
         )
+        dur_txt = format_duration_vi(duration_sec)
+        meta = open_inc.get("metadata") if isinstance(open_inc.get("metadata"), dict) else {}
+        req = MonitoringNotificationRequest(
+            incident_id=str(open_inc["incident_id"]),
+            fingerprint=str(open_inc["fingerprint"]),
+            entity_ids=list(recovered_eids),
+            entity_names=list(recovered_names),
+            classification="recovery",
+            severity=str(open_inc.get("severity") or "warning"),
+            sensor_profile=str(meta.get("sensor_profile") or "general"),
+            source_module=str(meta.get("source_module") or "incident_manager"),
+            reason=f"recovered_after_{int(duration_sec)}s",
+            title="✅ Thiết bị đã hoạt động trở lại",
+            message=(
+                f"Dạ {target_txt} đã phục hồi và hoạt động ổn định trở lại rồi ạ.\n"
+                f"• Tổng thời gian sự cố: {dur_txt}."
+            ),
+            is_recovery=True,
+            topic_key=f"inc_rec:{open_inc['incident_id']}",
+            dedup_sec=60.0,
+        )
+        return await self.notification_gateway.dispatch_monitoring(req, now_ts=now_ts)
 
     def get_stats(self) -> dict[str, Any]:
-        return dict(self._stats)
+        return {
+            **dict(self._stats),
+            "gateway": self.notification_gateway.get_stats(),
+        }
 
     @staticmethod
     def _row_to_dict(row: dict[str, Any]) -> dict[str, Any]:

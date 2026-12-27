@@ -26,6 +26,7 @@ from house_manager.engines.supervisor import Supervisor
 from house_manager.ha.rest_client import HARestClient
 from house_manager.ha.ws_client import HAWebSocketClient
 from house_manager.logging_setup import setup_logging
+from house_manager.version import APP_VERSION
 
 
 def build_supervisor(config: AppConfig) -> Supervisor:
@@ -226,7 +227,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="AI House Manager",
-        version=str(config.settings.get("app", {}).get("version", "3.1.0")),
+        version=APP_VERSION,
         lifespan=lifespan,
     )
     app.state.api_rate_limiter = _APIRateLimiter(

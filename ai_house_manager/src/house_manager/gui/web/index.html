@@ -1979,6 +1979,7 @@
                 Giám sát Thiết bị &amp; Sự cố Đang mở
               </span>
               <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <span class="badge badge-muted mono" id="mon-build-badge">v--</span>
                 <span class="badge badge-err" id="mon-cnt-crit">0 Critical</span>
                 <span class="badge badge-warn" id="mon-cnt-warn">0 Warning</span>
                 <span class="badge badge-muted" id="mon-cnt-info">0 Info</span>
@@ -2021,8 +2022,8 @@
               <div>
                 <label for="mon-cfg-dom-sensor" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Mức độ mặc định domain sensor</label>
                 <select id="mon-cfg-dom-sensor" class="select" style="width:100%;">
-                  <option value="warning">Warning (Cảnh báo)</option>
                   <option value="informational">Informational (Chỉ ghi nhận)</option>
+                  <option value="warning">Warning (Cảnh báo)</option>
                   <option value="critical">Critical (Nghiêm trọng)</option>
                 </select>
               </div>
@@ -2082,6 +2083,40 @@
               </div>
               <div id="mon-overrides-list" class="dev-pills" style="margin-top:10px;"></div>
             </div>
+
+            <div style="border-top:1px solid var(--border-subtle); padding-top:12px; margin-top:12px;">
+              <div style="font-size:12.5px; font-weight:600; color:var(--text-primary); margin-bottom:8px;">Quy tắc Loại trừ Mặc định (Không gửi Zalo theo mẫu Glob)</div>
+              <div class="setup-form-grid">
+                <div>
+                  <label for="mon-excl-pattern" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Mẫu Glob (VD: *last_camera*, sensor.ct_*_power)</label>
+                  <input id="mon-excl-pattern" class="select mono" style="width:100%;" placeholder="VD: *object_classification*"/>
+                </div>
+                <div>
+                  <label for="mon-excl-match" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Khớp theo</label>
+                  <select id="mon-excl-match" class="select" style="width:100%;">
+                    <option value="both">Entity ID &amp; Tên hiển thị</option>
+                    <option value="entity_id">Chỉ Entity ID</option>
+                    <option value="name">Chỉ Tên hiển thị</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="mon-excl-scope" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Phạm vi áp dụng</label>
+                  <select id="mon-excl-scope" class="select" style="width:100%;">
+                    <option value="no_zalo">Không gửi Zalo (hiển thị dashboard)</option>
+                    <option value="non_core_only">Chỉ áp cho sensor phụ (trừ inverter/an ninh)</option>
+                    <option value="exclude_all">Loại trừ hoàn toàn</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="mon-excl-reason" style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Lý do</label>
+                  <input id="mon-excl-reason" class="select" style="width:100%;" placeholder="VD: Cảm biến phụ không gửi Zalo"/>
+                </div>
+                <div style="display:flex; align-items:flex-end;">
+                  <button class="btn btn-sm btn-primary" id="btn-mon-add-excl" style="width:100%; min-height:40px;">Thêm quy tắc loại trừ</button>
+                </div>
+              </div>
+              <div id="mon-excl-rules-list" class="dev-pills" style="margin-top:10px;"></div>
+            </div>
           </div>
 
           <div class="card" id="monitoring-history-card">
@@ -2111,6 +2146,7 @@
               <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                 <select id="sel-mon-excl-cat" class="select" style="padding:4px 8px; font-size:12px;">
                   <option value="all">Tất cả lý do</option>
+                  <option value="pattern_excluded">Quy tắc loại trừ mặc định</option>
                   <option value="muted">Người dùng tắt giám sát</option>
                   <option value="disabled">Disabled trên HA</option>
                   <option value="load_dependent">Phụ thuộc tải (load_dependent)</option>
@@ -2127,6 +2163,24 @@
                   <tr><th>Entity ID</th><th>Tên hiển thị</th><th>Nhóm loại trừ</th><th>Lý do</th><th>Thao tác</th></tr>
                 </thead>
                 <tbody id="tbl-excluded-entities"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card" id="monitoring-decisions-card">
+            <div class="card-head">
+              <span class="card-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+                Nhật ký Quyết định Cảnh báo (NotificationGateway)
+              </span>
+              <span class="badge badge-muted" id="mon-dec-count">0 bản ghi</span>
+            </div>
+            <div class="table-wrap">
+              <table class="audit-table">
+                <thead>
+                  <tr><th>Thời gian</th><th>Quyết định</th><th>Entity / Incident</th><th>Phân loại &amp; Hồ sơ</th><th>Lý do &amp; Phiên bản</th></tr>
+                </thead>
+                <tbody id="tbl-notification-decisions"></tbody>
               </table>
             </div>
           </div>
@@ -4335,6 +4389,12 @@
       if ($('mon-cnt-warn')) $('mon-cnt-warn').textContent = `${counts.warning || 0} Warning`;
       if ($('mon-cnt-info')) $('mon-cnt-info').textContent = `${counts.informational || 0} Info`;
 
+      const binfo = ov.build_info || {};
+      if ($('mon-build-badge') && binfo.version) {
+        $('mon-build-badge').textContent = `v${binfo.version} (${binfo.commit_sha || '--'})`;
+        $('mon-build-badge').title = `PID: ${binfo.pid || '--'} | DB: ${binfo.db_path || '--'}`;
+      }
+
       const th = ov.telemetry_health || {};
       if ($('mon-telemetry-badge')) {
         $('mon-telemetry-badge').textContent = `Telemetry: ${th.conclusion || 'unknown'} (${th.stale_check_status || '--'})`;
@@ -4410,6 +4470,53 @@
         }
       }
 
+      // Exclusion pattern rules pills
+      const exclBox = $('mon-excl-rules-list');
+      if (exclBox) {
+        const rules = cfg.excluded_patterns || [];
+        if (!rules.length) {
+          exclBox.innerHTML = '<span style="font-size:12px; color:var(--text-muted);">Chưa có quy tắc loại trừ theo mẫu nào.</span>';
+        } else {
+          exclBox.innerHTML = rules.map(r => `<span class="dev-pill" style="display:inline-flex; align-items:center; gap:6px;" title="${escHtml(r.reason || '')}">
+            <span class="mono">${escHtml(r.pattern)}</span>
+            <span style="font-size:11px; color:var(--text-muted);">[${escHtml(r.scope || 'no_zalo')}]</span>
+            <button class="btn btn-sm" style="padding:2px 6px; min-height:24px; font-size:11px;" onclick="deleteMonitoringExclusion('${escHtml(r.id)}')">Xóa</button>
+          </span>`).join('');
+        }
+      }
+
+      // NotificationGateway decisions table
+      const decBody = $('tbl-notification-decisions');
+      const decList = ov.notification_decisions || [];
+      if ($('mon-dec-count')) $('mon-dec-count').textContent = `${decList.length} bản ghi`;
+      if (decBody) {
+        if (!decList.length) {
+          decBody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:14px;">Chưa có bản ghi quyết định cảnh báo nào.</td></tr>';
+        } else {
+          decBody.innerHTML = decList.slice(0, 30).map(d => {
+            const decBadge = d.decision === 'sent'
+              ? '<span class="badge badge-ok">SENT</span>'
+              : (d.decision === 'blocked' ? '<span class="badge badge-err">BLOCKED</span>' : '<span class="badge badge-muted">SUPPRESSED</span>');
+            return `<tr>
+              <td data-label="Thời gian" class="mono" style="font-size:11.5px;">${_fmtEpochShort(d.ts)}</td>
+              <td data-label="Quyết định">${decBadge}</td>
+              <td data-label="Entity / Incident" class="mono" style="font-size:11.5px;">
+                <div>${escHtml(d.entity_id || '')}</div>
+                <div style="font-size:10.5px; color:var(--text-muted);">${escHtml(d.incident_id || '')}</div>
+              </td>
+              <td data-label="Phân loại & Hồ sơ" style="font-size:12px;">
+                <div>${_sevBadgeHtml(d.severity)} ${escHtml(d.classification || '')}</div>
+                <div style="font-size:11px; color:var(--text-muted);">${escHtml(d.sensor_profile || '')} • ${escHtml(d.source_module || '')}</div>
+              </td>
+              <td data-label="Lý do & Phiên bản" style="font-size:12px; color:var(--text-secondary);">
+                <div>${escHtml(d.reason || '')}</div>
+                <div class="mono" style="font-size:10.5px; color:var(--text-muted);">v${escHtml(d.version || '--')} (${escHtml(d.commit_sha || '--')})</div>
+              </td>
+            </tr>`;
+          }).join('');
+        }
+      }
+
       // Recovery History Table
       const recBody = $('tbl-recovery-history');
       const recList = ov.recovery_history || [];
@@ -4470,6 +4577,43 @@
         showToast('Lỗi khôi phục giám sát: ' + e.message, 'err');
       }
     };
+
+    window.deleteMonitoringExclusion = async function(ruleId) {
+      try {
+        const res = await api(`/monitoring/exclusions/${encodeURIComponent(ruleId)}`, { method: 'DELETE' });
+        if (res.overview) renderMonitoringOverview(res.overview);
+        showToast('Đã xóa quy tắc loại trừ.', 'ok');
+      } catch (e) {
+        showToast('Lỗi xóa quy tắc loại trừ: ' + e.message, 'err');
+      }
+    };
+
+    if ($('btn-mon-add-excl')) {
+      $('btn-mon-add-excl').addEventListener('click', async function() {
+        const pattern = ($('mon-excl-pattern') && $('mon-excl-pattern').value || '').trim();
+        if (!pattern) { showToast('Vui lòng nhập mẫu glob (VD: *last_camera*).', 'warn'); return; }
+        this.disabled = true;
+        try {
+          const res = await api('/monitoring/exclusions', {
+            method: 'POST',
+            body: JSON.stringify({
+              pattern,
+              match_on: ($('mon-excl-match') && $('mon-excl-match').value) || 'both',
+              scope: ($('mon-excl-scope') && $('mon-excl-scope').value) || 'no_zalo',
+              reason: ($('mon-excl-reason') && $('mon-excl-reason').value || '').trim(),
+            }),
+          });
+          if (res.overview) renderMonitoringOverview(res.overview);
+          if ($('mon-excl-pattern')) $('mon-excl-pattern').value = '';
+          if ($('mon-excl-reason')) $('mon-excl-reason').value = '';
+          showToast(`Đã thêm quy tắc loại trừ: ${pattern}`, 'ok');
+        } catch (e) {
+          showToast('Lỗi thêm quy tắc loại trừ: ' + e.message, 'err');
+        } finally {
+          this.disabled = false;
+        }
+      });
+    }
 
     if ($('sel-mon-excl-cat')) {
       $('sel-mon-excl-cat').addEventListener('change', () => {

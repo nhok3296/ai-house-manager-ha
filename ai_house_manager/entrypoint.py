@@ -108,10 +108,19 @@ def main() -> None:
     _set_opt("API_SECRET_TOKEN", "api_secret_token", "")
     _set_opt("LOG_LEVEL", "log_level", "INFO")
 
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+        from house_manager.version import APP_VERSION, get_build_commit
+
+        ver_str, commit_str = APP_VERSION, get_build_commit()
+    except Exception:
+        ver_str, commit_str = "3.1.1", "unknown"
+
     print(
-        f"[entrypoint] Starting AI House Manager (mode={os.environ.get('ORCHESTRATOR_MODE')}, "
-        f"ha={os.environ.get('HA_URL')}, llm={os.environ.get('LLM_PROVIDER')}, "
-        f"fallback={os.environ.get('LLM_FALLBACK_PROVIDER') or 'none'}, tz={tz})",
+        f"[entrypoint] Starting AI House Manager v{ver_str} (commit={commit_str}, pid={os.getpid()}, "
+        f"mode={os.environ.get('ORCHESTRATOR_MODE')}, db={os.environ.get('DB_PATH')}, "
+        f"config_dir={os.environ.get('CONFIG_DIR')}, ha={os.environ.get('HA_URL')}, "
+        f"llm={os.environ.get('LLM_PROVIDER')}, fallback={os.environ.get('LLM_FALLBACK_PROVIDER') or 'none'}, tz={tz})",
         flush=True,
     )
 

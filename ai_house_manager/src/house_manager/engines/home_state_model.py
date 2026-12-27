@@ -6,6 +6,8 @@ import datetime
 import time
 from typing import Any
 
+from house_manager.engines.incident_manager import match_exclusion_pattern
+
 # Entities that legitimately stay in 'unknown' / stateless mode and must NOT be flagged offline.
 _STATELESS_OFFLINE_EXEMPT_DOMAINS: frozenset[str] = frozenset(
     {
@@ -76,6 +78,12 @@ _EVENT_SENSOR_NAME_TOKENS: tuple[str, ...] = (
     "last_seen",
     "last_boot",
     "last_restart",
+    "last_camera",
+    "object_classification",
+    "_classification",
+    "_detected",
+    "_active_count",
+    "_count",
     "fault",
     "error",
     "alarm_code",
@@ -89,6 +97,25 @@ _EVENT_SENSOR_NAME_TOKENS: tuple[str, ...] = (
     "linkquality",
     "ip_address",
     "uptime",
+)
+
+_LOAD_DEPENDENT_UNITS: frozenset[str] = frozenset(
+    {"w", "kw", "mw", "a", "ma", "v", "mv", "va", "var", "hz"}
+)
+
+_LOAD_DEPENDENT_SUFFIXES: tuple[str, ...] = (
+    "_power",
+    "_watt",
+    "_current",
+    "_voltage",
+    "_battery",
+    "_battery_level",
+    "_battery_voltage",
+    "_cong_suat",
+)
+
+_SECURITY_BINARY_DEVICE_CLASSES: frozenset[str] = frozenset(
+    {"door", "window", "lock", "opening", "tamper", "smoke", "gas", "moisture"}
 )
 
 _CONTINUOUS_ENERGY_KEYS: frozenset[str] = frozenset(
@@ -298,6 +325,15 @@ def _classify_sensor_profile(
         for k in _CONTINUOUS_ENERGY_KEYS
         if energy_key_map.get(k)
     }
+
+    # Check configurable exclusion patterns BEFORE environment/telemetry selection so excluded entities
+    # are never polled for stale telemetry or alerted on Zalo!
+    if "stale_threshold_min" not in ov:
+        fn_str = str(attrs.get("friendly_name") or eid)
+        matched_rule = match_exclusion_pattern(eid, fn_str, mcfg, is_core_entity=(eid_l in continuous_eids))
+        if matched_rule is not None:
+            return "event_driven", None, str(matched_rule.get("reason") or "Loại trừ theo cấu hình giám sát")
+
     if eid_l in continuous_eids:
         th = _thresh_for("periodic_telemetry", 15)
         return "periodic_telemetry", th, (None if th is not None else "Đã tắt ngưỡng stale cho telemetry định kỳ")
@@ -306,11 +342,18 @@ def _classify_sensor_profile(
         th = _thresh_for("environment", 120)
         return "environment", th, (None if th is not None else "Đã tắt ngưỡng stale cho nhóm môi trường")
 
-    # Electrical sensors NOT in core continuous energy_system keys (e.g. smart plugs, water heater power,
-    # washing machine power, appliance current/voltage) are load-dependent: they legitimately sit at 0W or constant!
-    if dc in _CONTINUOUS_TELEMETRY_DEVICE_CLASSES:
+    # Electrical / auxiliary battery sensors NOT in core continuous energy_system keys
+    # (e.g. smart plugs, appliance power/current, auxiliary battery voltages) are load-dependent:
+    # they legitimately sit at 0W or constant voltage and MUST NEVER trigger stale alerts!
+    unit_l = str(attrs.get("unit_of_measurement") or "").strip().lower()
+    if (
+        dc in _CONTINUOUS_TELEMETRY_DEVICE_CLASSES
+        or dc == "battery"
+        or unit_l in _LOAD_DEPENDENT_UNITS
+        or eid_l.endswith(_LOAD_DEPENDENT_SUFFIXES)
+    ):
         th = _thresh_for("load_dependent", None)
-        reason = None if th is not None else "Cảm biến phụ thuộc tải (chỉ đổi khi tải thay đổi — không báo stale khi đứng 0W/ổn định)"
+        reason = None if th is not None else "Cảm biến phụ thuộc tải / pin phụ (không báo stale khi giá trị đứng yên)"
         return "load_dependent", th, reason
 
     # Explicit user stale threshold on any other sensor still works
@@ -1192,24 +1235,92 @@ class HomeStateModel:
         }
         domain_sev_cfg = {str(k).lower(): str(v).lower() for k, v in (mcfg.get("domain_severity") or {}).items()}
 
-        # Configured security & core energy entity sets (derived dynamically from house_profile, zero hardcoding!)
+        # Configured security, camera, core energy & essential automation sets (derived dynamically from house_profile, ZERO hardcoding!)
         configured_security_eids: set[str] = set()
+        configured_camera_eids: set[str] = set()
+        configured_essential_eids: set[str] = set()
+
         main_lock_eid = str(doors_cfg.get("main_lock") or "").strip().lower()
         if main_lock_eid:
             configured_security_eids.add(main_lock_eid)
         for d_eid in exterior_doors_map.keys():
             configured_security_eids.add(d_eid.lower())
+        fridge_eid = str(doors_cfg.get("fridge_door") or "").strip().lower()
+        if fridge_eid:
+            configured_essential_eids.add(fridge_eid)
+
+        weather_cfg = house.get("weather_and_rain") or {}
+        for wk in ("weather_entity", "rain_sensor", "heavy_rain_sensor"):
+            wv = str(weather_cfg.get(wk) or "").strip().lower()
+            if wv:
+                configured_essential_eids.add(wv)
+
+        for rcfg in rooms_cfg.values():
+            if not isinstance(rcfg, dict):
+                continue
+            for c_eid in rcfg.get("cameras") or []:
+                if c_eid:
+                    configured_camera_eids.add(str(c_eid).strip().lower())
+            for p_eid in rcfg.get("presence_sensors") or []:
+                if p_eid:
+                    configured_essential_eids.add(str(p_eid).strip().lower())
+            for l_eid in rcfg.get("locks") or []:
+                if l_eid:
+                    configured_security_eids.add(str(l_eid).strip().lower())
+
         core_energy_eids: set[str] = {
             str(energy_keys.get(k) or "").strip().lower()
             for k in _CONTINUOUS_ENERGY_KEYS
             if energy_keys.get(k)
         }
+        inv_fault_eid = str(energy_keys.get("inverter_fault") or "").strip().lower()
+        if inv_fault_eid:
+            core_energy_eids.add(inv_fault_eid)
+        all_core_or_security_eids = core_energy_eids | configured_security_eids | configured_camera_eids
 
-        def _resolve_entity_severity(eid: str, domain: str, fault_kind: str) -> str:
+        def _is_security_door_binary(eid_l: str, domain: str, state_obj: dict[str, Any] | None) -> bool:
+            if domain != "binary_sensor":
+                return False
+            if eid_l in configured_security_eids:
+                return True
+            dc = str(((state_obj or {}).get("attributes") or {}).get("device_class") or "").strip().lower()
+            return dc in _SECURITY_BINARY_DEVICE_CLASSES
+
+        def _is_dedicated_camera_server_binary(eid_l: str, domain: str) -> bool:
+            """Only match a genuine binary camera-server health sensor — NEVER Frigate classification / last_camera sensors!"""
+            if domain != "binary_sensor" or "camera_server" not in eid_l:
+                return False
+            non_health = (
+                "occupancy",
+                "motion",
+                "person",
+                "car",
+                "motorcycle",
+                "dog",
+                "cat",
+                "classification",
+                "last_camera",
+                "detected",
+                "count",
+            )
+            return not any(tok in eid_l for tok in non_health)
+
+        def _resolve_entity_severity(
+            eid: str,
+            domain: str,
+            fault_kind: str,
+            state_obj: dict[str, Any] | None = None,
+            *,
+            pattern_excluded: bool = False,
+        ) -> str:
             ov = entity_overrides.get(eid.lower()) or {}
+            # `unknown` / `never_had_data` / `nonexistent` / `diagnostic` / `config` / `disabled`
+            # ALWAYS default to informational (dashboard only, NEVER Zalo spam!)
+            if fault_kind in ("unknown", "never_had_data", "nonexistent", "diagnostic", "config", "disabled"):
+                return "informational"
             if ov.get("severity") in ("critical", "warning", "informational"):
                 return str(ov["severity"])
-            if fault_kind in ("unknown", "never_had_data", "nonexistent"):
+            if pattern_excluded:
                 return "informational"
             if fault_kind == "stale_telemetry":
                 return "warning"
@@ -1217,15 +1328,20 @@ class HomeStateModel:
             eid_l = eid.lower()
             if (
                 domain in _SECURITY_DOMAINS
+                or domain == "camera"
+                or eid_l in configured_camera_eids
                 or eid_l in configured_security_eids
-                or ("camera_server" in eid_l and not any(k in eid_l for k in ("occupancy", "motion", "person", "car", "motorcycle", "dog", "cat")))
+                or _is_security_door_binary(eid_l, domain, state_obj)
+                or _is_dedicated_camera_server_binary(eid_l, domain)
                 or eid_l in core_energy_eids
             ):
                 return "critical"
+            if eid_l in configured_essential_eids:
+                return "warning"
             dom_sev = domain_sev_cfg.get(domain)
             if dom_sev in ("critical", "warning", "informational"):
                 return dom_sev
-            return "warning"
+            return "informational"
 
         # Pre-pass: compute per-integration health counts so we distinguish:
         #   (a) single `unknown` sensor inside a healthy integration -> informational (NEVER offline!)
@@ -1296,21 +1412,63 @@ class HomeStateModel:
                 )
                 continue
 
-            # 6a. `unknown` / `never_had_data` — NEVER defaulted to offline/disconnected!
+            # 6.0b Configurable exclusion patterns (e.g. Last Camera, Object Classification, auxiliary battery voltages, load power plugs)
+            disp_name = _display_name(eid)
+            has_explicit_override = bool(ov.get("severity") or ov.get("stale_threshold_min") is not None)
+            matched_excl = (
+                None
+                if has_explicit_override
+                else match_exclusion_pattern(
+                    eid,
+                    disp_name,
+                    mcfg,
+                    is_core_entity=(eid_l in all_core_or_security_eids),
+                )
+            )
+            if matched_excl is not None:
+                excl_scope = str(matched_excl.get("scope") or "no_zalo").lower()
+                attrs_ex = obj.get("attributes") or {}
+                dc_ex = str(attrs_ex.get("device_class") or "").strip().lower()
+                unit_ex = str(attrs_ex.get("unit_of_measurement") or "").strip().lower()
+                is_load_dep_excl = domain == "sensor" and (
+                    dc_ex in _CONTINUOUS_TELEMETRY_DEVICE_CLASSES
+                    or unit_ex in _LOAD_DEPENDENT_UNITS
+                    or eid_l.endswith(("_power", "_watt", "_current", "_cong_suat"))
+                )
+                excluded_monitoring.append(
+                    {
+                        "entity_id": eid,
+                        "name": disp_name,
+                        "category": "load_dependent" if is_load_dep_excl else "pattern_excluded",
+                        "pattern": matched_excl.get("pattern"),
+                        "reason": str(matched_excl.get("reason") or "Loại trừ theo cấu hình giám sát"),
+                    }
+                )
+                if excl_scope == "exclude_all":
+                    continue
+
+            # 6a. `unknown` / `never_had_data` — NEVER defaulted to offline/disconnected, NEVER sends Zalo!
             if st_val in ("unknown", ""):
                 lc_raw = obj.get("last_changed")
                 lu_raw = obj.get("last_updated")
                 has_ever_valid = eid in ever_valid
                 state_class = "unknown" if has_ever_valid else "never_had_data"
                 integ_healthy = gc["online"] > 0
-                sev = _resolve_entity_severity(eid, domain, state_class)
+                sev = _resolve_entity_severity(eid, domain, state_class, obj, pattern_excluded=(matched_excl is not None))
                 unknown_entities.append(
                     {
                         "entity_id": eid,
-                        "name": _display_name(eid),
+                        "name": disp_name,
                         "state": st_val or "unknown",
                         "state_class": state_class,
                         "severity": sev,
+                        "sensor_profile": "event_driven",
+                        "excluded_from_zalo": True,
+                        "exclusion_reason": (
+                            str(matched_excl.get("reason"))
+                            if matched_excl
+                            else "Trạng thái unknown/chưa có dữ liệu — chỉ hiển thị dashboard, không gửi Zalo"
+                        ),
                         "group_key": gk,
                         "group_label": glabel,
                         "integration_healthy": integ_healthy,
@@ -1334,13 +1492,31 @@ class HomeStateModel:
                 if offline_min >= float(eff_offline_thresh):
                     is_integ_outage = gc["unavailable"] >= 2 and not gk.startswith("entity:")
                     state_class = "integration_disconnected" if is_integ_outage else "unavailable"
-                    sev = _resolve_entity_severity(eid, domain, state_class)
+                    sev = _resolve_entity_severity(
+                        eid,
+                        domain,
+                        state_class,
+                        obj,
+                        pattern_excluded=(matched_excl is not None),
+                    )
+                    prof_offline = (
+                        "security"
+                        if (domain in _SECURITY_DOMAINS or domain == "camera" or eid_l in configured_security_eids or eid_l in configured_camera_eids or _is_security_door_binary(eid_l, domain, obj))
+                        else ("core_energy" if eid_l in core_energy_eids else (_classify_sensor_profile(eid, obj, energy_keys, mcfg)[0] or "general"))
+                    )
                     rec = {
                         "entity_id": eid,
-                        "name": _display_name(eid),
+                        "name": disp_name,
                         "state": st_val,
                         "state_class": state_class,
                         "severity": sev,
+                        "sensor_profile": prof_offline,
+                        "excluded_from_zalo": bool(matched_excl is not None or sev == "informational"),
+                        "exclusion_reason": (
+                            str(matched_excl.get("reason"))
+                            if matched_excl
+                            else ("Sensor không trọng yếu — chỉ hiển thị dashboard" if sev == "informational" else None)
+                        ),
                         "offline_minutes": int(round(offline_min)),
                         "critical": sev == "critical",
                         "group_key": gk,
@@ -1355,13 +1531,15 @@ class HomeStateModel:
                 continue
 
             # 6c. Telemetry profile & stale check — ONLY for periodic/environment/user-opted sensors!
+            if matched_excl is not None:
+                continue
             profile, thresh_min, excl_reason = _classify_sensor_profile(eid, obj, energy_keys, mcfg)
             if thresh_min is None:
                 if domain == "sensor" and excl_reason:
                     excluded_monitoring.append(
                         {
                             "entity_id": eid,
-                            "name": _display_name(eid),
+                            "name": disp_name,
                             "category": profile or "excluded",
                             "reason": excl_reason,
                         }
@@ -1402,16 +1580,18 @@ class HomeStateModel:
             newest_dt = max(ts_candidates)
             age_min = max(0.0, (now_utc - newest_dt).total_seconds() / 60.0)
             if age_min > float(thresh_min):
-                sev = _resolve_entity_severity(eid, domain, "stale_telemetry")
+                sev = _resolve_entity_severity(eid, domain, "stale_telemetry", obj, pattern_excluded=False)
+                explicit_stale_ov = "stale_threshold_min" in ov and ov["stale_threshold_min"] is not None
                 stale_entity_ids.add(eid)
                 stale_entities.append(
                     {
                         "entity_id": eid,
-                        "name": _display_name(eid),
+                        "name": disp_name,
                         "sensor_group": profile,
                         "sensor_profile": profile,
                         "state_class": "stale_telemetry",
                         "severity": sev,
+                        "explicit_stale_override": explicit_stale_ov,
                         "stale_minutes": int(round(age_min)),
                         "threshold_minutes": thresh_min,
                         "last_reported": effective_lr.get(eid),

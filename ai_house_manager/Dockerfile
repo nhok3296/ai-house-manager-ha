@@ -1,10 +1,13 @@
 FROM python:3.12-slim-bookworm
 
+ARG BUILD_COMMIT=v3.1.1
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONPATH=/app/src \
     HA_ADDON=1 \
+    APP_BUILD_COMMIT=${BUILD_COMMIT} \
     TZ=Asia/Ho_Chi_Minh
 
 RUN apt-get update \
@@ -25,7 +28,9 @@ COPY config /app/default_config
 COPY run.sh /app/run.sh
 COPY entrypoint.py /app/entrypoint.py
 
-RUN sed -i 's/\r$//' /app/run.sh && chmod +x /app/run.sh
+RUN printf '%s\n' "${BUILD_COMMIT}" > /app/.build_commit \
+    && sed -i 's/\r$//' /app/run.sh \
+    && chmod +x /app/run.sh
 
 EXPOSE 8765
 

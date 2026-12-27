@@ -16,6 +16,7 @@ from house_manager.engines.butler_utilities import ALL_UTILITY_KEYS
 from house_manager.engines.butler_voice import PREVIEW_SCENARIOS, VOICE_STYLES
 from house_manager.engines.notifier import CAMERA_LABELS, FRIENDLY_OVERRIDES
 from house_manager.engines.policy_engine import ProposedAction
+from house_manager.version import APP_VERSION, get_build_info
 from house_manager.gui.windows_startup import (
     get_autostart_command,
     is_autostart_enabled,
@@ -213,6 +214,12 @@ async def gui_meta(request: Request) -> dict[str, Any]:
     if isinstance(house_cfg.get("friendly_names"), dict):
         dyn_friendly.update({str(k): str(v) for k, v in house_cfg["friendly_names"].items()})
     return {
+        "version": APP_VERSION,
+        "build_info": get_build_info(
+            db_path=sup.config.db_file,
+            config_dir=sup.config.config_dir,
+            is_ha_addon=sup.config.is_ha_addon,
+        ),
         "ha_url": sup.config.env.ha_url,
         "is_ha_addon": sup.config.is_ha_addon,
         "house_name": str(house_cfg.get("name") or "Ngôi nhà thông minh"),
@@ -765,6 +772,15 @@ class MonitoringConfigUpdateRequest(BaseModel):
     domain_severity: dict[str, str] | None = None
 
 
+class MonitoringExclusionPatternRequest(BaseModel):
+    pattern: str
+    match_on: str = "both"
+    scope: str = "no_zalo"
+    reason: str = ""
+    enabled: bool = True
+    rule_id: str | None = None
+
+
 @router.get("/monitoring/overview")
 async def get_monitoring_overview(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
@@ -801,6 +817,30 @@ async def update_monitoring_config(body: MonitoringConfigUpdateRequest, request:
     sup = request.app.state.supervisor
     updates = body.model_dump(exclude_none=True)
     cfg = await sup.incident_manager.update_config(updates)
+    return {"config": cfg, "overview": await sup.get_monitoring_overview()}
+
+
+@router.post("/monitoring/exclusions")
+async def upsert_monitoring_exclusion(body: MonitoringExclusionPatternRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        cfg = await sup.incident_manager.upsert_exclusion_pattern(
+            pattern=body.pattern,
+            match_on=body.match_on,
+            scope=body.scope,
+            reason=body.reason,
+            enabled=body.enabled,
+            rule_id=body.rule_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"config": cfg, "overview": await sup.get_monitoring_overview()}
+
+
+@router.delete("/monitoring/exclusions/{rule_id:path}")
+async def delete_monitoring_exclusion(rule_id: str, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    cfg = await sup.incident_manager.delete_exclusion_pattern(rule_id)
     return {"config": cfg, "overview": await sup.get_monitoring_overview()}
 
 

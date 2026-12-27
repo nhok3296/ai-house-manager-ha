@@ -17,6 +17,22 @@ CAMERA_LABELS: dict[str, str] = {}
 
 FRIENDLY_OVERRIDES: dict[str, str] = {}
 
+# Monitoring scenarios MUST ONLY be dispatched via IncidentManager -> NotificationGateway (_via_gateway=True)
+_MONITORING_SCENARIO_PREFIXES: tuple[str, ...] = (
+    "incident_",
+    "proactive_critical_offline",
+    "proactive_device_offline",
+    "proactive_integration_offline",
+    "proactive_telemetry_stale",
+    "monitoring_",
+)
+
+
+def _is_monitoring_dispatch(scenario: str, topic_key: str | None) -> bool:
+    sc = str(scenario or "").strip().lower()
+    tk = str(topic_key or "").strip().lower()
+    return any(sc.startswith(p) for p in _MONITORING_SCENARIO_PREFIXES) or tk.startswith(("inc:", "inc_rec:"))
+
 
 class ZaloNotifier:
     """Sends polite, natural Vietnamese butler notifications via Home Assistant zalo_bot."""
@@ -99,8 +115,22 @@ class ZaloNotifier:
         now_dt: datetime.datetime | None = None,
         topic_key: str | None = None,
         dedup_sec: float | None = None,
+        _via_gateway: bool = False,
     ) -> bool:
-        """Send a natural butler message to Zalo through Home Assistant (with topic_key dedup & optional speaker mirror)."""
+        """Send a natural butler message to Zalo through Home Assistant (with topic_key dedup & optional speaker mirror).
+
+        Monitoring scenarios are strictly blocked unless invoked via NotificationGateway (`_via_gateway=True`).
+        """
+        if _is_monitoring_dispatch(scenario, topic_key) and not _via_gateway:
+            logger.error(
+                "BLOCKED direct monitoring Zalo bypass attempt (must go through IncidentManager -> NotificationGateway): "
+                "scenario=%s topic_key=%s title=%s",
+                scenario,
+                topic_key,
+                title,
+            )
+            return False
+
         if not self.enabled and not force:
             return False
 

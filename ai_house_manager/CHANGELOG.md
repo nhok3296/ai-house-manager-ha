@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.1.1 — Hotfix P0 (NotificationGateway duy nhất, Khóa Atomic, Loại trừ Mặc định quản trị trên UI & Build Provenance)
+- **Single `NotificationGateway` duy nhất cho toàn bộ cảnh báo monitoring** (`house_manager/engines/notification_gateway.py`):
+  - Xóa hoàn toàn đường fallback bypass Zalo khỏi `ProactiveEngine`; khóa chặn tầng cuối ngay trong `ZaloNotifier.send()` (từ chối mọi scenario monitoring nếu không đi qua `IncidentManager -> NotificationGateway`).
+  - Khóa chặn bổ sung ngăn LLM managers phát bypass thông báo về `unknown`/`unavailable`/`stale` trực tiếp sang Zalo.
+  - Rào chắn phòng vệ tầng cuối chặn `unknown`, `never_had_data`, `diagnostic`, `config`, `disabled`, `nonexistent`, `informational` và `load_dependent`/`event_driven` stale không bao giờ lọt ra Zalo.
+  - Ghi log cấu trúc đầy đủ (`entity_id`, `incident_id`, `classification`, `severity`, `sensor_profile`, `source_module`, `reason`, `version`, `commit_sha`) và lưu bảng SQLite `monitoring_notification_log`.
+- **Siết chặt phân loại & Quy tắc loại trừ mặc định quản trị được trên UI** (0 hardcode entity nhà cụ thể):
+  - Xóa lỗi so khớp chuỗi rộng `camera_server` từng đẩy Frigate `Person Last Camera` và `Object Classification` thành `critical`.
+  - Siết `domain_severity` mặc định (`config_schema_version: 2`, tự động migrate cho nhà nâng cấp từ `v3.0`/`v3.1.0`): chỉ camera an ninh, khóa/báo động, cửa an ninh, inverter/pin cốt lõi là `critical`; sensor thiết yếu của automation là `warning`; toàn bộ sensor phụ không trọng yếu mặc định `informational` (chỉ dashboard, 0 Zalo).
+  - Thêm bộ `excluded_patterns` mặc định (glob theo `entity_id`/`friendly_name`, quản trị trực tiếp trên Web UI & `/monitoring/exclusions`): tự động loại khỏi Zalo các nhóm `*last_camera*`, `*object_classification*`, `*_battery*`, `*_voltage*` ngoài inverter, `*_power`/`*_current` phụ thuộc tải.
+- **Chống spam tuyệt đối & Truy xuất phiên bản chạy thực tế**:
+  - Thêm khóa nguyên tử `asyncio.Lock` ở cả `ProactiveEngine.scan_and_act()` và `IncidentManager.reconcile()`, chỉ mục `UNIQUE` SQLite trên `fingerprint WHERE status = 'open'`, kế thừa fingerprint khi metadata nạp xong, và kiểm tra cooldown bền vững 6 giờ chống dao động (anti-flap).
+  - Bổ sung `house_manager/version.py` (`version`, `commit_sha`, `pid`, `db_path`) hiển thị tại startup log, `/health`, `/gui/meta`, `/monitoring/overview` và giao diện Web UI.
+
 ## 3.1.0 — Refactor Monitoring & Alert Management (Chống spam `unknown` & `stale`, Vòng đời Sự cố bền SQLite, Gộp theo Integration & Phục hồi)
 - **Phân loại trạng thái thiết bị chính xác (`HomeStateModel`) — triệt tiêu gốc rễ spam `unknown` & `stale`**:
   - Tách biệt rõ ràng: `healthy`, `unknown`, `never_had_data`, `unavailable`, `integration_disconnected`, `stale_telemetry`, `disabled`, `nonexistent`.
