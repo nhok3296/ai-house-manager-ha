@@ -1718,6 +1718,108 @@
           </div>
 
           <div class="cam-grid" id="cam-grid"></div>
+
+          <!-- MEMORY LIFECYCLE OBSERVABILITY (READ-ONLY) -->
+          <div id="view-memory_lifecycle" style="margin-top:16px;">
+            <div class="card">
+              <div class="card-head">
+                <span class="card-label">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+                  Giám sát Vòng đời Trí nhớ (Chỉ đọc)
+                </span>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <span class="badge badge-muted" id="ml-enabled-badge">Đang tải...</span>
+                  <button class="btn btn-sm" id="btn-ml-refresh" type="button">Làm mới</button>
+                </div>
+              </div>
+              <div id="ml-status-alert" style="display:none; margin-bottom:12px; padding:10px 12px; border-radius:10px; background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.35); color:#fca5a5; font-size:12.5px;"></div>
+              <div class="three-col-grid" style="gap:12px;">
+                <div class="card" style="margin:0; padding:14px;">
+                  <div style="font-size:12px; color:var(--text-muted); margin-bottom:8px; font-weight:600;">A. Trạng thái Runtime</div>
+                  <div style="display:grid; gap:6px; font-size:12.5px;" id="ml-runtime-box">
+                    <div style="color:var(--text-muted);">Đang tải trạng thái...</div>
+                  </div>
+                </div>
+                <div class="card" style="margin:0; padding:14px;">
+                  <div style="font-size:12px; color:var(--text-muted); margin-bottom:8px; font-weight:600;">B. Hàng đợi Ingest Hành vi</div>
+                  <div style="display:grid; gap:6px; font-size:12.5px;" id="ml-ingest-box">
+                    <div style="color:var(--text-muted);">Đang tải hàng đợi...</div>
+                  </div>
+                </div>
+                <div class="card" style="margin:0; padding:14px;">
+                  <div style="font-size:12px; color:var(--text-muted); margin-bottom:8px; font-weight:600;">C. Tổng quan Database</div>
+                  <div style="display:grid; gap:6px; font-size:12.5px;" id="ml-db-box">
+                    <div style="color:var(--text-muted);">Đang tải lịch sử DB...</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <span class="card-label">D. Lịch sử Chạy Vòng đời (Runs)</span>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <select id="ml-runs-filter" class="input" style="min-width:160px; padding:4px 8px; font-size:12px;">
+                    <option value="">Tất cả nguồn</option>
+                    <option value="lifecycle_rollup">lifecycle_rollup</option>
+                    <option value="lifecycle_seal">lifecycle_seal</option>
+                    <option value="lifecycle_consolidation">lifecycle_consolidation</option>
+                    <option value="lifecycle_purge">lifecycle_purge</option>
+                    <option value="lifecycle_daily">lifecycle_daily</option>
+                  </select>
+                  <span class="badge badge-muted" id="ml-runs-count">0 mục</span>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="audit-table">
+                  <thead>
+                    <tr><th>Thời gian</th><th>Trigger</th><th>Hoàn tất</th><th>Chỉ số</th><th>Tóm tắt đã kiểm duyệt</th></tr>
+                  </thead>
+                  <tbody id="tbl-ml-runs">
+                    <tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Đang tải...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-top:10px; font-size:12px; color:var(--text-muted);">
+                <span id="ml-runs-page-info">Trang 1</span>
+                <div style="display:flex; gap:6px;">
+                  <button class="btn btn-sm" id="btn-ml-runs-prev" type="button" disabled>Trước</button>
+                  <button class="btn btn-sm" id="btn-ml-runs-next" type="button" disabled>Sau</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <span class="card-label">E. Danh sách Tháng Rollup</span>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <select id="ml-months-filter" class="input" style="min-width:130px; padding:4px 8px; font-size:12px;">
+                    <option value="">Tất cả trạng thái</option>
+                    <option value="open">open</option>
+                    <option value="sealed">sealed</option>
+                  </select>
+                  <span class="badge badge-muted" id="ml-months-count">0 tháng</span>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="audit-table">
+                  <thead>
+                    <tr><th>Tháng</th><th>Trạng thái</th><th>Daily rows</th><th>Clean votes</th><th>Thời điểm Seal</th><th>Checksum</th></tr>
+                  </thead>
+                  <tbody id="tbl-ml-months">
+                    <tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Đang tải...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-top:10px; font-size:12px; color:var(--text-muted);">
+                <span id="ml-months-page-info">Trang 1</span>
+                <div style="display:flex; gap:6px;">
+                  <button class="btn btn-sm" id="btn-ml-months-prev" type="button" disabled>Trước</button>
+                  <button class="btn btn-sm" id="btn-ml-months-next" type="button" disabled>Sau</button>
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- VIEW 3B: BUTLER UTILITIES -->
@@ -2455,7 +2557,7 @@
         document.querySelectorAll('.view-panel').forEach(p => p.classList.toggle('active', p.id === 'view-' + v));
         $('topbar-title').textContent = VIEW_TITLES[v] || 'AI House Manager';
         if (v === 'settings') refreshLogs();
-        if (v === 'vision') { refreshCameraThumbs(); loadAIInsights(); }
+        if (v === 'vision') { refreshCameraThumbs(); loadAIInsights(); refreshMemoryLifecycle(true); }
         if (v === 'setup') loadSetupConfig();
       });
     });
@@ -4572,10 +4674,225 @@
       buildCameraCards();
       await pollAll(true);
       setInterval(() => pollAll(false), 5000);
+      setInterval(() => {
+        const panel = $('view-vision');
+        if (panel && panel.classList.contains('active') && !document.hidden) {
+          refreshMemoryLifecycle(false);
+        }
+      }, 30000);
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden) pollAll(true);
       });
     }
+
+    // Read-Only Memory Lifecycle Observability (Slice 2.4D-B)
+    const ML_STATE = {
+      runsOffset: 0,
+      runsLimit: 10,
+      runsFilter: '',
+      monthsOffset: 0,
+      monthsLimit: 12,
+      monthsFilter: '',
+      lastFetchMs: 0,
+    };
+
+    function _mlFmtTs(ep) {
+      if (ep === null || ep === undefined) return 'Chưa có';
+      try {
+        return new Date(Number(ep) * 1000).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
+      } catch {
+        return String(ep);
+      }
+    }
+
+    function _mlFmtSec(sec) {
+      if (sec === null || sec === undefined) return '--';
+      const n = Number(sec);
+      if (!Number.isFinite(n)) return '--';
+      if (n >= 3600 && n % 3600 === 0) return `${n / 3600} giờ`;
+      if (n >= 60 && n % 60 === 0) return `${n / 60} phút`;
+      return `${n} giây`;
+    }
+
+    function _mlTickLabel(st) {
+      const map = {
+        never_run: ['Chưa từng chạy', 'badge-muted'],
+        success: ['Thành công', 'badge-ok'],
+        partial_failed: ['Lỗi một phần', 'badge-warn'],
+        failed: ['Thất bại', 'badge-err'],
+        disabled: ['Đang tắt (Disabled)', 'badge-muted'],
+        startup_delay: ['Chờ khởi động', 'badge-muted'],
+        skipped_locked: ['Bỏ qua (đang khóa)', 'badge-warn'],
+        memory_unavailable: ['DB chưa sẵn sàng', 'badge-warn'],
+      };
+      return map[st] || [String(st || '--'), 'badge-muted'];
+    }
+
+    async function loadMemoryLifecycleStatus() {
+      const alertEl = $('ml-status-alert');
+      try {
+        const data = await api('/memory/lifecycle/status', { method: 'GET' });
+        if (alertEl) alertEl.style.display = 'none';
+        const rt = data.runtime || {};
+        const db = data.db_history || {};
+        const iq = rt.ingest_queue || {};
+
+        const enBadge = $('ml-enabled-badge');
+        if (enBadge) {
+          enBadge.className = 'badge ' + (rt.enabled ? 'badge-ok' : 'badge-muted');
+          enBadge.textContent = rt.enabled ? 'Đang bật (Enabled)' : 'Đang tắt (Disabled)';
+        }
+
+        const [tickText, tickCls] = _mlTickLabel(rt.last_tick_status);
+        const errsHtml = (rt.last_tick_errors || []).length
+          ? `<div style="margin-top:4px; color:#fca5a5;">Lỗi gần nhất: ${rt.last_tick_errors.map(e => esc(e)).join('; ')}</div>`
+          : '';
+        $('ml-runtime-box').innerHTML = `
+          <div>Cấu hình: <b>${rt.enabled ? 'Đang bật' : 'Đang tắt (Disabled)'}</b></div>
+          <div>Tiến trình: <b>${rt.task_running ? 'Đang chạy' : 'Nhàn rỗi'}</b>${rt.lock_held ? ' (đang giữ khóa)' : ''}</div>
+          <div>Trạng thái tick cuối: <span class="badge ${tickCls}">${esc(tickText)}</span></div>
+          <div>Lần tick cuối: <b>${esc(_mlFmtTs(rt.last_tick_at))}</b></div>
+          <div>Thành công cuối: <b>${esc(_mlFmtTs(rt.last_success_at))}</b></div>
+          <div>Chu kỳ: trễ khởi động <b>${esc(_mlFmtSec(rt.startup_delay_sec))}</b> · rollup <b>${esc(_mlFmtSec(rt.rollup_interval_sec))}</b> · daily <b>${esc(_mlFmtSec(rt.daily_interval_sec))}</b></div>
+          ${errsHtml}
+        `;
+
+        $('ml-ingest-box').innerHTML = `
+          <div>Hàng đợi: <b>${Number(iq.qsize || 0)} / ${Number(iq.maxsize || 0)}</b></div>
+          <div>Worker: <b>${iq.worker_running ? 'Đang chạy' : 'Đã dừng'}</b></div>
+          <div>Sự kiện bị rơi (dropped): <b>${Number(iq.dropped_count || 0)}</b></div>
+        `;
+
+        const lr = db.last_runs || {};
+        const ms = db.months || {};
+        const lrHtml = Object.keys(lr).map(k => `<div>• ${esc(k)}: <b>${esc(_mlFmtTs(lr[k]))}</b></div>`).join('');
+        $('ml-db-box').innerHTML = `
+          <div>Tháng rollup: <b>${Number(ms.open || 0)} open</b> / <b>${Number(ms.sealed || 0)} sealed</b></div>
+          <div>Cách ly (quarantine): <b>${Number(db.quarantine_count || 0)}</b></div>
+          <div>Xung đột đang mở: <b>${Number(db.open_conflicts || 0)}</b></div>
+          <div style="margin-top:4px; color:var(--text-muted);">Mốc hoàn tất DB:</div>
+          ${lrHtml || '<div style="color:var(--text-muted);">Chưa có dữ liệu</div>'}
+        `;
+      } catch (e) {
+        if (alertEl) {
+          alertEl.style.display = 'block';
+          alertEl.textContent = 'Không tải được trạng thái vòng đời trí nhớ: ' + (e.message || e);
+        }
+      }
+    }
+
+    async function loadMemoryLifecycleRuns() {
+      const tbody = $('tbl-ml-runs');
+      if (tbody) tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Đang tải...</td></tr>';
+      try {
+        const qs = new URLSearchParams({
+          limit: String(ML_STATE.runsLimit),
+          offset: String(ML_STATE.runsOffset),
+        });
+        if (ML_STATE.runsFilter) qs.set('trigger_source', ML_STATE.runsFilter);
+        const res = await api('/memory/lifecycle/runs?' + qs.toString(), { method: 'GET' });
+        const items = res.items || [];
+        $('ml-runs-count').textContent = `${Number(res.total || 0)} mục`;
+        $('ml-runs-page-info').textContent = `Trang ${Math.floor(ML_STATE.runsOffset / ML_STATE.runsLimit) + 1} (tổng ${Number(res.total || 0)})`;
+        $('btn-ml-runs-prev').disabled = ML_STATE.runsOffset <= 0;
+        $('btn-ml-runs-next').disabled = !res.has_more;
+
+        if (!items.length) {
+          tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Chưa có lịch sử chạy nào.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = items.map(it => {
+          const summ = it.summary ? JSON.stringify(it.summary) : '{}';
+          const metrics = `rollup:${it.months_recomputed} seal:${it.months_sealed} conflict:${it.conflicts_detected} drift:${it.drift_candidates}`;
+          return `<tr>
+            <td>${esc(_mlFmtTs(it.started_at))}</td>
+            <td><code>${esc(it.trigger_source)}</code></td>
+            <td>${it.finished_at ? esc(_mlFmtTs(it.finished_at)) : '<span class="badge badge-warn">Chưa xong</span>'}</td>
+            <td>${esc(metrics)}</td>
+            <td style="word-break:break-word;">${esc(summ)}</td>
+          </tr>`;
+        }).join('');
+      } catch (e) {
+        if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:#fca5a5;">Lỗi tải lịch sử chạy: ${esc(e.message || e)}</td></tr>`;
+      }
+    }
+
+    async function loadMemoryLifecycleMonths() {
+      const tbody = $('tbl-ml-months');
+      if (tbody) tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Đang tải...</td></tr>';
+      try {
+        const qs = new URLSearchParams({
+          limit: String(ML_STATE.monthsLimit),
+          offset: String(ML_STATE.monthsOffset),
+        });
+        if (ML_STATE.monthsFilter) qs.set('status', ML_STATE.monthsFilter);
+        const res = await api('/memory/lifecycle/months?' + qs.toString(), { method: 'GET' });
+        const items = res.items || [];
+        $('ml-months-count').textContent = `${Number(res.total || 0)} tháng`;
+        $('ml-months-page-info').textContent = `Trang ${Math.floor(ML_STATE.monthsOffset / ML_STATE.monthsLimit) + 1} (tổng ${Number(res.total || 0)})`;
+        $('btn-ml-months-prev').disabled = ML_STATE.monthsOffset <= 0;
+        $('btn-ml-months-next').disabled = !res.has_more;
+
+        if (!items.length) {
+          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Chưa có dữ liệu tháng rollup.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = items.map(it => {
+          const stBadge = it.status === 'sealed'
+            ? '<span class="badge badge-ok">sealed</span>'
+            : '<span class="badge badge-muted">open</span>';
+          return `<tr>
+            <td><b>${esc(it.year_month)}</b></td>
+            <td>${stBadge}</td>
+            <td>${Number(it.source_daily_row_count || 0)}</td>
+            <td>${Number(it.total_clean_votes_verified || 0)}</td>
+            <td>${esc(_mlFmtTs(it.sealed_at))}</td>
+            <td>${it.has_checksum ? 'Có' : 'Chưa có'}</td>
+          </tr>`;
+        }).join('');
+      } catch (e) {
+        if (tbody) tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:#fca5a5;">Lỗi tải danh sách tháng: ${esc(e.message || e)}</td></tr>`;
+      }
+    }
+
+    async function refreshMemoryLifecycle(force = false) {
+      const nowMs = Date.now();
+      if (!force && (nowMs - ML_STATE.lastFetchMs) < 30000) return;
+      ML_STATE.lastFetchMs = nowMs;
+      await Promise.all([
+        loadMemoryLifecycleStatus(),
+        loadMemoryLifecycleRuns(),
+        loadMemoryLifecycleMonths(),
+      ]);
+    }
+
+    $('btn-ml-refresh')?.addEventListener('click', () => refreshMemoryLifecycle(true));
+    $('ml-runs-filter')?.addEventListener('change', (e) => {
+      ML_STATE.runsFilter = e.target.value || '';
+      ML_STATE.runsOffset = 0;
+      loadMemoryLifecycleRuns();
+    });
+    $('btn-ml-runs-prev')?.addEventListener('click', () => {
+      ML_STATE.runsOffset = Math.max(0, ML_STATE.runsOffset - ML_STATE.runsLimit);
+      loadMemoryLifecycleRuns();
+    });
+    $('btn-ml-runs-next')?.addEventListener('click', () => {
+      ML_STATE.runsOffset += ML_STATE.runsLimit;
+      loadMemoryLifecycleRuns();
+    });
+    $('ml-months-filter')?.addEventListener('change', (e) => {
+      ML_STATE.monthsFilter = e.target.value || '';
+      ML_STATE.monthsOffset = 0;
+      loadMemoryLifecycleMonths();
+    });
+    $('btn-ml-months-prev')?.addEventListener('click', () => {
+      ML_STATE.monthsOffset = Math.max(0, ML_STATE.monthsOffset - ML_STATE.monthsLimit);
+      loadMemoryLifecycleMonths();
+    });
+    $('btn-ml-months-next')?.addEventListener('click', () => {
+      ML_STATE.monthsOffset += ML_STATE.monthsLimit;
+      loadMemoryLifecycleMonths();
+    });
 
     init();
   </script>
