@@ -1178,6 +1178,14 @@ class CausalOverrideAnalyzer:
             "evidence_item": dict(override_result.evidence_digest),
             "logical_day": logical_day,
             "now_ts": now,
+            "confirmation_source": "causal_evidence" if meets_threshold else None,
+            "confirmed_by": "causal_override_analyzer" if meets_threshold else None,
+            "confirmation_reason": (
+                f"Đạt ngưỡng bằng chứng nhân quả ({projected_count} lần CONFIRMED_OPPOSITION qua {projected_days} ngày logic)"
+                if meets_threshold
+                else None
+            ),
+            "evidence_threshold_met": meets_threshold,
         }
         if max_active_lessons is not None:
             upsert_kwargs["max_active_lessons"] = int(max_active_lessons)
@@ -1187,6 +1195,8 @@ class CausalOverrideAnalyzer:
             "recorded": bool(res.get("ok")),
             "promoted": bool(res.get("ok")) and res.get("status") == "confirmed",
             "status": res.get("status"),
+            "confirmation_source": res.get("confirmation_source"),
+            "evidence_threshold_met": res.get("evidence_threshold_met"),
             "lesson_id": res.get("lesson_id"),
             "lesson_key": lesson_key,
             "evidence_count": projected_count,

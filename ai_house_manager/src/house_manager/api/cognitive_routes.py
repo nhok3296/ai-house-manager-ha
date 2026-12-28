@@ -34,7 +34,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from house_manager.engines.cognitive_storage import VALID_LESSON_STATUSES
+from house_manager.engines.cognitive_storage import (
+    VALID_CONFIRMATION_SOURCES,
+    VALID_LESSON_STATUSES,
+)
 from house_manager.engines.context_model import (
     ALLOWED_USER_API_ASSERTION_KINDS,
     DataQualityEvaluator,
@@ -353,6 +356,14 @@ class CognitiveContextAssertionRequest(BaseModel):
                 f"kind '{k}' không nằm trong danh sách được phép: {sorted(ALLOWED_USER_API_ASSERTION_KINDS)}"
             )
         return k
+
+
+class LessonConfirmRequest(BaseModel):
+    """Manual owner confirmation payload; `extra='forbid'` blocks client-spoofed provenance fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="", max_length=300)
 
 
 class LessonDeactivateRequest(BaseModel):
@@ -714,13 +725,14 @@ async def cognitive_explain_evaluation(
 async def cognitive_list_lessons(
     request: Request,
     status: str | None = None,
+    confirmation_source: str | None = None,
     domain: str | None = None,
     entity_id: str | None = None,
     limit: int = 50,
     offset: int = 0,
     principal: AuthPrincipal = Depends(_require_scope(SCOPE_READ)),
 ) -> dict[str, Any]:
-    """List reusable lessons distinguishing candidate, confirmed, stale_review, deactivated, superseded, archived."""
+    """List reusable lessons distinguishing status & confirmation_source."""
     _ = principal
     if limit < 1 or limit > 100 or offset < 0:
         raise HTTPException(status_code=400, detail="limit phải trong khoảng 1..100 và offset >= 0.")
@@ -729,20 +741,29 @@ async def cognitive_list_lessons(
             status_code=400,
             detail=f"status '{status}' không hợp lệ. Hợp lệ: {sorted(VALID_LESSON_STATUSES)}",
         )
+    allowed_cs_filters = set(VALID_CONFIRMATION_SOURCES) | {"null", "unknown"}
+    if confirmation_source is not None and confirmation_source.strip().lower() not in allowed_cs_filters:
+        raise HTTPException(
+            status_code=400,
+            detail=f"confirmation_source '{confirmation_source}' không hợp lệ. Hợp lệ: {sorted(allowed_cs_filters)}",
+        )
     mem = request.app.state.supervisor.memory_engine
     items, total = await mem.list_reusable_lessons(
         status=status,
+        confirmation_source=confirmation_source,
         domain=domain,
         entity_id=entity_id,
         limit=limit,
         offset=offset,
     )
     by_status = await mem.get_lesson_status_counts()
+    by_confirmation_source = await mem.get_lesson_confirmation_source_counts()
     return redact_sensitive_payload(
         {
             "items": items,
             "total": total,
             "by_status": by_status,
+            "by_confirmation_source": by_confirmation_source,
             "limit": limit,
             "offset": offset,
             "has_more": (offset + len(items)) < total,
@@ -772,9 +793,14 @@ async def cognitive_export_lessons(
 async def cognitive_confirm_lesson(
     lesson_id: str,
     request: Request,
+    body: LessonConfirmRequest | None = None,
     principal: AuthPrincipal = Depends(_require_scope(SCOPE_LESSONS_ADMIN)),
 ) -> dict[str, Any]:
-    """Confirm a `candidate` or `stale_review` reusable lesson (requires lessons_admin scope)."""
+    """Confirm a `candidate`, `stale_review`, or `confirmed` lesson with server-stamped provenance.
+
+    NEVER executes any Home Assistant action, NEVER mutates policies/automation, and blocks
+    client-spoofed provenance fields via `LessonConfirmRequest(extra='forbid')`.
+    """
     mem = request.app.state.supervisor.memory_engine
     existing = await mem.get_reusable_lesson(lesson_id)
     if existing is None:
@@ -785,10 +811,21 @@ async def cognitive_confirm_lesson(
             status_code=409,
             detail=f"Không thể xác nhận bài học đang ở trạng thái '{cur_status}'.",
         )
-    ok = await mem.confirm_reusable_lesson(lesson_id)
+    reason_val = body.reason if body is not None else ""
+    ok = await mem.confirm_reusable_lesson(
+        lesson_id,
+        confirmed_by=principal.principal_id,
+        reason=reason_val,
+    )
     updated = await mem.get_reusable_lesson(lesson_id)
     return redact_sensitive_payload(
-        {"ok": bool(ok), "confirmed_by": principal.principal_id, "lesson": updated}
+        {
+            "ok": bool(ok),
+            "confirmed_by": principal.principal_id,
+            "confirmation_source": updated.get("confirmation_source") if updated else None,
+            "evidence_threshold_met": updated.get("evidence_threshold_met") if updated else None,
+            "lesson": updated,
+        }
     )
 
 

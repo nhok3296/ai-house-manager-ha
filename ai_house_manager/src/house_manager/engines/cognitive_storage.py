@@ -55,6 +55,16 @@ VALID_ATTEMPT_KINDS: frozenset[str] = frozenset({"direct_execute", "approved_exe
 VALID_LESSON_STATUSES: frozenset[str] = frozenset(
     {"candidate", "confirmed", "stale_review", "deactivated", "superseded", "archived"}
 )
+CONFIRMATION_SOURCE_CAUSAL: str = "causal_evidence"
+CONFIRMATION_SOURCE_MANUAL: str = "manual_owner_api"
+CONFIRMATION_SOURCE_BOTH: str = "manual_owner_and_causal_evidence"
+VALID_CONFIRMATION_SOURCES: frozenset[str] = frozenset(
+    {
+        CONFIRMATION_SOURCE_CAUSAL,
+        CONFIRMATION_SOURCE_MANUAL,
+        CONFIRMATION_SOURCE_BOTH,
+    }
+)
 # Terminal evaluation verdicts that MUST NOT be overwritten by crash recovery
 _PROTECTED_TERMINAL_VERDICTS: frozenset[str] = frozenset(
     {"success", "blocked_safe", "overridden_by_user", "advisory", "needs_clarification"}
@@ -213,7 +223,12 @@ class CognitiveStorageMixin:
                 updated_at REAL NOT NULL,
                 expires_at REAL,
                 deactivated_reason TEXT,
-                superseded_by TEXT
+                superseded_by TEXT,
+                confirmation_source TEXT,
+                confirmed_by TEXT,
+                manual_confirmed_at REAL,
+                confirmation_reason TEXT,
+                evidence_threshold_met INTEGER
             );
 
             -- Phase 1.3 Table 5: storage_retention_events (honest pruning audit trail)
@@ -318,6 +333,16 @@ class CognitiveStorageMixin:
             ),
             ("action_results", (("trace_id", "TEXT"), ("action_id", "TEXT"), ("attempt_id", "TEXT"))),
             ("rollback_snapshots", (("trace_id", "TEXT"), ("action_id", "TEXT"), ("attempt_id", "TEXT"))),
+            (
+                "reusable_lessons",
+                (
+                    ("confirmation_source", "TEXT"),
+                    ("confirmed_by", "TEXT"),
+                    ("manual_confirmed_at", "REAL"),
+                    ("confirmation_reason", "TEXT"),
+                    ("evidence_threshold_met", "INTEGER"),
+                ),
+            ),
         ):
             async with self._conn.execute(f"PRAGMA table_info({tbl_name})") as cur:
                 existing_cols = {row["name"] for row in await cur.fetchall()}
@@ -339,6 +364,7 @@ class CognitiveStorageMixin:
             CREATE INDEX IF NOT EXISTS idx_attempts_ha_ctx ON execution_attempts(ha_context_id);
             CREATE INDEX IF NOT EXISTS idx_lessons_status_domain ON reusable_lessons(status, domain);
             CREATE INDEX IF NOT EXISTS idx_lessons_entity ON reusable_lessons(entity_id);
+            CREATE INDEX IF NOT EXISTS idx_lessons_conf_source ON reusable_lessons(confirmation_source);
             CREATE INDEX IF NOT EXISTS idx_retention_events_tbl_ts ON storage_retention_events(table_name, ts);
             """
         )
@@ -1411,27 +1437,34 @@ class CognitiveStorageMixin:
         logical_day: str | None = None,
         now_ts: float | None = None,
         max_active_lessons: int = MAX_ACTIVE_LESSONS,
+        confirmation_source: str | None = None,
+        confirmed_by: str | None = None,
+        manual_confirmed_at: float | None = None,
+        confirmation_reason: str | None = None,
+        evidence_threshold_met: bool | int | None = None,
     ) -> dict[str, Any]:
-        """Insert or merge a reusable lesson strictly enforcing the V3.1.2 5-step capacity rule.
+        """Insert or merge a reusable lesson strictly enforcing the V3.1.2 5-step capacity rule
+        AND Phase 1.6 hardening provenance protection.
 
-        Rule when active lessons reach `max_active_lessons` (200):
-        1. Merge if `lesson_key` already exists.
-        2. Delete expired `candidate` (>45d) & expired `deactivated`/`superseded` (>30d).
-        3. Archive oldest/lowest-confidence `stale_review`.
-        4. If STILL full because remaining slots are `confirmed`: preserve 100% of `confirmed`
-           lessons, REFUSE creating the new candidate, and return `capacity_warning=True`.
-        5. Confirmed lessons are only replaced on strong contradiction (`contradiction_count >= 2`)
-           or explicit user confirmation (`supersede_reusable_lesson` / `deactivate_reusable_lesson`).
+        Provenance preservation rules on merge:
+        - NEVER overwrites `confirmed_by`, `manual_confirmed_at`, or `confirmation_reason` of a
+          manually confirmed lesson when new causal evidence arrives.
+        - Upgrades `manual_owner_api` -> `manual_owner_and_causal_evidence` ONLY when the causal
+          threshold (`evidence_threshold_met=True`) is genuinely met.
+        - NEVER fabricates confirmation provenance for legacy confirmed rows (`confirmation_source=NULL`).
         """
         clean_key = str(lesson_key or "").strip()
         if not clean_key:
             raise ValueError("lesson_key không được để trống")
         if status not in VALID_LESSON_STATUSES:
             raise ValueError(f"lesson status không hợp lệ: {status!r}")
+        if confirmation_source is not None and confirmation_source not in VALID_CONFIRMATION_SOURCES:
+            raise ValueError(f"confirmation_source không hợp lệ: {confirmation_source!r}")
 
         now = float(now_ts) if now_ts is not None else time.time()
         day_str = logical_day or datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
         eff_conf = max(0.0, min(1.0, float(confidence)))
+        in_thresh = _bool_or_none_to_int(evidence_threshold_met)
 
         async with self._write_lock:
             if self._conn is None:
@@ -1487,6 +1520,45 @@ class CognitiveStorageMixin:
                 new_expires = None if new_status == "confirmed" else (now + CANDIDATE_LESSON_EXPIRY_DAYS * 86400.0)
                 new_conf = max(float(ex.get("confidence") or 0.5), eff_conf)
 
+                # Phase 1.6 Hardening: Two-way confirmation provenance preservation
+                ex_src = ex.get("confirmation_source")
+                ex_by = ex.get("confirmed_by")
+                ex_man_at = ex.get("manual_confirmed_at")
+                ex_reason = ex.get("confirmation_reason")
+                ex_thresh = ex.get("evidence_threshold_met")
+
+                had_manual = (
+                    ex_src in (CONFIRMATION_SOURCE_MANUAL, CONFIRMATION_SOURCE_BOTH)
+                    or ex_man_at is not None
+                )
+                causal_met_now = (in_thresh == 1) or (confirmation_source == CONFIRMATION_SOURCE_CAUSAL)
+
+                if ex_thresh == 1 or causal_met_now:
+                    new_thresh: int | None = 1
+                elif in_thresh is not None:
+                    new_thresh = in_thresh
+                else:
+                    new_thresh = ex_thresh
+
+                if had_manual:
+                    # Direction A: Manual first -> upgrade to BOTH ONLY when causal threshold truly met!
+                    new_src = CONFIRMATION_SOURCE_BOTH if new_thresh == 1 else CONFIRMATION_SOURCE_MANUAL
+                    # STRICTLY preserve manual confirmation audit fields!
+                    new_by = ex_by
+                    new_man_at = ex_man_at
+                    new_reason = ex_reason
+                elif causal_met_now and new_status == "confirmed":
+                    new_src = CONFIRMATION_SOURCE_CAUSAL
+                    new_by = ex_by or confirmed_by
+                    new_man_at = ex_man_at
+                    new_reason = ex_reason or confirmation_reason
+                else:
+                    # Preserve legacy NULL provenance (NEVER fabricate causal_evidence!)
+                    new_src = ex_src if ex_src is not None else confirmation_source
+                    new_by = ex_by if ex_by is not None else confirmed_by
+                    new_man_at = ex_man_at if ex_man_at is not None else manual_confirmed_at
+                    new_reason = ex_reason if ex_reason is not None else confirmation_reason
+
                 await self._conn.execute(
                     """
                     UPDATE reusable_lessons
@@ -1500,7 +1572,12 @@ class CognitiveStorageMixin:
                         historical_rollup_json = ?,
                         last_confirmed_at = ?,
                         updated_at = ?,
-                        expires_at = ?
+                        expires_at = ?,
+                        confirmation_source = ?,
+                        confirmed_by = ?,
+                        manual_confirmed_at = ?,
+                        confirmation_reason = ?,
+                        evidence_threshold_met = ?
                     WHERE lesson_id = ?
                     """,
                     (
@@ -1515,6 +1592,11 @@ class CognitiveStorageMixin:
                         now,
                         now,
                         new_expires,
+                        new_src,
+                        new_by,
+                        new_man_at,
+                        new_reason,
+                        new_thresh,
                         ex["lesson_id"],
                     ),
                 )
@@ -1525,6 +1607,8 @@ class CognitiveStorageMixin:
                     "merged": True,
                     "lesson_id": ex["lesson_id"],
                     "status": new_status,
+                    "confirmation_source": new_src,
+                    "evidence_threshold_met": new_thresh,
                     "capacity_warning": False,
                 }
 
@@ -1606,8 +1690,9 @@ class CognitiveStorageMixin:
                     lesson_text, status, confidence, evidence_count, contradiction_count,
                     total_distinct_days, distinct_days_json, evidence_digest_json, historical_rollup_json,
                     created_at, last_confirmed_at, last_used_at, updated_at, expires_at,
-                    deactivated_reason, superseded_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 1, ?, ?, '{}', ?, ?, NULL, ?, ?, NULL, NULL)
+                    deactivated_reason, superseded_by,
+                    confirmation_source, confirmed_by, manual_confirmed_at, confirmation_reason, evidence_threshold_met
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 1, ?, ?, '{}', ?, ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)
                 """,
                 (
                     lesson_id,
@@ -1625,6 +1710,11 @@ class CognitiveStorageMixin:
                     now,
                     now,
                     expires_at,
+                    confirmation_source,
+                    confirmed_by,
+                    manual_confirmed_at,
+                    confirmation_reason,
+                    in_thresh,
                 ),
             )
             await self._conn.commit()
@@ -1634,6 +1724,8 @@ class CognitiveStorageMixin:
                 "merged": False,
                 "lesson_id": lesson_id,
                 "status": status,
+                "confirmation_source": confirmation_source,
+                "evidence_threshold_met": in_thresh,
                 "capacity_warning": False,
             }
 
@@ -1676,12 +1768,60 @@ class CognitiveStorageMixin:
             rows = await cur.fetchall()
         return [self._decode_lesson_row(dict(r)) for r in rows]
 
-    async def confirm_reusable_lesson(self, lesson_id: str, *, now_ts: float | None = None) -> bool:
+    async def confirm_reusable_lesson(
+        self,
+        lesson_id: str,
+        *,
+        confirmed_by: str | None = None,
+        reason: str | None = None,
+        now_ts: float | None = None,
+    ) -> bool:
+        """Manually confirm a `candidate`, `stale_review`, or already-`confirmed` lesson by the homeowner.
+
+        Two-way provenance guarantees:
+        - Direction B (Causal first -> Manual later): if `confirmation_source` is already
+          `causal_evidence` / `manual_owner_and_causal_evidence` OR `evidence_threshold_met == 1`,
+          immediately sets `confirmation_source = 'manual_owner_and_causal_evidence'` & keeps `evidence_threshold_met = 1`.
+        - Manual before threshold (or legacy NULL): sets `confirmation_source = 'manual_owner_api'`;
+          keeps `evidence_threshold_met` as `0` (or preserves legacy `NULL` if previously `NULL` on confirmed? No:
+          if candidate before threshold -> `0`; if legacy confirmed with `NULL` -> preserves `NULL` so we never
+          fabricate threshold state, while recording manual confirmation provenance!).
+        - Always stamps `confirmed_by`, `manual_confirmed_at`, and `confirmation_reason`.
+        - Rejects `deactivated`, `superseded`, and `archived` lessons.
+        """
         now = float(now_ts) if now_ts is not None else time.time()
         async with self._write_lock:
             if self._conn is None:
                 return False
-            cur = await self._conn.execute(
+            async with self._conn.execute(
+                "SELECT * FROM reusable_lessons WHERE lesson_id = ?", (lesson_id,)
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return False
+            ex = dict(row)
+            cur_status = str(ex.get("status") or "")
+            if cur_status not in ("candidate", "stale_review", "confirmed"):
+                return False
+
+            ex_src = ex.get("confirmation_source")
+            ex_thresh = ex.get("evidence_threshold_met")
+            already_causal = (
+                ex_src in (CONFIRMATION_SOURCE_CAUSAL, CONFIRMATION_SOURCE_BOTH)
+                or ex_thresh == 1
+            )
+            if already_causal:
+                new_src = CONFIRMATION_SOURCE_BOTH
+                new_thresh: int | None = 1
+            else:
+                new_src = CONFIRMATION_SOURCE_MANUAL
+                new_thresh = ex_thresh if ex_thresh is not None else (0 if cur_status != "confirmed" else None)
+
+            eff_by = str(confirmed_by or "").strip() or str(ex.get("confirmed_by") or "owner")
+            clean_reason = str(reason).strip() if reason is not None else ""
+            eff_reason = clean_reason or str(ex.get("confirmation_reason") or "Chủ nhà xác nhận thủ công qua API")
+
+            cur_u = await self._conn.execute(
                 """
                 UPDATE reusable_lessons
                 SET status = 'confirmed',
@@ -1689,13 +1829,27 @@ class CognitiveStorageMixin:
                     last_confirmed_at = ?,
                     updated_at = ?,
                     expires_at = NULL,
-                    deactivated_reason = NULL
+                    deactivated_reason = NULL,
+                    confirmation_source = ?,
+                    confirmed_by = ?,
+                    manual_confirmed_at = ?,
+                    confirmation_reason = ?,
+                    evidence_threshold_met = ?
                 WHERE lesson_id = ? AND status IN ('candidate', 'stale_review', 'confirmed')
                 """,
-                (now, now, lesson_id),
+                (
+                    now,
+                    now,
+                    new_src,
+                    eff_by,
+                    now,
+                    eff_reason,
+                    new_thresh,
+                    lesson_id,
+                ),
             )
             await self._conn.commit()
-            return (cur.rowcount or 0) == 1
+            return (cur_u.rowcount or 0) == 1
 
     async def deactivate_reusable_lesson(
         self,
@@ -1811,12 +1965,13 @@ class CognitiveStorageMixin:
         self,
         *,
         status: str | None = None,
+        confirmation_source: str | None = None,
         domain: str | None = None,
         entity_id: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Paginated reusable lessons listing distinguishing candidate/confirmed/stale_review/deactivated/superseded/archived."""
+        """Paginated reusable lessons listing distinguishing status & confirmation_source."""
         if self._conn is None:
             return [], 0
         clauses: list[str] = []
@@ -1824,6 +1979,13 @@ class CognitiveStorageMixin:
         if status:
             clauses.append("status = ?")
             params.append(status)
+        if confirmation_source is not None:
+            cs_clean = confirmation_source.strip().lower()
+            if cs_clean in ("null", "unknown", "none"):
+                clauses.append("confirmation_source IS NULL")
+            else:
+                clauses.append("confirmation_source = ?")
+                params.append(cs_clean)
         if domain:
             clauses.append("domain = ?")
             params.append(domain)
@@ -1854,6 +2016,24 @@ class CognitiveStorageMixin:
                 st = str(r["status"] or "")
                 if st in counts:
                     counts[st] = int(r["cnt"] or 0)
+        return counts
+
+    async def get_lesson_confirmation_source_counts(self) -> dict[str, int]:
+        counts = {
+            CONFIRMATION_SOURCE_CAUSAL: 0,
+            CONFIRMATION_SOURCE_MANUAL: 0,
+            CONFIRMATION_SOURCE_BOTH: 0,
+            "unknown": 0,
+        }
+        if self._conn is None:
+            return counts
+        async with self._conn.execute(
+            "SELECT confirmation_source, COUNT(*) AS cnt FROM reusable_lessons GROUP BY confirmation_source"
+        ) as cur:
+            for r in await cur.fetchall():
+                cs = r["confirmation_source"]
+                key = str(cs) if cs in counts else "unknown"
+                counts[key] += int(r["cnt"] or 0)
         return counts
 
     async def export_reusable_lessons(self, *, status: str | None = None) -> list[dict[str, Any]]:
