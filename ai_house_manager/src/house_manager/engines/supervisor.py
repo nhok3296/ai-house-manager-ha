@@ -185,6 +185,17 @@ class Supervisor:
         self._behavioral_ingest_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=128)
         self._behavioral_ingest_worker_task: asyncio.Task[None] | None = None
         self._behavioral_ingest_dropped: int = 0
+        self._behavioral_ingest_stopping: bool = False
+        from house_manager.engines.memory_lifecycle import MemoryLifecycleManager
+
+        _ml_cfg = config.settings.get("memory_lifecycle") or {}
+        self.memory_lifecycle = MemoryLifecycleManager(
+            self.memory_engine,
+            enabled=bool(_ml_cfg.get("enabled", False)),
+            startup_delay_sec=float(_ml_cfg.get("startup_delay_sec", 60.0)),
+            rollup_interval_sec=float(_ml_cfg.get("rollup_interval_sec", 21600.0)),
+            daily_interval_sec=float(_ml_cfg.get("daily_interval_sec", 86400.0)),
+        )
         self.apply_entity_filter()
 
     def collect_referenced_entities(self) -> set[str]:
@@ -731,6 +742,14 @@ class Supervisor:
                 self.action_gateway.clear_ai_target(entity_id)
 
     async def stop(self) -> None:
+        self._behavioral_ingest_stopping = True
+        if not self._behavioral_ingest_queue.empty():
+            try:
+                await self.flush_behavioral_ingest_queue(timeout_sec=1.5)
+            except asyncio.TimeoutError:
+                rem = self._behavioral_ingest_queue.qsize()
+                self._behavioral_ingest_dropped += rem
+                logger.warning("Shutdown behavioral ingest drain timed out; %d queued event(s) dropped.", rem)
         self._stop_event.set()
         self.ha_ws.stop()
         if hasattr(self.event_engine, "stop"):
@@ -775,6 +794,8 @@ class Supervisor:
         from house_manager.engines.memory_context_adapter import normalize_season_hint
         from house_manager.engines.sqlite_conn import LOGICAL_DAY_TZ
 
+        if self._stop_event.is_set() or self._behavioral_ingest_stopping:
+            return
         domain = entity_id.split(".", 1)[0].strip().lower() if "." in entity_id else ""
         if domain not in ALLOWED_BEHAVIORAL_DOMAINS:
             return
@@ -1917,6 +1938,13 @@ class Supervisor:
                     await self.learning_engine.distill_multi_day_habits()
                 except Exception:
                     logger.exception("Error distilling multi-day habits")
+
+            # 2b-bis. Memory Lifecycle Coordinator (only when memory_lifecycle.enabled is True)
+            if self.memory_lifecycle.enabled:
+                try:
+                    await self.memory_lifecycle.tick()
+                except Exception:
+                    logger.exception("Error in MemoryLifecycleManager tick")
 
             # 2c. Periodic 0-LLM Proactive Intelligence scan (escalates complex faults to Reasoning/Planning/Zalo)
             if (time.time() - last_proactive_scan) >= proactive_interval and self._last_ha_sync_ok:

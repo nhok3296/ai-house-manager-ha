@@ -204,3 +204,9 @@ butler_utilities:
     enabled: true
     start_time: "12:00"
     end_time: "14:00"
+
+memory_lifecycle:
+  enabled: false
+  startup_delay_sec: 60
+  rollup_interval_sec: 21600
+  daily_interval_sec: 86400
