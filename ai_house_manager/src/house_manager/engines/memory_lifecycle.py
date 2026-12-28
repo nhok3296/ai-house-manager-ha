@@ -40,6 +40,7 @@ class MemoryLifecycleManager:
         rollup_interval_sec: float = DEFAULT_ROLLUP_INTERVAL_SEC,
         daily_interval_sec: float = DEFAULT_DAILY_INTERVAL_SEC,
         started_at_ts: float | None = None,
+        max_consecutive_failures: int = 3,
     ) -> None:
         self._memory = memory_engine
         self.enabled: bool = bool(enabled)
@@ -56,6 +57,10 @@ class MemoryLifecycleManager:
         self._last_success_at: float | None = None
         self._last_tick_status: str = "never_run"
         self._last_tick_errors: list[str] = []
+        self._max_consecutive_failures: int = max(1, int(max_consecutive_failures))
+        self._consecutive_failures: int = 0
+        self._auto_paused: bool = False
+        self._auto_pause_reason: str | None = None
 
     def _record_runtime_state(self, status: str, *, at_ep: float | None = None, errors: list[str] | None = None) -> None:
         ts_val = (
@@ -68,6 +73,16 @@ class MemoryLifecycleManager:
         self._last_tick_errors = [str(e)[:256] for e in (errors or [])[:10]]
         if self._last_tick_status == "success":
             self._last_success_at = ts_val
+            self._consecutive_failures = 0
+        elif self._last_tick_status in ("partial_failed", "failed"):
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self._max_consecutive_failures:
+                self._auto_paused = True
+                self._auto_pause_reason = f"consecutive_failures:{self._consecutive_failures}"
+                logger.error(
+                    "MemoryLifecycleManager auto-paused after %d consecutive failures.",
+                    self._consecutive_failures,
+                )
 
     def get_runtime_status(self) -> dict[str, Any]:
         """Return process-local runtime state of MemoryLifecycleManager (read-only)."""
@@ -82,6 +97,9 @@ class MemoryLifecycleManager:
             "last_success_at": self._last_success_at,
             "last_tick_status": self._last_tick_status,
             "last_tick_errors": list(self._last_tick_errors),
+            "consecutive_failures": self._consecutive_failures,
+            "auto_paused": self._auto_paused,
+            "auto_pause_reason": self._auto_pause_reason,
         }
 
     async def _get_last_run_ts(self, conn: aiosqlite.Connection, trigger_source: str) -> float:
@@ -155,6 +173,10 @@ class MemoryLifecycleManager:
         if not self.enabled:
             self._record_runtime_state("disabled")
             return {"status": "disabled"}
+
+        if self._auto_paused:
+            self._record_runtime_state("auto_paused")
+            return {"status": "auto_paused", "reason": self._auto_pause_reason}
 
         now_arg = now_ts if now_ts is not None else datetime.datetime.now(tz=LOGICAL_DAY_TZ).timestamp()
         now_ep, _ = validate_and_normalize_ts(now_arg, label="now_ts")
