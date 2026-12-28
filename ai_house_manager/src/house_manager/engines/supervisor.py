@@ -189,13 +189,24 @@ class Supervisor:
         self._memory_lifecycle_task: asyncio.Task[None] | None = None
         from house_manager.engines.memory_lifecycle import MemoryLifecycleManager
 
-        _ml_cfg = config.settings.get("memory_lifecycle") or {}
+        _ml_raw = config.settings.get("memory_lifecycle") if isinstance(config.settings, dict) else None
+        _ml_cfg = _ml_raw if isinstance(_ml_raw, dict) else {}
+
+        def _safe_float(val: Any, default: float, min_val: float) -> float:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return default
+            f = float(val)
+            if not math.isfinite(f) or f < min_val:
+                return default
+            return f
+
+        _ml_enabled = _ml_cfg.get("enabled") if isinstance(_ml_cfg.get("enabled"), bool) else False
         self.memory_lifecycle = MemoryLifecycleManager(
             self.memory_engine,
-            enabled=bool(_ml_cfg.get("enabled", False)),
-            startup_delay_sec=float(_ml_cfg.get("startup_delay_sec", 60.0)),
-            rollup_interval_sec=float(_ml_cfg.get("rollup_interval_sec", 21600.0)),
-            daily_interval_sec=float(_ml_cfg.get("daily_interval_sec", 86400.0)),
+            enabled=_ml_enabled,
+            startup_delay_sec=_safe_float(_ml_cfg.get("startup_delay_sec"), 60.0, 0.0),
+            rollup_interval_sec=_safe_float(_ml_cfg.get("rollup_interval_sec"), 21600.0, 60.0),
+            daily_interval_sec=_safe_float(_ml_cfg.get("daily_interval_sec"), 86400.0, 60.0),
         )
         self.apply_entity_filter()
 
@@ -521,6 +532,9 @@ class Supervisor:
         self._ws_task = asyncio.create_task(self.ha_ws.run_forever(), name="ha_ws_listener")
         self._watchdog_task = asyncio.create_task(self._watchdog_loop(), name="supervisor_watchdog")
         self._utilities_task = asyncio.create_task(self._utilities_loop(), name="butler_utilities_loop")
+        _pf = self.get_memory_lifecycle_preflight()
+        if _pf["status"] == "warning_missing_owner_mapping":
+            logger.warning("Memory lifecycle preflight: %s", _pf["warning"])
         binfo = get_build_info(
             db_path=self.config.db_file,
             config_dir=self.config.config_dir,
@@ -2140,4 +2154,9 @@ class Supervisor:
             "sqlite_integrity": self._sqlite_integrity,
             "bg_task_errors": self._bg_task_errors,
             "active_bg_tasks": len(self._bg_tasks),
+            "memory_lifecycle": {
+                "enabled": bool(self.memory_lifecycle.enabled),
+                "owner_mapping_configured": bool(self.get_owner_ha_user_ids()),
+                "preflight_status": self.get_memory_lifecycle_preflight()["status"],
+            },
         }
