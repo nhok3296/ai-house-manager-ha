@@ -232,3 +232,97 @@ def summarize_memory_context_provenance(memory_ctx: Mapping[str, Any] | None) ->
         "protected_entities": sorted(protected_entities),
         "conflicted_entities": sorted(conflicted_entities),
     }
+
+
+async def get_6layer_memory_summary(
+    conn: aiosqlite.Connection,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Read-only 6-layer epistemic memory summary (fact vs inference vs prediction; 0-LLM, 0-HA)."""
+    now_ep = float(now_ts) if now_ts is not None else datetime.datetime.now(tz=LOGICAL_DAY_TZ).timestamp()
+
+    async def _count(sql: str, params: tuple[Any, ...] = ()) -> int:
+        try:
+            async with conn.execute(sql, params) as cur:
+                r = await cur.fetchone()
+            return int(r[0] or 0) if r is not None else 0
+        except Exception:
+            return 0
+
+    ep_cnt = await _count("SELECT COUNT(*) FROM episodic_memories")
+    sem_verified = await _count(
+        "SELECT COUNT(*) FROM semantic_memories WHERE active = 1 AND source = 'user_edited_habit'"
+    )
+    sem_inferred = await _count(
+        "SELECT COUNT(*) FROM semantic_memories WHERE active = 1 AND provenance_source IS NOT NULL AND source != 'user_edited_habit'"
+    )
+    sem_legacy_null = await _count(
+        "SELECT COUNT(*) FROM semantic_memories WHERE active = 1 AND provenance_source IS NULL"
+    )
+    proc_cnt = await _count("SELECT COUNT(*) FROM procedural_memories WHERE active = 1")
+    les_confirmed = await _count("SELECT COUNT(*) FROM reusable_lessons WHERE status = 'confirmed'")
+    les_candidate = await _count("SELECT COUNT(*) FROM reusable_lessons WHERE status IN ('candidate', 'stale_review')")
+    pref_active = await _count(
+        "SELECT COUNT(*) FROM owner_assertions WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)",
+        (now_ep,),
+    )
+    temp_daily = await _count("SELECT COUNT(*) FROM behavioral_daily_observations")
+    temp_agg = await _count("SELECT COUNT(*) FROM behavioral_seasonal_aggregates")
+    causal_cnt = await _count("SELECT COUNT(*) FROM causal_observations")
+    eval_cnt = await _count("SELECT COUNT(*) FROM decision_evaluations")
+    interrupted_cnt = await _count(
+        "SELECT COUNT(*) FROM execution_attempts WHERE attempt_status = 'interrupted_unknown'"
+    )
+    open_conflicts = await _count("SELECT COUNT(*) FROM memory_conflicts WHERE status = 'open'")
+    pending_drift = await _count(
+        "SELECT COUNT(*) FROM habit_drift_events WHERE status = 'pending_owner_review'"
+    )
+
+    return redact_sensitive_payload(
+        {
+            "layers": {
+                "episodic": {
+                    "epistemic_kind": "fact",
+                    "count": ep_cnt,
+                    "status": "ready" if ep_cnt > 0 else "insufficient_data",
+                },
+                "semantic": {
+                    "epistemic_kind": "mixed_fact_and_inference",
+                    "verified_count": sem_verified,
+                    "inferred_count": sem_inferred,
+                    "legacy_null_provenance_count": sem_legacy_null,
+                    "status": "ready" if (sem_verified + sem_inferred + sem_legacy_null) > 0 else "insufficient_data",
+                },
+                "procedural": {
+                    "epistemic_kind": "fact_and_governed_lesson",
+                    "playbooks_count": proc_cnt,
+                    "confirmed_lessons_count": les_confirmed,
+                    "candidate_or_stale_lessons_count": les_candidate,
+                    "status": "ready" if (proc_cnt + les_confirmed + les_candidate) > 0 else "insufficient_data",
+                },
+                "preference": {
+                    "epistemic_kind": "fact",
+                    "active_owner_assertions_count": pref_active,
+                    "status": "ready" if pref_active > 0 else "insufficient_data",
+                },
+                "temporal": {
+                    "epistemic_kind": "inference",
+                    "daily_observations_count": temp_daily,
+                    "seasonal_aggregates_count": temp_agg,
+                    "status": "ready" if (temp_daily + temp_agg) > 0 else "insufficient_data",
+                },
+                "causal": {
+                    "epistemic_kind": "inference",
+                    "causal_observations_count": causal_cnt,
+                    "decision_evaluations_count": eval_cnt,
+                    "interrupted_unknown_count": interrupted_cnt,
+                    "status": "ready" if (causal_cnt + eval_cnt) > 0 else "insufficient_data",
+                },
+            },
+            "governance": {
+                "open_conflicts": open_conflicts,
+                "pending_owner_drift_reviews": pending_drift,
+            },
+        }
+    )

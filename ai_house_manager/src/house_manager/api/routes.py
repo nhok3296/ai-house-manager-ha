@@ -770,6 +770,20 @@ async def selective_memory_search(
     return {"query": q, "count": len(items), "results": items}
 
 
+@router.get("/memory/6-layers", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def get_six_layer_memory_summary(request: Request) -> dict[str, Any]:
+    """Read-only 6-layer epistemic memory summary distinguishing fact, inference, and governance state."""
+    sup = request.app.state.supervisor
+    mem = getattr(sup, "memory_engine", None)
+    conn = getattr(mem, "_conn", None) if mem is not None else None
+    if conn is None:
+        return {"db_available": False, "layers": {}, "governance": {"open_conflicts": 0, "pending_owner_drift_reviews": 0}}
+    from house_manager.engines.memory_context_adapter import get_6layer_memory_summary
+
+    summary = await get_6layer_memory_summary(conn)
+    return {"db_available": True, **summary}
+
+
 _LIFECYCLE_TRIGGER_SOURCES: tuple[str, ...] = (
     "lifecycle_rollup",
     "lifecycle_seal",
