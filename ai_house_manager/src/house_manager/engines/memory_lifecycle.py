@@ -86,6 +86,28 @@ class MemoryLifecycleManager:
                     self._consecutive_failures,
                 )
 
+    async def _finalize_tick_failure(
+        self,
+        conn: aiosqlite.Connection,
+        lock: asyncio.Lock,
+        *,
+        status: str,
+        now_ep: float,
+        errors: list[str],
+    ) -> None:
+        self._record_runtime_state(status, at_ep=now_ep, errors=errors)
+        if self._auto_paused:
+            try:
+                await self._record_lifecycle_run(
+                    conn,
+                    lock,
+                    trigger_source="lifecycle_auto_paused",
+                    now_ep=now_ep,
+                    summary={"reason": self._auto_pause_reason},
+                )
+            except Exception as exc:
+                logger.warning("Failed to persist lifecycle_auto_paused state: %s", exc)
+
     async def sync_persisted_pause_state(self, conn: aiosqlite.Connection) -> tuple[bool, str | None]:
         """Load persisted auto_paused state from memory_consolidation_runs (0 schema changes)."""
         async with conn.execute(
@@ -357,7 +379,9 @@ class MemoryLifecycleManager:
 
                 if not seal_ok:
                     report["status"] = "partial_failed"
-                    self._record_runtime_state("partial_failed", at_ep=now_ep, errors=report["errors"])
+                    await self._finalize_tick_failure(
+                        conn, lock, status="partial_failed", now_ep=now_ep, errors=report["errors"]
+                    )
                     return report
 
                 # 2b. Habit consolidation (skipped if already completed in this daily window)
@@ -383,7 +407,9 @@ class MemoryLifecycleManager:
 
                 if not cons_ok:
                     report["status"] = "partial_failed"
-                    self._record_runtime_state("partial_failed", at_ep=now_ep, errors=report["errors"])
+                    await self._finalize_tick_failure(
+                        conn, lock, status="partial_failed", now_ep=now_ep, errors=report["errors"]
+                    )
                     return report
 
                 # 2c. Retention purge (16m sealed months + 90d quarantine)
@@ -417,7 +443,9 @@ class MemoryLifecycleManager:
 
                 if not purge_ok:
                     report["status"] = "partial_failed"
-                    self._record_runtime_state("partial_failed", at_ep=now_ep, errors=report["errors"])
+                    await self._finalize_tick_failure(
+                        conn, lock, status="partial_failed", now_ep=now_ep, errors=report["errors"]
+                    )
                     return report
 
                 await self._record_lifecycle_run(
