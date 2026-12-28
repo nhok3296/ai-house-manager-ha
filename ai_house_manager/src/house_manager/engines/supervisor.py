@@ -159,6 +159,9 @@ class Supervisor:
             autonomy_gate=self.autonomy_gate,
         )
         self.learning_engine = LearningEngine(self.memory_engine, min_occurrences=3, min_distinct_days=2)
+        from house_manager.engines.predictive_engine import PredictiveEngine
+
+        self.predictive_engine = PredictiveEngine(self.memory_engine)
         self.approval_queue.on_resolution(self.learning_engine.record_approval_feedback)
         # Phase 1.4: Reflection, 6-Source Causal Attribution & 0-LLM Decision Explainability
         _prov_cfg = config.settings.get("provenance") or {}
@@ -509,6 +512,7 @@ class Supervisor:
         if hasattr(self.memory_engine, "recover_interrupted_executions"):
             await self.memory_engine.recover_interrupted_executions()
         await self.learning_engine.initialize()
+        await self.predictive_engine.initialize()
         await self.planning_engine.initialize()
         if hasattr(self.memory_engine, "prune_old_records"):
             await self.memory_engine.prune_old_records()

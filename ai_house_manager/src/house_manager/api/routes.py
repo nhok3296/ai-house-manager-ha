@@ -784,6 +784,83 @@ async def get_six_layer_memory_summary(request: Request) -> dict[str, Any]:
     return {"db_available": True, **summary}
 
 
+class PredictionGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prediction_type: str
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    input_data_refs: list[str] = Field(default_factory=list)
+    horizon_sec: float = Field(default=3600.0, gt=0.0, le=86400.0 * 30)
+
+
+class PredictionActualRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    actual_observed: float
+
+
+@router.get("/predictions", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def list_predictions_api(
+    request: Request,
+    prediction_type: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    if limit < 1 or limit > 100 or offset < 0:
+        raise HTTPException(status_code=400, detail="limit phải trong khoảng 1..100 và offset >= 0.")
+    sup = request.app.state.supervisor
+    pe = getattr(sup, "predictive_engine", None)
+    if pe is None:
+        return {"items": [], "total": 0, "limit": limit, "offset": offset, "has_more": False}
+    return await pe.list_predictions(prediction_type=prediction_type, limit=limit, offset=offset)
+
+
+@router.get("/predictions/metrics", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def get_prediction_metrics_api(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    pe = getattr(sup, "predictive_engine", None)
+    if pe is None:
+        return {"total": 0, "evaluated": 0, "insufficient_data": 0, "mae": None, "by_type": {}}
+    return await pe.get_accuracy_metrics()
+
+
+@router.post("/predictions/generate", dependencies=[Depends(_require_scope(SCOPE_PROCESS))])
+async def generate_prediction_api(body: PredictionGenerateRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    pe = getattr(sup, "predictive_engine", None)
+    if pe is None:
+        raise HTTPException(status_code=503, detail="PredictiveEngine chưa sẵn sàng.")
+    try:
+        return await pe.generate_prediction(
+            body.prediction_type,
+            inputs=body.inputs,
+            input_data_refs=body.input_data_refs,
+            horizon_sec=body.horizon_sec,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/predictions/{prediction_id}/actual")
+async def record_prediction_actual_api(
+    prediction_id: str,
+    body: PredictionActualRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(_require_human_admin()),
+) -> dict[str, Any]:
+    _ = principal
+    sup = request.app.state.supervisor
+    pe = getattr(sup, "predictive_engine", None)
+    if pe is None:
+        raise HTTPException(status_code=503, detail="PredictiveEngine chưa sẵn sàng.")
+    res = await pe.record_actual(prediction_id, actual_observed=body.actual_observed)
+    if res.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy prediction '{prediction_id}'.")
+    if not res.get("evaluated"):
+        raise HTTPException(status_code=400, detail=str(res.get("status")))
+    return redact_sensitive_payload(res)
+
+
 _LIFECYCLE_TRIGGER_SOURCES: tuple[str, ...] = (
     "lifecycle_rollup",
     "lifecycle_seal",
