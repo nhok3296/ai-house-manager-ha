@@ -233,6 +233,7 @@ class ReasoningEngine:
         domain_hint: str = "general",
         tier: str = "reasoning",
         extra_context: dict[str, Any] | None = None,
+        situational_context: dict[str, Any] | None = None,
     ) -> ReasoningResult:
         """Analyze a multi-factor household question or anomaly using ReAct tool calls."""
         base_state_res = await self._tools.execute("get_home_state", {})
@@ -280,6 +281,22 @@ class ReasoningEngine:
             '"actions": [{"domain": str, "service": str, "entity_id": str, "data": object, "reason": str}]}'
         )
 
+        epistemic_extra: dict[str, Any] = {}
+        if isinstance(situational_context, dict):
+            from house_manager.engines.context_model import unfreeze_for_json
+
+            inf_c = unfreeze_for_json(situational_context.get("inferred_context") or {})
+            pred_c = unfreeze_for_json(situational_context.get("predictions") or {})
+            epistemic_extra = {
+                "inferred_context": {
+                    "fact_type": "inferred_context",
+                    "household_mode": inf_c.get("household_mode") if isinstance(inf_c, dict) else None,
+                    "sleeping_state": inf_c.get("sleeping_state") if isinstance(inf_c, dict) else None,
+                    "guest_present": inf_c.get("guest_present") if isinstance(inf_c, dict) else None,
+                },
+                "predictions": {"fact_type": "prediction", "items": pred_c if isinstance(pred_c, dict) else {}},
+            }
+
         last_meta: dict[str, Any] = {}
         for step in range(self._max_steps + 1):
             can_call_tool = step < self._max_steps
@@ -287,6 +304,7 @@ class ReasoningEngine:
                 "question": question,
                 "domain_hint": domain_hint,
                 "home_state": home_ctx,
+                "epistemic_context": epistemic_extra,
                 "extra_context": extra_context or {},
                 "available_tools": self._tools.list_specs() if can_call_tool else [],
                 "observations": observations,

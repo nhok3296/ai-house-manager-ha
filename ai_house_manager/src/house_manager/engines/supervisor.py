@@ -18,6 +18,9 @@ from house_manager.engines.autonomy_gate import (
 )
 from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
 from house_manager.engines.butler_voice import ButlerVoiceEngine
+from house_manager.engines.chat_context_builder import ChatContextBuilder
+from house_manager.engines.cognitive_orchestrator import CognitiveOrchestrator
+from house_manager.engines.cognitive_router import CognitiveRouter
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.context_model import SituationalContextModel
 from house_manager.engines.entity_filter import (
@@ -170,6 +173,14 @@ class Supervisor:
         self.decision_explainer = DecisionExplainer(self.memory_engine)
         self.planning_engine = PlanningEngine(self)
         self.proactive_engine = ProactiveEngine(self)
+        # Phase 1.5: Selective Cognitive Router, Epistemic Chat Context Builder & Thin Orchestrator
+        self.cognitive_router = CognitiveRouter()
+        self.chat_context_builder = ChatContextBuilder(self)
+        self.cognitive_orchestrator = CognitiveOrchestrator(
+            self,
+            router=self.cognitive_router,
+            ctx_builder=self.chat_context_builder,
+        )
         self.apply_entity_filter()
 
     def collect_referenced_entities(self) -> set[str]:
@@ -1099,60 +1110,70 @@ class Supervisor:
         }
 
     async def handle_event_batch(self, batch: list[NormalizedEvent]) -> None:
-        """Route important/critical event batches to relevant managers (with Vision gate for cameras)."""
+        """Route important/critical event batches through CognitiveOrchestrator (Vision gate + managers)."""
         for ev in batch:
             await self.memory_engine.log_event(ev.to_dict())
 
-        vis_cfg = self.config.settings.get("security_vision", {})
-        vision_enabled = bool(vis_cfg.get("enabled", True))
-        cam_keys, has_other_security = self._extract_camera_keys_from_batch(batch)
+        async def _run_batch(trace_id: str) -> dict[str, Any]:
+            vis_cfg = self.config.settings.get("security_vision", {})
+            vision_enabled = bool(vis_cfg.get("enabled", True))
+            cam_keys, has_other_security = self._extract_camera_keys_from_batch(batch)
 
-        # Vision gate: verify camera person detections with actual images before alerting (isolated _vision_lock)
-        if vision_enabled and cam_keys:
-            async with self._vision_lock:
-                for ck in cam_keys:
-                    await self.verify_camera_security(ck, trigger_alert=True)
+            # Vision gate: verify camera person detections with actual images before alerting (isolated _vision_lock)
+            if vision_enabled and cam_keys:
+                async with self._vision_lock:
+                    for ck in cam_keys:
+                        await self.verify_camera_security(ck, trigger_alert=True)
 
-        categories = {ev.category for ev in batch}
-        target_managers: list[str] = []
-        if "energy" in categories:
-            target_managers.append("energy_manager")
-        if "security" in categories:
-            # When Vision gate is active, camera/Frigate events are handled EXCLUSIVELY by AI Vision (with photo);
-            # only wake text-only security_manager for real non-camera security events (doors, locks, camera_server).
-            require_vision = bool(vis_cfg.get("require_vision_before_alert", True))
-            if not (vision_enabled and require_vision and not has_other_security):
-                target_managers.append("security_manager")
-        if "environment" in categories:
-            target_managers.append("environment_manager")
-        if "home" in categories:
-            target_managers.append("home_manager")
+            categories = {ev.category for ev in batch}
+            target_managers: list[str] = []
+            if "energy" in categories:
+                target_managers.append("energy_manager")
+            if "security" in categories:
+                require_vision = bool(vis_cfg.get("require_vision_before_alert", True))
+                if not (vision_enabled and require_vision and not has_other_security):
+                    target_managers.append("security_manager")
+            if "environment" in categories:
+                target_managers.append("environment_manager")
+            if "home" in categories:
+                target_managers.append("home_manager")
 
-        if not target_managers:
-            return
+            if not target_managers:
+                return {"all_skipped": True, "outcome": "vision_only" if cam_keys else "no_target_manager", "exec_results": []}
 
-        has_critical = any(ev.severity == "critical" for ev in batch)
-        min_interval = float(
-            self.config.settings.get("supervisor", {}).get("manager_min_interval_sec", 180)
-        )
-        now = time.time()
-        pre_snap = self.context_engine.build_snapshot() if not has_critical else None
+            has_critical = any(ev.severity == "critical" for ev in batch)
+            min_interval = float(
+                self.config.settings.get("supervisor", {}).get("manager_min_interval_sec", 180)
+            )
+            now = time.time()
+            pre_snap = self.context_engine.build_snapshot() if not has_critical else None
 
-        async with self._eval_lock:
-            for m_name in target_managers:
-                last_run = self._last_manager_run_ts.get(m_name, 0.0)
-                if not has_critical and (now - last_run) < min_interval:
-                    logger.debug(
-                        "Skipping %s batch run within cooldown (%.0fs remaining).",
-                        m_name,
-                        min_interval - (now - last_run),
-                    )
-                    continue
-                if not has_critical and pre_snap is not None and self._should_skip_routine_llm_call(m_name, pre_snap):
-                    logger.debug("Skipping routine %s LLM wakeup (no actionable condition).", m_name)
-                    continue
-                self._last_manager_run_ts[m_name] = time.time()
-                await self.run_manager_cycle(m_name)
+            ran_any = False
+            all_exec_res: list[Any] = []
+            async with self._eval_lock:
+                for m_name in target_managers:
+                    last_run = self._last_manager_run_ts.get(m_name, 0.0)
+                    if not has_critical and (now - last_run) < min_interval:
+                        logger.debug(
+                            "Skipping %s batch run within cooldown (%.0fs remaining).",
+                            m_name,
+                            min_interval - (now - last_run),
+                        )
+                        continue
+                    if not has_critical and pre_snap is not None and self._should_skip_routine_llm_call(m_name, pre_snap):
+                        logger.debug("Skipping routine %s LLM wakeup (no actionable condition).", m_name)
+                        continue
+                    self._last_manager_run_ts[m_name] = time.time()
+                    ran_any = True
+                    cyc = await self.run_manager_cycle(m_name, trace_id=trace_id)
+                    all_exec_res.extend(cyc.get("_raw_exec_results") or [])
+            return {
+                "all_skipped": not ran_any,
+                "outcome": "executed" if all_exec_res else ("completed" if ran_any else "routine_skipped"),
+                "exec_results": all_exec_res,
+            }
+
+        await self.cognitive_orchestrator.process_event_batch(batch, run_managers_cb=_run_batch)
 
     def _should_skip_routine_llm_call(self, manager_name: str, snapshot: dict[str, Any]) -> bool:
         """Avoid waking the LLM on routine sensor ripples when no device adjustment is actionable."""
@@ -1215,7 +1236,7 @@ class Supervisor:
                 return True
         return False
 
-    async def run_manager_cycle(self, manager_name: str) -> dict[str, Any]:
+    async def run_manager_cycle(self, manager_name: str, *, trace_id: str | None = None) -> dict[str, Any]:
         """Run one analyze -> policy -> action cycle for a specific manager."""
         manager = self.managers.get(manager_name)
         if not manager:
@@ -1304,6 +1325,7 @@ class Supervisor:
             origin_grant=self._ai_origin_grant,
             summary=plan.summary or f"Đề xuất từ {manager_name}",
             reason=plan.summary or f"Đề xuất tự động từ {manager_name}",
+            trace_id=trace_id,
             context_overrides={
                 "climate_user_override_protected": snapshot["climate_user_override_protected"],
                 "fan_user_override_protected": snapshot["fan_user_override_protected"],
@@ -1341,6 +1363,8 @@ class Supervisor:
             "plan": plan_dict,
             "execution": exec_dicts,
             "pending_approval": pending_approval,
+            "trace_id": dispatch_out.get("trace_id"),
+            "_raw_exec_results": results,
         }
 
     async def _capture_explicit_chat_preference(self, msg_clean: str) -> dict[str, Any] | None:
@@ -1437,26 +1461,13 @@ class Supervisor:
         reason: str = "",
         mode: str | None = None,
     ) -> dict[str, Any]:
-        """Authenticated direct-UI action entry point: enforces manager='api_gateway', strips internal flags,
-        and authenticates with Supervisor's private _ui_origin_grant."""
-        sanitized = ProposedAction(
-            domain=action.domain,
-            service=action.service,
-            entity_id=action.entity_id,
-            data={k: v for k, v in dict(action.data or {}).items() if not str(k).startswith("_")},
-            reason=action.reason or reason,
-            manager="api_gateway",
-            expected_state=action.expected_state,
-            command_origin="user_direct_ui",
-            auto_confirm=False,
-        )
-        return await self.autonomy_gate.dispatch(
-            [sanitized],
-            server_origin="user_direct_ui",
-            origin_grant=self._ui_origin_grant,
+        """Authenticated direct-UI action entry point: routes through CognitiveOrchestrator (UI_DIRECT_CONTROL, 0 LLM)
+        and authenticates with Supervisor's private _ui_origin_grant on SingleAutonomyGate."""
+        return await self.cognitive_orchestrator.process_direct_ui(
+            action,
             summary=summary,
-            reason=reason or sanitized.reason,
-            mode=mode if mode is not None else self._runtime_mode,
+            reason=reason,
+            mode=mode,
         )
 
     async def _dispatch_preset_from_utilities(
@@ -1492,245 +1503,12 @@ class Supervisor:
         *,
         session_id: str = "default",
     ) -> dict[str, Any]:
-        """Handle interactive 2-way Vietnamese chat with live HomeState, 5-layer Memory, Vision & policy-gated control."""
-        msg_clean = (message or "").strip()
-        if not msg_clean:
-            raise ValueError("Tin nhắn không được để trống")
-
-        # Load persisted conversation history across restarts if caller didn't supply one
-        effective_history = history
-        if effective_history is None and hasattr(self.memory_engine, "get_chat_history"):
-            try:
-                persisted_msgs = await self.memory_engine.get_chat_history(session_id=session_id, limit=8)
-                effective_history = [{"role": m["role"], "content": m["content"]} for m in persisted_msgs]
-            except Exception:
-                effective_history = []
-
-        # Persist user turn and capture explicit preference statements into semantic memory
-        if hasattr(self.memory_engine, "log_chat_message"):
-            await self.memory_engine.log_chat_message("user", msg_clean, session_id=session_id)
-        captured_pref = await self._capture_explicit_chat_preference(msg_clean)
-
-        snap = self.context_engine.build_snapshot()
-        home_state = self.get_home_state()
-        util_st = self.utilities.get_status()
-        learned = (
-            await self.memory_engine.get_learned_preferences()
-            if hasattr(self.memory_engine, "get_learned_preferences")
-            else []
+        """Handle interactive 2-way Vietnamese chat via thin CognitiveOrchestrator (selective 7-profile pipeline)."""
+        return await self.cognitive_orchestrator.process_chat(
+            message,
+            history=history,
+            session_id=session_id,
         )
-        semantic_mems = (
-            await self.memory_engine.get_semantic_memories(active_only=True, limit=12)
-            if hasattr(self.memory_engine, "get_semantic_memories")
-            else []
-        )
-        recalled_mems = (
-            await self.memory_engine.search_memories(msg_clean, limit=6)
-            if hasattr(self.memory_engine, "search_memories")
-            else []
-        )
-        es = snap.get("energy_summary") or {}
-        compact_energy = {
-            k: {
-                "value": (v or {}).get("state"),
-                "unit": (v or {}).get("unit"),
-                **({"flow": v["flow"]} if isinstance(v, dict) and v.get("flow") else {}),
-            }
-            for k, v in es.items()
-            if k in ("pv_total_power", "load_power", "battery_soc", "battery_power_w", "today_pv", "today_load", "grid_voltage", "offgrid_shed")
-        }
-        members_ctx = [
-            {
-                "name": p.get("name"),
-                "role": p.get("role") or "",
-                "note": p.get("note") or "",
-                "state": p.get("state"),
-            }
-            for p in (snap.get("presence") or [])
-            if str(p.get("entity_id", "")).startswith("person.")
-        ]
-        cam_map = (self.config.settings.get("security_vision") or {}).get("camera_map") or {}
-        cameras_ctx = {
-            ck: str((cv or {}).get("label") or ck)
-            for ck, cv in cam_map.items()
-            if isinstance(cv, dict)
-        }
-        rooms_ctx = {}
-        for rid, rinfo in (snap.get("rooms") or {}).items():
-            if not isinstance(rinfo, dict):
-                continue
-            r_devs: list[dict[str, Any]] = []
-            for grp in ("lights", "fans", "climates", "covers", "vacuums", "locks"):
-                for item in rinfo.get(grp) or []:
-                    eid = item.get("entity_id")
-                    r_devs.append(
-                        {
-                            "id": eid,
-                            "name": self.notifier.resolve_device_name(eid) if self.notifier else eid,
-                            "state": item.get("state"),
-                        }
-                    )
-            rooms_ctx[rinfo.get("name") or rid] = r_devs
-
-        house_ctx = {
-            "house_name": util_st.get("house_name"),
-            "mode": self._runtime_mode,
-            "local_time": snap.get("local_time"),
-            "season": (snap.get("season") or {}).get("name"),
-            "weather": (snap.get("climate_details") or {}).get("weather") or {},
-            "home_state": HomeStateModel.to_llm_context(home_state),
-            "members": members_ctx,
-            "energy": compact_energy,
-            "active_devices": [
-                {
-                    "id": d.get("entity_id"),
-                    "name": self.notifier.resolve_device_name(d.get("entity_id")) if self.notifier else d.get("name"),
-                    "state": d.get("state"),
-                }
-                for d in (snap.get("active_devices") or [])[:25]
-            ],
-            "climate_units": (snap.get("climate_details") or {}).get("units") or [],
-            "fans": snap.get("fan_details") or [],
-            "rooms": rooms_ctx,
-            "open_exterior_doors": util_st.get("open_exterior_doors") or [],
-            "rain_level": util_st.get("rain_level_vi"),
-            "cameras": cameras_ctx,
-            "maintenance_due": [m["name"] for m in (util_st.get("maintenance") or []) if m.get("is_due")],
-            "learned_preferences": learned[:6],
-            "semantic_memories": [
-                {"key": s["mem_key"], "subject": s["subject"], "content": s["content"], "source": s["source"]}
-                for s in semantic_mems[:8]
-            ],
-            "recalled_memories": [
-                {"layer": r["layer"], "summary": r["summary"], "ts": r["ts"]}
-                for r in recalled_mems[:6]
-            ],
-        }
-
-        res = await self.ai_brain.chat_butler(msg_clean, house_ctx, history=effective_history)
-        reply = str(res.get("reply") or "")
-        # Extra kinship safety check so chat never misgenders configured family members
-        member_records = [
-            {"name": str(m.get("name") or ""), "role": str(m.get("role") or ""), "note": str(m.get("note") or "")}
-            for m in members_ctx
-        ]
-        if self.voice_engine._has_wrong_member_title(reply, member_records):
-            reply = "Dạ em đã kiểm tra tình trạng ngôi nhà theo đúng yêu cầu của gia đình rồi ạ."
-
-        exec_dicts: list[dict[str, Any]] = []
-        pending_approval: dict[str, Any] | None = None
-        actions = res.get("actions") or []
-        if actions:
-            # Force server-trusted chat manager & strip any internal flags from LLM-extracted actions
-            sanitized_chat_actions = [
-                ProposedAction(
-                    domain=a.domain,
-                    service=a.service,
-                    entity_id=a.entity_id,
-                    data={k: v for k, v in dict(a.data or {}).items() if not str(k).startswith("_")},
-                    reason=a.reason,
-                    manager="butler_chat",
-                    expected_state=a.expected_state,
-                    command_origin="chat_ai_extracted",
-                    auto_confirm=False,
-                )
-                for a in actions
-            ]
-            chat_ai_meta = {
-                "provider": str(res.get("provider_used") or ""),
-                "model": str(res.get("model_used") or ""),
-                "used_fallback": bool(res.get("used_fallback", False)),
-            }
-            dispatch_out = await self.dispatch_governed_actions(
-                sanitized_chat_actions,
-                server_origin="chat_ai_extracted",
-                origin_grant=self._chat_origin_grant,
-                summary=f"Lệnh từ Chat: {msg_clean[:100]}",
-                reason="Lệnh được AI trích xuất từ cuộc hội thoại Chat",
-                ai_meta=chat_ai_meta,
-                home_state=home_state,
-            )
-            exec_res = dispatch_out["exec_results"]
-            pending_approval = dispatch_out["pending_approval"]
-            exec_dicts = [r.to_dict() for r in exec_res]
-            if exec_res:
-                reply = self._reconcile_chat_reply_with_execution(reply, exec_res)
-            if pending_approval is not None:
-                appr_names = ", ".join(
-                    str(a.get("entity_id") or a.get("service"))
-                    for a in (pending_approval.get("actions") or [])
-                )
-                appr_note = (
-                    f"Dạ ở chế độ {self.autonomy_mode}, em đã đưa lệnh ({appr_names}) vào "
-                    f"Hàng đợi chờ duyệt (mã {pending_approval['id']}, hiệu lực {int(pending_approval['ttl_sec'] // 60)} phút) "
-                    f"để gia đình xác nhận trước khi thực thi ạ."
-                )
-                reply = f"{reply}\n\n{appr_note}" if exec_res else appr_note
-            await self.memory_engine.log_decision(
-                {
-                    "manager": "butler_chat",
-                    "summary": f"Chat: {msg_clean[:80]} → {reply[:120]}",
-                    "risk_level": "low",
-                    "no_action_needed": False,
-                    "provider_used": chat_ai_meta["provider"],
-                    "model_used": chat_ai_meta["model"],
-                    "used_fallback": chat_ai_meta["used_fallback"],
-                    "actions": [
-                        {
-                            "domain": a.domain,
-                            "service": a.full_service,
-                            "entity_id": a.entity_id,
-                            "data": dict(a.data or {}),
-                            "reason": a.reason,
-                            "expected_state": a.expected_state,
-                        }
-                        for a in actions
-                    ],
-                    "execution": exec_dicts,
-                }
-            )
-
-        vision_out: dict[str, Any] | None = None
-        v_cam = res.get("verify_camera")
-        if v_cam and v_cam in cam_map:
-            try:
-                async with self._vision_lock:
-                    vision_out = await self.verify_camera_security(v_cam, trigger_alert=False)
-                v_info = (vision_out or {}).get("vision") or {}
-                cam_lbl = cameras_ctx.get(v_cam, v_cam)
-                reply = (
-                    f"{reply}\n\n[AI Vision — {cam_lbl}]: "
-                    f"{v_info.get('activity') or ''} — {v_info.get('reason') or ''}"
-                ).strip()
-            except Exception as exc:
-                logger.debug("Chat Vision check failed for %s: %s", v_cam, exc)
-
-        if hasattr(self.memory_engine, "log_chat_message"):
-            await self.memory_engine.log_chat_message(
-                "assistant",
-                reply,
-                session_id=session_id,
-                actions=exec_dicts,
-                metadata={
-                    "provider_used": res.get("provider_used"),
-                    "model_used": res.get("model_used"),
-                    "captured_preference": captured_pref["mem_key"] if captured_pref else None,
-                },
-            )
-
-        return {
-            "reply": reply,
-            "actions": exec_dicts,
-            "pending_approval": pending_approval,
-            "vision": vision_out,
-            "captured_preference": captured_pref,
-            "provider_used": res.get("provider_used"),
-            "model_used": res.get("model_used"),
-            "latency_ms": res.get("latency_ms", 0),
-            "mode": self._runtime_mode,
-            "autonomy_mode": self.autonomy_mode,
-            "error": res.get("error"),
-        }
 
     def _schedule_security_light_auto_off(self, entity_id: str, delay_sec: float = 300.0) -> None:
         old = self._security_auto_off_tasks.get(entity_id)

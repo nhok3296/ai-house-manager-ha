@@ -339,34 +339,49 @@ class ProactiveEngine:
                         ts=now,
                     )
 
-                if inc.needs_reasoning and allow_llm_reasoning and hasattr(self._sup, "reasoning_engine"):
-                    try:
-                        rr = await self._sup.reasoning_engine.analyze(
-                            inc.summary,
-                            domain_hint="energy" if "battery" in inc.topic_key or "pv" in inc.topic_key or "load" in inc.topic_key else "general",
-                            extra_context=inc.metadata,
-                        )
-                        entry["reasoning"] = rr.to_dict()
-                    except Exception as exc:
-                        logger.debug("Proactive ReasoningEngine skipped (%s): %s", inc.topic_key, exc)
+                if hasattr(self._sup, "cognitive_orchestrator"):
+                    orch_out = await self._sup.cognitive_orchestrator.process_proactive_incident(
+                        inc,
+                        home_state=hs,
+                        allow_llm_reasoning=allow_llm_reasoning,
+                    )
+                    entry["trace_id"] = orch_out.get("trace_id")
+                    entry["pipeline_profile"] = orch_out.get("pipeline_profile")
+                    entry["reasoning"] = orch_out.get("reasoning")
+                    entry["plan"] = orch_out.get("plan")
+                    if orch_out.get("execution"):
+                        entry["execution"] = orch_out["execution"]
+                    if orch_out.get("pending_approval") is not None:
+                        entry["pending_approval"] = orch_out["pending_approval"]
+                else:
+                    if inc.needs_reasoning and allow_llm_reasoning and hasattr(self._sup, "reasoning_engine"):
+                        try:
+                            rr = await self._sup.reasoning_engine.analyze(
+                                inc.summary,
+                                domain_hint="energy" if "battery" in inc.topic_key or "pv" in inc.topic_key or "load" in inc.topic_key else "general",
+                                extra_context=inc.metadata,
+                            )
+                            entry["reasoning"] = rr.to_dict()
+                        except Exception as exc:
+                            logger.debug("Proactive ReasoningEngine skipped (%s): %s", inc.topic_key, exc)
 
-                if inc.topic_key == "proactive_battery_rapid_drain" and hasattr(self._sup, "planning_engine"):
-                    plan = await self._sup.planning_engine.build_and_run_energy_optimization_plan(
-                        goal=f"Tối ưu điện năng: {inc.title}",
-                        home_state=hs,
-                        execute=True,
-                    )
-                    entry["plan"] = plan
-                elif inc.suggested_actions:
-                    dispatch_out = await self._sup.dispatch_governed_actions(
-                        inc.suggested_actions,
-                        server_origin="ai_proactive",
-                        summary=inc.title,
-                        reason=inc.summary,
-                        home_state=hs,
-                    )
-                    entry["execution"] = [r.to_dict() for r in dispatch_out["exec_results"]]
-                    entry["pending_approval"] = dispatch_out["pending_approval"]
+                    if inc.topic_key == "proactive_battery_rapid_drain" and hasattr(self._sup, "planning_engine"):
+                        plan = await self._sup.planning_engine.build_and_run_energy_optimization_plan(
+                            goal=f"Tối ưu điện năng: {inc.title}",
+                            home_state=hs,
+                            execute=True,
+                        )
+                        entry["plan"] = plan
+                    elif inc.suggested_actions:
+                        dispatch_out = await self._sup.dispatch_governed_actions(
+                            inc.suggested_actions,
+                            server_origin="ai_proactive",
+                            summary=inc.title,
+                            reason=inc.summary,
+                            home_state=hs,
+                        )
+                        entry["execution"] = [r.to_dict() for r in dispatch_out["exec_results"]]
+                        entry["pending_approval"] = dispatch_out["pending_approval"]
 
                 if inc.direct_zalo_alert and self._sup.notifier is not None:
                     cd = self._critical_cooldown if inc.severity in ("high", "critical") else self._advisory_cooldown

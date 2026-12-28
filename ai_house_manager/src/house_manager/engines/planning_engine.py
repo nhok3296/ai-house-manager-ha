@@ -109,9 +109,12 @@ class PlanningEngine:
         reason: str = "",
         ai_meta: dict[str, Any] | None = None,
         home_state: dict[str, Any] | None = None,
+        trace_id: str | None = None,
+        record_trace: bool = True,
     ) -> dict[str, Any]:
         """Persist a multi-step plan and dispatch its actions strictly through Autonomy Matrix / PolicyEngine / ApprovalQueue."""
         plan_id = f"plan_{uuid.uuid4().hex[:10]}"
+        eff_trace_id = trace_id or f"trc_{uuid.uuid4().hex[:12]}"
         now = time.time()
         actions_ser = [
             {
@@ -127,6 +130,7 @@ class PlanningEngine:
 
         plan_doc: dict[str, Any] = {
             "plan_id": plan_id,
+            "trace_id": eff_trace_id,
             "created_at": now,
             "goal": goal,
             "status": "executing",
@@ -140,6 +144,14 @@ class PlanningEngine:
         if not actions:
             plan_doc["status"] = "advisory_only"
             await self._save_plan(plan_doc)
+            if record_trace and hasattr(self._sup, "cognitive_orchestrator"):
+                await self._sup.cognitive_orchestrator.record_planning_trace(
+                    trace_id=eff_trace_id,
+                    goal=goal,
+                    status="advisory_only",
+                    home_state=home_state,
+                    exec_results=[],
+                )
             return plan_doc
 
         dispatch_out = await self._sup.dispatch_governed_actions(
@@ -148,6 +160,7 @@ class PlanningEngine:
             summary=goal,
             reason=reason or goal,
             plan_id=plan_id,
+            trace_id=eff_trace_id,
             ai_meta=ai_meta,
             home_state=home_state,
         )
@@ -172,12 +185,21 @@ class PlanningEngine:
         plan_doc["pending_approval"] = pending
         await self._save_plan(plan_doc)
 
+        if record_trace and hasattr(self._sup, "cognitive_orchestrator"):
+            await self._sup.cognitive_orchestrator.record_planning_trace(
+                trace_id=eff_trace_id,
+                goal=goal,
+                status=status,
+                home_state=home_state,
+                exec_results=exec_res,
+            )
+
         if hasattr(self._sup.memory_engine, "log_episode"):
             await self._sup.memory_engine.log_episode(
                 "execution_plan",
                 f"Kế hoạch '{goal}' ({len(actions)} lệnh) → {status}",
                 outcome=status,
-                details={"plan_id": plan_id, "approval_id": plan_doc["approval_id"]},
+                details={"plan_id": plan_id, "approval_id": plan_doc["approval_id"], "trace_id": eff_trace_id},
                 importance=0.7,
             )
         return plan_doc
@@ -188,6 +210,8 @@ class PlanningEngine:
         goal: str = "Tối ưu điện năng ngày mưa / pin yếu",
         home_state: dict[str, Any] | None = None,
         execute: bool = True,
+        trace_id: str | None = None,
+        record_trace: bool = True,
     ) -> dict[str, Any]:
         """Build a transparent 6-step rainy-day/low-SOC energy plan respecting occupant comfort and safety invariants."""
         hs = home_state if home_state is not None else self._sup.get_home_state()
@@ -312,6 +336,8 @@ class PlanningEngine:
             server_origin="ai_proactive",
             reason=goal,
             home_state=hs,
+            trace_id=trace_id,
+            record_trace=record_trace,
         )
 
     async def rollback_plan(self, plan_id: str) -> dict[str, Any]:

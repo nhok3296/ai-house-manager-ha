@@ -74,6 +74,23 @@ class CognitiveStorageMixin:
         """Create the 5 Phase 1.3 tables and apply safe migrations for both v3.5.0 and pre-V3.1.2 draft DBs."""
         assert self._conn is not None
 
+        # Upgrade pre-V3.1.2 draft `cognitive_traces` (which had legacy `route TEXT NOT NULL` instead of `pipeline_profile`)
+        async with self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='cognitive_traces'"
+        ) as cur:
+            has_ct = (await cur.fetchone()) is not None
+        legacy_ct_migrated = False
+        if has_ct:
+            async with self._conn.execute("PRAGMA table_info(cognitive_traces)") as cur:
+                ct_cols = {row["name"] for row in await cur.fetchall()}
+            if "route" in ct_cols or "pipeline_profile" not in ct_cols:
+                await self._conn.execute("DROP TABLE IF EXISTS cognitive_traces_legacy_v1")
+                await self._conn.execute(
+                    "ALTER TABLE cognitive_traces RENAME TO cognitive_traces_legacy_v1"
+                )
+                await self._conn.commit()
+                legacy_ct_migrated = True
+
         # Upgrade pre-V3.1.2 draft `decision_evaluations` (which lacked `evaluation_id` PK / `action_id`)
         async with self._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='decision_evaluations'"
@@ -210,6 +227,38 @@ class CognitiveStorageMixin:
             );
             """
         )
+
+        # Backfill any rows from legacy V1 cognitive_traces table before dropping it
+        if legacy_ct_migrated:
+            async with self._conn.execute("SELECT * FROM cognitive_traces_legacy_v1") as cur:
+                old_ct_rows = [dict(r) for r in await cur.fetchall()]
+            for r in old_ct_rows:
+                tid = str(r.get("trace_id") or f"trc_{uuid.uuid4().hex[:12]}")
+                await self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO cognitive_traces (
+                        trace_id, ts, trigger_source, pipeline_profile, input_summary,
+                        complexity, risk_level, confidence, outcome,
+                        estimated_tokens, total_latency_ms, explanation_json, trace_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        tid,
+                        float(r.get("ts") or time.time()),
+                        str(r.get("trigger_source") or "legacy"),
+                        str(r.get("pipeline_profile") or r.get("route") or "UNKNOWN"),
+                        str(r.get("input_summary") or "")[:500],
+                        str(r.get("complexity") or "simple"),
+                        str(r.get("risk_level") or "low"),
+                        float(r.get("confidence") if r.get("confidence") is not None else 0.75),
+                        str(r.get("outcome") or "completed"),
+                        int(r.get("estimated_tokens") or 0),
+                        int(r.get("total_latency_ms") or 0),
+                        str(r.get("explanation_json") or "{}"),
+                        str(r.get("trace_json") or "{}"),
+                    ),
+                )
+            await self._conn.execute("DROP TABLE IF EXISTS cognitive_traces_legacy_v1")
 
         # Backfill any rows from legacy V1 decision_evaluations table before dropping it
         if legacy_de_migrated:
