@@ -1047,6 +1047,369 @@ async def list_memory_lifecycle_months(
     )
 
 
+_VALID_CONFLICT_STATUSES: frozenset[str] = frozenset(
+    {"open", "resolved_keep_left", "resolved_keep_right", "resolved_merged", "dismissed"}
+)
+_VALID_DRIFT_STATUSES: frozenset[str] = frozenset(
+    {"candidate", "pending_owner_review", "auto_marked_stale", "accepted", "dismissed", "expired"}
+)
+_VALID_ASSERTION_STATUSES: frozenset[str] = frozenset(
+    {"active", "superseded", "revoked", "expired"}
+)
+_ALLOWED_DRIFT_EVIDENCE_KEYS: tuple[str, ...] = ("first_day", "last_day", "days", "total_days")
+
+
+def _sanitize_drift_evidence(raw_json: Any) -> list[dict[str, Any]]:
+    """Parse evidence_json and return only allowlisted quantitative evidence fields."""
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        return []
+    try:
+        parsed = json.loads(raw_json)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in parsed[:10]:
+        if isinstance(entry, dict):
+            out.append({k: entry[k] for k in _ALLOWED_DRIFT_EVIDENCE_KEYS if k in entry})
+    return out
+
+
+@router.get("/memory/conflicts", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def list_memory_conflicts(
+    request: Request,
+    status: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Read-only paginated list of memory_conflicts."""
+    if limit < 1 or limit > 100 or offset < 0:
+        raise HTTPException(status_code=400, detail="limit phải trong khoảng 1..100 và offset >= 0.")
+    if status is not None and status not in _VALID_CONFLICT_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"status '{status}' không hợp lệ. Hợp lệ: {sorted(_VALID_CONFLICT_STATUSES)}",
+        )
+
+    sup = request.app.state.supervisor
+    mem = getattr(sup, "memory_engine", None)
+    conn = getattr(mem, "_conn", None) if mem is not None else None
+    if conn is None:
+        return {"items": [], "total": 0, "limit": limit, "offset": offset, "has_more": False}
+
+    where_sql = "WHERE status = ?" if status is not None else ""
+    params_where: tuple[Any, ...] = (status,) if status is not None else ()
+
+    async with conn.execute(
+        f"SELECT COUNT(*) FROM memory_conflicts {where_sql}",
+        params_where,
+    ) as cur:
+        row_cnt = await cur.fetchone()
+        total = int(row_cnt[0] or 0) if row_cnt is not None else 0
+
+    items: list[dict[str, Any]] = []
+    async with conn.execute(
+        f"""
+        SELECT conflict_id, conflict_key, entity_id, subject, period, day_type,
+               left_layer, left_id, left_value, left_provenance,
+               right_layer, right_id, right_value, right_provenance,
+               status, resolution_note, resolved_by, detected_at, updated_at, resolved_at
+        FROM memory_conflicts
+        {where_sql}
+        ORDER BY detected_at DESC, conflict_id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (*params_where, limit, offset),
+    ) as cur:
+        for r in await cur.fetchall():
+            items.append(
+                {
+                    "conflict_id": r[0],
+                    "conflict_key": r[1],
+                    "entity_id": r[2],
+                    "subject": r[3],
+                    "period": r[4],
+                    "day_type": r[5],
+                    "left": {
+                        "layer": r[6],
+                        "id": r[7],
+                        "value": r[8],
+                        "provenance": r[9],
+                    },
+                    "right": {
+                        "layer": r[10],
+                        "id": r[11],
+                        "value": r[12],
+                        "provenance": r[13],
+                    },
+                    "status": r[14],
+                    "resolution_note": r[15],
+                    "resolved_by": r[16],
+                    "detected_at": r[17],
+                    "updated_at": r[18],
+                    "resolved_at": r[19],
+                }
+            )
+
+    return redact_sensitive_payload(
+        {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": (offset + len(items)) < total,
+        }
+    )
+
+
+@router.get("/memory/drift-events", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def list_habit_drift_events(
+    request: Request,
+    status: str | None = None,
+    entity_id: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Read-only paginated list of habit_drift_events (sanitized quantitative evidence, no raw evidence_json)."""
+    if limit < 1 or limit > 100 or offset < 0:
+        raise HTTPException(status_code=400, detail="limit phải trong khoảng 1..100 và offset >= 0.")
+    if status is not None and status not in _VALID_DRIFT_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"status '{status}' không hợp lệ. Hợp lệ: {sorted(_VALID_DRIFT_STATUSES)}",
+        )
+
+    sup = request.app.state.supervisor
+    mem = getattr(sup, "memory_engine", None)
+    conn = getattr(mem, "_conn", None) if mem is not None else None
+    if conn is None:
+        return {"items": [], "total": 0, "limit": limit, "offset": offset, "has_more": False}
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status is not None:
+        clauses.append("status = ?")
+        params.append(status)
+    if entity_id is not None and entity_id.strip():
+        clauses.append("entity_id = ?")
+        params.append(entity_id.strip())
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+
+    async with conn.execute(
+        f"SELECT COUNT(*) FROM habit_drift_events {where_sql}",
+        tuple(params),
+    ) as cur:
+        row_cnt = await cur.fetchone()
+        total = int(row_cnt[0] or 0) if row_cnt is not None else 0
+
+    items: list[dict[str, Any]] = []
+    async with conn.execute(
+        f"""
+        SELECT drift_id, drift_key, entity_id, domain, period, day_type, season,
+               baseline_ref_type, baseline_ref_id, baseline_provenance,
+               baseline_state, observed_state, status,
+               independent_days, sustained_span_days, dominance_ratio,
+               consistency_score, recent_baseline_days_7d, confidence,
+               evidence_json, stale_applied_at, dismissed_cooldown_until,
+               resolution_by, resolution_reason, created_at, updated_at, resolved_at
+        FROM habit_drift_events
+        {where_sql}
+        ORDER BY updated_at DESC, drift_id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (*params, limit, offset),
+    ) as cur:
+        for r in await cur.fetchall():
+            items.append(
+                {
+                    "drift_id": r[0],
+                    "drift_key": r[1],
+                    "entity_id": r[2],
+                    "domain": r[3],
+                    "period": r[4],
+                    "day_type": r[5],
+                    "season": r[6],
+                    "baseline_ref_type": r[7],
+                    "baseline_ref_id": r[8],
+                    "baseline_provenance": r[9],
+                    "baseline_state": r[10],
+                    "observed_state": r[11],
+                    "status": r[12],
+                    "independent_days": int(r[13] or 0),
+                    "sustained_span_days": int(r[14] or 0),
+                    "dominance_ratio": float(r[15] or 0.0),
+                    "consistency_score": float(r[16] or 0.0),
+                    "recent_baseline_days_7d": int(r[17] or 0),
+                    "confidence": float(r[18] or 0.0),
+                    "evidence": _sanitize_drift_evidence(r[19]),
+                    "stale_applied_at": r[20],
+                    "dismissed_cooldown_until": r[21],
+                    "resolution_by": r[22],
+                    "resolution_reason": r[23],
+                    "created_at": r[24],
+                    "updated_at": r[25],
+                    "resolved_at": r[26],
+                }
+            )
+
+    return redact_sensitive_payload(
+        {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": (offset + len(items)) < total,
+        }
+    )
+
+
+@router.get("/memory/assertions", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def list_owner_assertions(
+    request: Request,
+    status: str | None = None,
+    entity_id: str | None = None,
+    assertion_key: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Read-only paginated list of owner_assertions without exposing raw utterances."""
+    if limit < 1 or limit > 100 or offset < 0:
+        raise HTTPException(status_code=400, detail="limit phải trong khoảng 1..100 và offset >= 0.")
+    if status is not None and status not in _VALID_ASSERTION_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"status '{status}' không hợp lệ. Hợp lệ: {sorted(_VALID_ASSERTION_STATUSES)}",
+        )
+
+    sup = request.app.state.supervisor
+    mem = getattr(sup, "memory_engine", None)
+    conn = getattr(mem, "_conn", None) if mem is not None else None
+    if conn is None:
+        return {"items": [], "total": 0, "limit": limit, "offset": offset, "has_more": False}
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status is not None:
+        clauses.append("status = ?")
+        params.append(status)
+    if entity_id is not None and entity_id.strip():
+        clauses.append("entity_id = ?")
+        params.append(entity_id.strip())
+    if assertion_key is not None and assertion_key.strip():
+        clauses.append("assertion_key = ?")
+        params.append(assertion_key.strip())
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+
+    async with conn.execute(
+        f"SELECT COUNT(*) FROM owner_assertions {where_sql}",
+        tuple(params),
+    ) as cur:
+        row_cnt = await cur.fetchone()
+        total = int(row_cnt[0] or 0) if row_cnt is not None else 0
+
+    items: list[dict[str, Any]] = []
+    async with conn.execute(
+        f"""
+        SELECT assertion_id, assertion_key, assertion_kind, entity_id, room_id,
+               period, day_type, season, desired_value, provenance_source,
+               asserted_by, asserted_at, reason, ttl_sec, expires_at,
+               status, target_ref_type, target_ref_id, superseded_by, updated_at
+        FROM owner_assertions
+        {where_sql}
+        ORDER BY asserted_at DESC, assertion_id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (*params, limit, offset),
+    ) as cur:
+        for r in await cur.fetchall():
+            items.append(
+                {
+                    "assertion_id": r[0],
+                    "assertion_key": r[1],
+                    "assertion_kind": r[2],
+                    "entity_id": r[3],
+                    "room_id": r[4],
+                    "period": r[5],
+                    "day_type": r[6],
+                    "season": r[7],
+                    "desired_value": r[8],
+                    "provenance_source": r[9],
+                    "asserted_by": r[10],
+                    "asserted_at": r[11],
+                    "reason": r[12],
+                    "ttl_sec": r[13],
+                    "expires_at": r[14],
+                    "status": r[15],
+                    "target_ref_type": r[16],
+                    "target_ref_id": r[17],
+                    "superseded_by": r[18],
+                    "updated_at": r[19],
+                }
+            )
+
+    return redact_sensitive_payload(
+        {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": (offset + len(items)) < total,
+        }
+    )
+
+
+@router.get("/memory/assertions/{assertion_key}/history", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def get_owner_assertion_history(
+    assertion_key: str,
+    request: Request,
+) -> dict[str, Any]:
+    """Read-only chronological supersession chain for an assertion_key."""
+    sup = request.app.state.supervisor
+    mem = getattr(sup, "memory_engine", None)
+    conn = getattr(mem, "_conn", None) if mem is not None else None
+    if conn is None:
+        return {"assertion_key": assertion_key, "count": 0, "items": []}
+
+    items: list[dict[str, Any]] = []
+    async with conn.execute(
+        """
+        SELECT assertion_id, assertion_key, assertion_kind, desired_value,
+               provenance_source, asserted_by, asserted_at, expires_at,
+               status, superseded_by, reason, updated_at
+        FROM owner_assertions
+        WHERE assertion_key = ?
+        ORDER BY asserted_at ASC, assertion_id ASC
+        """,
+        (assertion_key,),
+    ) as cur:
+        for r in await cur.fetchall():
+            items.append(
+                {
+                    "assertion_id": r[0],
+                    "assertion_key": r[1],
+                    "assertion_kind": r[2],
+                    "desired_value": r[3],
+                    "provenance_source": r[4],
+                    "asserted_by": r[5],
+                    "asserted_at": r[6],
+                    "expires_at": r[7],
+                    "status": r[8],
+                    "superseded_by": r[9],
+                    "reason": r[10],
+                    "updated_at": r[11],
+                }
+            )
+
+    return redact_sensitive_payload(
+        {
+            "assertion_key": assertion_key,
+            "count": len(items),
+            "items": items,
+        }
+    )
+
+
 class ReasonRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     domain_hint: str = "general"
