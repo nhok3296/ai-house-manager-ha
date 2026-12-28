@@ -861,6 +861,74 @@ async def record_prediction_actual_api(
     return redact_sensitive_payload(res)
 
 
+class StructuredPlanCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    horizon: str
+    domain: str
+    goal: str = Field(..., min_length=1, max_length=500)
+    constraints: list[str] = Field(default_factory=list)
+    priorities: list[str] = Field(default_factory=list)
+    required_inputs: list[str] = Field(default_factory=list)
+    available_inputs: dict[str, Any] = Field(default_factory=dict)
+    preconditions: list[str] = Field(default_factory=list)
+    steps: list[dict[str, Any]] = Field(default_factory=list)
+    expected_outcome: str = ""
+    fallback: str = ""
+    deadline: float | None = None
+    verification_criteria: str = ""
+
+
+class StructuredPlanRecalcRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_inputs: dict[str, Any] = Field(default_factory=dict)
+    reason: str = Field(..., min_length=1, max_length=500)
+    progress: float | None = None
+    new_status: str | None = None
+
+
+@router.get("/plans/structured", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def list_structured_plans_api(
+    request: Request,
+    horizon: str | None = None,
+    domain: str | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    items = await sup.planning_engine.list_structured_plans(horizon=horizon, domain=domain, limit=limit)
+    return redact_sensitive_payload({"items": items, "count": len(items)})
+
+
+@router.post("/plans/structured", dependencies=[Depends(_require_scope(SCOPE_PROCESS))])
+async def create_structured_plan_api(body: StructuredPlanCreateRequest, request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        doc = await sup.planning_engine.create_structured_plan(**body.model_dump())
+        return redact_sensitive_payload(doc)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/plans/structured/{plan_id}/recalculate", dependencies=[Depends(_require_scope(SCOPE_PROCESS))])
+async def recalculate_structured_plan_api(
+    plan_id: str, body: StructuredPlanRecalcRequest, request: Request
+) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    res = await sup.planning_engine.recalculate_plan(
+        plan_id, new_inputs=body.new_inputs, reason=body.reason, progress=body.progress, new_status=body.new_status
+    )
+    if res.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy plan '{plan_id}'.")
+    return redact_sensitive_payload(res)
+
+
+@router.get("/proactive/decisions", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def get_proactive_decisions_api(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    return redact_sensitive_payload(sup.proactive_engine.get_proactive_stats())
+
+
 _LIFECYCLE_TRIGGER_SOURCES: tuple[str, ...] = (
     "lifecycle_rollup",
     "lifecycle_seal",
@@ -1046,6 +1114,7 @@ async def resume_memory_lifecycle_api(
     if not res.get("resumed"):
         raise HTTPException(status_code=500, detail="Không thể khôi phục MemoryLifecycleManager.")
     return redact_sensitive_payload(res)
+
 
 
 @router.get("/memory/lifecycle/runs", dependencies=[Depends(_require_scope(SCOPE_READ))])
@@ -1858,6 +1927,7 @@ async def resolve_memory_conflict(
     return redact_sensitive_payload(res)
 
 
+
 @router.post("/memory/drift-events/{drift_id}/resolve")
 async def resolve_habit_drift_event(
     drift_id: str,
@@ -1895,6 +1965,7 @@ async def resolve_habit_drift_event(
     if not res.get("resolved"):
         raise HTTPException(status_code=500, detail="Không thể lưu quyết định drift event (transaction chưa commit).")
     return redact_sensitive_payload(res)
+
 
 
 @router.post("/memory/assertions", status_code=201)
@@ -1997,6 +2068,7 @@ async def revoke_owner_assertion_api(
     if not res.get("revoked"):
         raise HTTPException(status_code=500, detail="Không thể thu hồi owner assertion (transaction chưa commit).")
     return redact_sensitive_payload(res)
+
 
 
 class ReasonRequest(BaseModel):

@@ -77,6 +77,8 @@ class ProactiveEngine:
         self._scan_lock = asyncio.Lock()
         self._last_emitted: dict[tuple[str, str], float] = {}
         self._last_scan_result: dict[str, Any] = {"ts": 0.0, "incidents": []}
+        self._proposal_history: list[dict[str, Any]] = []
+        self._dedup_expiry: dict[str, float] = {}
 
     def detect_anomalies(self, home_state: dict[str, Any]) -> list[ProactiveIncident]:
         """Pure 0-LLM Python detection across genuine household, energy safety, and security conditions."""
@@ -412,3 +414,88 @@ class ProactiveEngine:
 
     def get_status(self) -> dict[str, Any]:
         return dict(self._last_scan_result)
+
+    PROACTIVE_ACTIONS: tuple[str, ...] = (
+        "notify",
+        "recommend",
+        "ask_owner",
+        "execute_governed",
+        "defer",
+        "suppress",
+    )
+
+    def evaluate_proposal(
+        self,
+        *,
+        context: str,
+        reason: str,
+        priority: str = "medium",
+        confidence: float = 0.7,
+        expected_benefit: str = "",
+        risk: str = "low",
+        required_approval: bool = False,
+        expiry_sec: float = 3600.0,
+        dedup_key: str,
+        can_execute_governed: bool = False,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Select structured proactive action (notify/recommend/ask_owner/execute_governed/defer/suppress)."""
+        now = float(now_ts) if now_ts is not None else time.time()
+        conf = max(0.0, min(1.0, float(confidence)))
+        exp_ts = now + max(60.0, float(expiry_sec))
+        dkey = (dedup_key or "").strip() or f"prop_{int(now)}"
+        suppression_reason: str | None = None
+
+        prev_exp = self._dedup_expiry.get(dkey, 0.0)
+        if prev_exp > now:
+            decision = "suppress"
+            suppression_reason = "dedup_active_window"
+        elif conf < 0.45:
+            decision = "defer"
+            suppression_reason = "low_confidence"
+        elif required_approval or str(risk).lower() in ("high", "critical"):
+            decision = "ask_owner"
+        elif can_execute_governed and conf >= 0.75 and str(risk).lower() == "low":
+            decision = "execute_governed"
+        elif str(priority).lower() in ("high", "critical"):
+            decision = "notify"
+        else:
+            decision = "recommend"
+
+        if decision != "suppress":
+            self._dedup_expiry[dkey] = exp_ts
+
+        doc = {
+            "decision": decision,
+            "context": context,
+            "reason": reason,
+            "priority": priority,
+            "confidence": round(conf, 3),
+            "expected_benefit": expected_benefit,
+            "risk": risk,
+            "required_approval": bool(required_approval),
+            "expiry": exp_ts,
+            "dedup_key": dkey,
+            "suppression_reason": suppression_reason,
+            "ts": now,
+        }
+        self._proposal_history.append(doc)
+        if len(self._proposal_history) > 200:
+            self._proposal_history = self._proposal_history[-200:]
+        return doc
+
+    def get_proactive_stats(self) -> dict[str, Any]:
+        total = len(self._proposal_history)
+        by_decision: dict[str, int] = {a: 0 for a in self.PROACTIVE_ACTIONS}
+        for p in self._proposal_history:
+            d = str(p.get("decision") or "")
+            if d in by_decision:
+                by_decision[d] += 1
+        suppressed = by_decision["suppress"]
+        return {
+            "total": total,
+            "by_decision": by_decision,
+            "suppressed_count": suppressed,
+            "suppression_rate": round(suppressed / total, 4) if total > 0 else None,
+            "recent": list(self._proposal_history[-20:]),
+        }

@@ -39,6 +39,27 @@ class PlanningEngine:
                     updated_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_plans_created ON execution_plans(created_at);
+                CREATE TABLE IF NOT EXISTS structured_plans (
+                    plan_id TEXT PRIMARY KEY,
+                    horizon TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    goal TEXT NOT NULL,
+                    constraints_json TEXT NOT NULL DEFAULT '[]',
+                    priorities_json TEXT NOT NULL DEFAULT '[]',
+                    required_inputs_json TEXT NOT NULL DEFAULT '[]',
+                    preconditions_json TEXT NOT NULL DEFAULT '[]',
+                    steps_json TEXT NOT NULL DEFAULT '[]',
+                    expected_outcome TEXT NOT NULL DEFAULT '',
+                    fallback TEXT NOT NULL DEFAULT '',
+                    deadline REAL,
+                    progress REAL NOT NULL DEFAULT 0.0,
+                    status TEXT NOT NULL,
+                    verification_criteria TEXT NOT NULL DEFAULT '',
+                    recalculation_history_json TEXT NOT NULL DEFAULT '[]',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_structured_plans_horizon ON structured_plans(horizon, status);
                 """
             )
             await conn.commit()
@@ -394,3 +415,196 @@ class PlanningEngine:
             "rolled_back_count": sum(1 for r in res_list if r.allowed and r.executed),
             "results": [r.to_dict() for r in res_list],
         }
+
+    # ------------------------------------------------------------------
+    # Phase C: Multi-Horizon Structured Planning (short / medium / long)
+    # ------------------------------------------------------------------
+    VALID_HORIZONS = frozenset({"short_term", "medium_term", "long_term"})
+    VALID_PLAN_DOMAINS = frozenset(
+        {"energy", "solar_battery", "ev_charging", "consumption", "ac_comfort", "maintenance", "family_tasks"}
+    )
+
+    async def create_structured_plan(
+        self,
+        *,
+        horizon: str,
+        domain: str,
+        goal: str,
+        constraints: list[str] | None = None,
+        priorities: list[str] | None = None,
+        required_inputs: list[str] | None = None,
+        available_inputs: dict[str, Any] | None = None,
+        preconditions: list[str] | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        expected_outcome: str = "",
+        fallback: str = "",
+        deadline: float | None = None,
+        verification_criteria: str = "",
+    ) -> dict[str, Any]:
+        h = (horizon or "").strip()
+        d = (domain or "").strip()
+        if h not in self.VALID_HORIZONS:
+            raise ValueError(f"invalid_horizon:{horizon!r}")
+        if d not in self.VALID_PLAN_DOMAINS:
+            raise ValueError(f"invalid_plan_domain:{domain!r}")
+        if not (goal or "").strip():
+            raise ValueError("goal_required")
+
+        await self.initialize()
+        now = time.time()
+        req = [str(x) for x in (required_inputs or [])]
+        avail = dict(available_inputs or {})
+        missing = [k for k in req if avail.get(k) is None]
+        status = "insufficient_data" if missing else "planned"
+        plan_id = f"splan_{uuid.uuid4().hex[:12]}"
+        doc = {
+            "plan_id": plan_id,
+            "horizon": h,
+            "domain": d,
+            "goal": str(goal).strip(),
+            "constraints": [str(x) for x in (constraints or [])],
+            "priorities": [str(x) for x in (priorities or [])],
+            "required_inputs": req,
+            "preconditions": [str(x) for x in (preconditions or [])],
+            "steps": list(steps or []),
+            "expected_outcome": str(expected_outcome),
+            "fallback": str(fallback or "Giữ trạng thái an toàn và thông báo chủ nhà"),
+            "deadline": deadline,
+            "progress": 0.0,
+            "status": status,
+            "verification_criteria": str(verification_criteria or "Xác minh trạng thái thiết bị/dữ liệu thực tế"),
+            "recalculation_history": (
+                [{"ts": now, "reason": f"missing_required_inputs:{','.join(missing)}", "status": "insufficient_data"}]
+                if missing
+                else []
+            ),
+            "created_at": now,
+            "updated_at": now,
+        }
+
+        mem = self._sup.memory_engine
+        conn = getattr(mem, "_conn", None)
+        if conn is not None:
+            from house_manager.engines.sqlite_conn import require_active_tx, run_tx_retry
+
+            async def _tx(tx_conn: Any) -> tuple[str, None]:
+                require_active_tx(tx_conn)
+                await tx_conn.execute(
+                    """
+                    INSERT INTO structured_plans (
+                        plan_id, horizon, domain, goal, constraints_json, priorities_json,
+                        required_inputs_json, preconditions_json, steps_json, expected_outcome,
+                        fallback, deadline, progress, status, verification_criteria,
+                        recalculation_history_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        doc["plan_id"],
+                        doc["horizon"],
+                        doc["domain"],
+                        doc["goal"],
+                        json.dumps(doc["constraints"], ensure_ascii=False),
+                        json.dumps(doc["priorities"], ensure_ascii=False),
+                        json.dumps(doc["required_inputs"], ensure_ascii=False),
+                        json.dumps(doc["preconditions"], ensure_ascii=False),
+                        json.dumps(doc["steps"], ensure_ascii=False),
+                        doc["expected_outcome"],
+                        doc["fallback"],
+                        doc["deadline"],
+                        doc["progress"],
+                        doc["status"],
+                        doc["verification_criteria"],
+                        json.dumps(doc["recalculation_history"], ensure_ascii=False),
+                        doc["created_at"],
+                        doc["updated_at"],
+                    ),
+                )
+                return "commit", None
+
+            await run_tx_retry(conn, mem._write_lock, _tx)
+        return doc
+
+    async def recalculate_plan(
+        self,
+        plan_id: str,
+        *,
+        new_inputs: dict[str, Any] | None = None,
+        reason: str,
+        progress: float | None = None,
+        new_status: str | None = None,
+    ) -> dict[str, Any]:
+        await self.initialize()
+        mem = self._sup.memory_engine
+        conn = getattr(mem, "_conn", None)
+        if conn is None:
+            return {"status": "memory_unavailable", "updated": False}
+        from house_manager.engines.sqlite_conn import require_active_tx, run_tx_retry
+
+        now = time.time()
+
+        async def _tx(tx_conn: Any) -> tuple[str, dict[str, Any]]:
+            require_active_tx(tx_conn)
+            async with tx_conn.execute("SELECT * FROM structured_plans WHERE plan_id = ?", (plan_id,)) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return "commit", {"status": "not_found", "updated": False}
+            req = json.loads(row["required_inputs_json"] or "[]")
+            hist = json.loads(row["recalculation_history_json"] or "[]")
+            inp = dict(new_inputs or {})
+            missing = [k for k in req if inp.get(k) is None] if req and inp else []
+            eff_status = new_status or ("insufficient_data" if missing else "recalculated")
+            eff_prog = float(row["progress"]) if progress is None else max(0.0, min(1.0, float(progress)))
+            hist.append({"ts": now, "reason": str(reason or "condition_changed"), "changed_keys": sorted(inp.keys()), "status": eff_status})
+            await tx_conn.execute(
+                """
+                UPDATE structured_plans
+                SET status = ?, progress = ?, recalculation_history_json = ?, updated_at = ?
+                WHERE plan_id = ?
+                """,
+                (eff_status, eff_prog, json.dumps(hist, ensure_ascii=False), now, plan_id),
+            )
+            return "commit", {
+                "status": eff_status,
+                "updated": True,
+                "plan_id": plan_id,
+                "progress": eff_prog,
+                "recalculation_history": hist,
+            }
+
+        res = await run_tx_retry(conn, mem._write_lock, _tx)
+        return dict(res.get("payload") or {}) if res["outcome"] == "committed" else {"status": "failed", "updated": False}
+
+    async def list_structured_plans(
+        self, *, horizon: str | None = None, domain: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        await self.initialize()
+        conn = getattr(self._sup.memory_engine, "_conn", None)
+        if conn is None:
+            return []
+        clauses, params = [], []
+        if horizon:
+            clauses.append("horizon = ?")
+            params.append(horizon)
+        if domain:
+            clauses.append("domain = ?")
+            params.append(domain)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        async with conn.execute(
+            f"SELECT * FROM structured_plans {where} ORDER BY created_at DESC LIMIT ?",
+            (*params, max(1, min(limit, 100))),
+        ) as cur:
+            rows = await cur.fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            for src, dst in (
+                ("constraints_json", "constraints"),
+                ("priorities_json", "priorities"),
+                ("required_inputs_json", "required_inputs"),
+                ("preconditions_json", "preconditions"),
+                ("steps_json", "steps"),
+                ("recalculation_history_json", "recalculation_history"),
+            ):
+                d[dst] = json.loads(d.pop(src, "[]") or "[]")
+            out.append(d)
+        return out
