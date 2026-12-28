@@ -24,6 +24,28 @@ ALLOWED_ASSERTION_KINDS: frozenset[str] = frozenset(
 )
 ALLOWED_PROVENANCE_SOURCES: frozenset[str] = frozenset({"explicit_user_chat", "manual_owner_api"})
 MAX_TEMPORARY_TTL_SEC: float = 86400.0
+MERGED_NOTE_ENVELOPE_VERSION: int = 1
+
+
+def parse_conflict_resolution_note(
+    raw_note: str | None, *, status: str | None = None
+) -> tuple[str | None, str | None]:
+    """Extract (merged_value, resolution_note) from versioned envelope; preserve legacy plain text."""
+    if raw_note is None:
+        return None, None
+    if status == "resolved_merged" and isinstance(raw_note, str) and raw_note.startswith("{"):
+        try:
+            obj = json.loads(raw_note)
+        except Exception:
+            return None, raw_note
+        if (
+            isinstance(obj, dict)
+            and obj.get("v") == MERGED_NOTE_ENVELOPE_VERSION
+            and isinstance(obj.get("merged_value"), str)
+            and isinstance(obj.get("resolution_note"), str)
+        ):
+            return obj["merged_value"], obj["resolution_note"]
+    return None, raw_note
 
 
 class OwnerAssertionAuthError(PermissionError):
@@ -442,7 +464,15 @@ class OwnerAssertionEngine:
 
         note_clean = (resolution_note or "").strip()[:500]
         if res_choice == "resolved_merged" and mv_clean is not None:
-            persisted_note = f"merged_value={mv_clean}" + (f"; {note_clean}" if note_clean else "")
+            persisted_note = json.dumps(
+                {
+                    "v": MERGED_NOTE_ENVELOPE_VERSION,
+                    "merged_value": mv_clean,
+                    "resolution_note": note_clean,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
         else:
             persisted_note = note_clean
 
@@ -487,7 +517,7 @@ class OwnerAssertionEngine:
                 "resolved": True,
                 "resolved_by": resolved_by,
                 "resolved_at": now_ep,
-                "resolution_note": persisted_note,
+                "resolution_note": note_clean,
             }
             if mv_clean is not None:
                 payload["merged_value"] = mv_clean

@@ -358,3 +358,139 @@ async def test_25b_drift_resolve_assertions_protection_and_rollback(
                 assert (await cur.fetchone())[0] == "revoked"
     finally:
         await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_25b_structured_merged_value_roundtrip_legacy_and_remaining_rollbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mem = MemoryEngine(db_path=str(tmp_path / "gov25b_merged.db"))
+    await mem.initialize()
+    try:
+        async def _seed(tx_conn: Any) -> tuple[str, None]:
+            require_active_tx(tx_conn)
+            await tx_conn.execute(
+                """
+                INSERT INTO memory_conflicts (
+                    conflict_id, conflict_key, entity_id, subject,
+                    left_layer, left_id, left_value, left_provenance,
+                    right_layer, right_id, right_value, right_provenance,
+                    status, resolution_note, resolved_by, detected_at, updated_at, resolved_at
+                ) VALUES
+                ('cnf_m1', 'ck_m1', 'climate.ac_master', 'temp',
+                 'semantic_habit', 'h1', '26', 'behavioral_distill',
+                 'owner_assertion', 'a1', '24', 'manual_owner_api',
+                 'open', NULL, NULL, 1780000100.0, 1780000100.0, NULL),
+                ('cnf_m_rb', 'ck_m_rb', 'climate.ac_master', 'temp',
+                 'semantic_habit', 'h1', '26', 'behavioral_distill',
+                 'owner_assertion', 'a1', '24', 'manual_owner_api',
+                 'open', NULL, NULL, 1780000100.0, 1780000100.0, NULL),
+                ('cnf_legacy', 'ck_legacy', 'fan.living', 'speed',
+                 'semantic_habit', 'h2', 'low', 'behavioral_distill',
+                 'owner_assertion', 'a2', 'high', 'explicit_user_chat',
+                 'resolved_merged', 'merged_value=legacy_text; "keep" plain', 'owner_1',
+                 1780000050.0, 1780000050.0, 1780000050.0)
+                """
+            )
+            await tx_conn.execute(
+                """
+                INSERT INTO owner_assertions (
+                    assertion_id, assertion_key, assertion_kind, entity_id,
+                    desired_value, provenance_source, asserted_by, auth_method, asserted_at,
+                    reason, status, updated_at
+                ) VALUES
+                ('ast_act', 'k_rb_rev', 'durable_preference', 'climate.ac_master',
+                 '26', 'manual_owner_api', 'owner_1', 'primary_bearer', 1780000000.0, 'init', 'active', 1780000000.0)
+                """
+            )
+            return "commit", None
+
+        await run_tx_retry(mem._conn, mem._write_lock, _seed)
+        app = _setup_app(tmp_path, monkeypatch, mem)
+        owner_hdr = {"Authorization": "Bearer owner-tok"}
+
+        mv_tricky = '25°C — "ngủ êm"; merged_value=fake'
+        note_tricky = 'Ghi chú tiếng Việt; "nháy" & merged_value=ignored'
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("172.30.32.2", 50000)),
+            base_url="http://testserver",
+        ) as client:
+            # 1. Round-trip Unicode + delimiters + quotes + literal merged_value=
+            r_post = await client.post(
+                "/memory/conflicts/cnf_m1/resolve",
+                json={
+                    "resolution": "resolved_merged",
+                    "merged_value": mv_tricky,
+                    "resolution_note": note_tricky,
+                },
+                headers=owner_hdr,
+            )
+            assert r_post.status_code == 200
+            bp = r_post.json()
+            assert bp["merged_value"] == mv_tricky
+            assert bp["resolution_note"] == note_tricky
+
+            # 2. GET /memory/conflicts returns separate merged_value & resolution_note + preserves legacy
+            r_get = await client.get("/memory/conflicts?status=resolved_merged", headers=owner_hdr)
+            assert r_get.status_code == 200
+            by_id = {it["conflict_id"]: it for it in r_get.json()["items"]}
+            assert by_id["cnf_m1"]["merged_value"] == mv_tricky
+            assert by_id["cnf_m1"]["resolution_note"] == note_tricky
+            assert by_id["cnf_legacy"]["merged_value"] is None
+            assert by_id["cnf_legacy"]["resolution_note"] == 'merged_value=legacy_text; "keep" plain'
+
+            # 3. Rollback on resolve_conflict mid-tx error
+            orig_execute = mem._conn.execute
+
+            def _boom_conflict(sql: str, *args: Any, **kwargs: Any) -> Any:
+                if "UPDATE memory_conflicts" in sql and "SET status =" in sql:
+                    raise RuntimeError("boom_conflict_tx")
+                return orig_execute(sql, *args, **kwargs)
+
+            with patch.object(mem._conn, "execute", side_effect=_boom_conflict):
+                rc_err = await client.post(
+                    "/memory/conflicts/cnf_m_rb/resolve",
+                    json={"resolution": "resolved_merged", "merged_value": "25"},
+                    headers=owner_hdr,
+                )
+                assert rc_err.status_code == 500
+            async with mem._conn.execute("SELECT status, resolution_note FROM memory_conflicts WHERE conflict_id='cnf_m_rb'") as cur:
+                row_c = await cur.fetchone()
+            assert row_c[0] == "open" and row_c[1] is None
+
+            # 4. Rollback on create_assertion mid-tx error (after superseding prior row)
+            def _boom_create(sql: str, *args: Any, **kwargs: Any) -> Any:
+                if "INSERT INTO owner_assertions" in sql:
+                    raise RuntimeError("boom_create_tx")
+                return orig_execute(sql, *args, **kwargs)
+
+            with patch.object(mem._conn, "execute", side_effect=_boom_create):
+                ra_err = await client.post(
+                    "/memory/assertions",
+                    json={"assertion_key": "k_rb_rev", "assertion_kind": "durable_preference", "desired_value": "24"},
+                    headers=owner_hdr,
+                )
+                assert ra_err.status_code == 500
+            async with mem._conn.execute("SELECT status, superseded_by FROM owner_assertions WHERE assertion_id='ast_act'") as cur:
+                row_a = await cur.fetchone()
+            assert row_a[0] == "active" and row_a[1] is None
+
+            # 5. Rollback on revoke_assertion_by_key mid-tx error
+            def _boom_revoke(sql: str, *args: Any, **kwargs: Any) -> Any:
+                if "UPDATE owner_assertions" in sql and "SET status = 'revoked'" in sql:
+                    raise RuntimeError("boom_revoke_tx")
+                return orig_execute(sql, *args, **kwargs)
+
+            with patch.object(mem._conn, "execute", side_effect=_boom_revoke):
+                rr_err = await client.post(
+                    "/memory/assertions/k_rb_rev/revoke",
+                    json={"reason": "cancel"},
+                    headers=owner_hdr,
+                )
+                assert rr_err.status_code == 500
+            async with mem._conn.execute("SELECT status, reason FROM owner_assertions WHERE assertion_id='ast_act'") as cur:
+                row_r = await cur.fetchone()
+            assert row_r[0] == "active" and row_r[1] == "init"
+    finally:
+        await mem.close()

@@ -1109,6 +1109,8 @@ async def list_memory_conflicts(
         row_cnt = await cur.fetchone()
         total = int(row_cnt[0] or 0) if row_cnt is not None else 0
 
+    from house_manager.engines.owner_assertions import parse_conflict_resolution_note
+
     items: list[dict[str, Any]] = []
     async with conn.execute(
         f"""
@@ -1124,6 +1126,7 @@ async def list_memory_conflicts(
         (*params_where, limit, offset),
     ) as cur:
         for r in await cur.fetchall():
+            merged_val, clean_note = parse_conflict_resolution_note(r[15], status=r[14])
             items.append(
                 {
                     "conflict_id": r[0],
@@ -1145,7 +1148,8 @@ async def list_memory_conflicts(
                         "provenance": r[13],
                     },
                     "status": r[14],
-                    "resolution_note": r[15],
+                    "merged_value": merged_val,
+                    "resolution_note": clean_note,
                     "resolved_by": r[16],
                     "detected_at": r[17],
                     "updated_at": r[18],
