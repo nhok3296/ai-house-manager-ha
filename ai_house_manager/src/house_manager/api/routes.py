@@ -941,6 +941,14 @@ class FamilyItemCreateRequest(BaseModel):
     category: str = "note"
     title: str
     payload: dict[str, Any] = Field(default_factory=dict)
+    assigned_to: str | None = None
+    due_date: str | None = None
+    reminder_at: str | None = None
+    recurrence: str = "none"
+
+
+class FamilyItemCompleteRequest(BaseModel):
+    note: str = ""
 
 
 @router.get("/family/items")
@@ -977,12 +985,46 @@ async def create_family_item_api(
             category=body.category,
             title=body.title,
             payload=body.payload,
+            assigned_to=body.assigned_to,
+            due_date=body.due_date,
+            reminder_at=body.reminder_at,
+            recurrence=body.recurrence,
         )
         return redact_sensitive_payload(res)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/family/items/{item_id}/complete")
+async def complete_family_item_api(
+    item_id: str,
+    body: FamilyItemCompleteRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(_require_scope(SCOPE_READ)),
+) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        res = await sup.family_intelligence.complete_item(principal, item_id, note=body.note)
+        return redact_sensitive_payload(res)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/family/reminders")
+async def list_family_reminders_api(
+    request: Request,
+    principal: AuthPrincipal = Depends(_require_scope(SCOPE_READ)),
+) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        res = await sup.family_intelligence.list_due_reminders(principal)
+        return redact_sensitive_payload(res)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 _LIFECYCLE_TRIGGER_SOURCES: tuple[str, ...] = (

@@ -312,20 +312,58 @@ class ProactiveEngine:
             notifications_sent = 0
 
             for inc in detected:
+                dkey = f"{inc.topic_key}:{inc.entity_id or ''}"
                 if (
                     learning is not None
                     and inc.severity not in ("critical",)
                     and await learning.is_suggestion_suppressed(inc.topic_key, inc.entity_id)
                 ):
+                    self.evaluate_proposal(
+                        context=inc.title,
+                        reason=inc.summary,
+                        priority=inc.severity,
+                        confidence=min(1.0, inc.score / 100.0),
+                        expected_benefit="Giảm thông báo lặp không mong muốn",
+                        risk="low",
+                        dedup_key=dkey,
+                        suppressed_by_rejection=True,
+                        now_ts=now,
+                    )
                     suppressed.append({"topic_key": inc.topic_key, "entity_id": inc.entity_id, "reason": "user_rejected_history"})
                     continue
 
                 if self._is_in_cooldown(inc, now):
+                    self.evaluate_proposal(
+                        context=inc.title,
+                        reason=inc.summary,
+                        priority=inc.severity,
+                        confidence=min(1.0, inc.score / 100.0),
+                        expected_benefit="Tránh spam trong cooldown",
+                        risk="low",
+                        dedup_key=dkey,
+                        suppressed_by_cooldown=True,
+                        now_ts=now,
+                    )
                     suppressed.append({"topic_key": inc.topic_key, "entity_id": inc.entity_id, "reason": "cooldown"})
                     continue
 
+                cd = self._critical_cooldown if inc.severity in ("high", "critical") else self._advisory_cooldown
+                prop = self.evaluate_proposal(
+                    context=inc.title,
+                    reason=inc.summary,
+                    priority=inc.severity,
+                    confidence=min(1.0, inc.score / 100.0),
+                    expected_benefit=inc.summary[:120],
+                    risk="high" if inc.severity == "critical" else "low",
+                    required_approval=bool(inc.suggested_actions),
+                    expiry_sec=cd,
+                    dedup_key=dkey,
+                    can_execute_governed=bool(inc.suggested_actions),
+                    now_ts=now,
+                )
                 self._last_emitted[(inc.topic_key, str(inc.entity_id or ""))] = now
                 entry: dict[str, Any] = inc.to_dict()
+                entry["proactive_decision"] = prop["decision"]
                 entry["zalo_sent"] = False
                 entry["plan"] = None
                 entry["reasoning"] = None
@@ -437,6 +475,8 @@ class ProactiveEngine:
         expiry_sec: float = 3600.0,
         dedup_key: str,
         can_execute_governed: bool = False,
+        suppressed_by_rejection: bool = False,
+        suppressed_by_cooldown: bool = False,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
         """Select structured proactive action (notify/recommend/ask_owner/execute_governed/defer/suppress)."""
@@ -447,7 +487,10 @@ class ProactiveEngine:
         suppression_reason: str | None = None
 
         prev_exp = self._dedup_expiry.get(dkey, 0.0)
-        if prev_exp > now:
+        if suppressed_by_rejection:
+            decision = "suppress"
+            suppression_reason = "user_rejected_history"
+        elif suppressed_by_cooldown or prev_exp > now:
             decision = "suppress"
             suppression_reason = "dedup_active_window"
         elif conf < 0.45:

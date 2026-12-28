@@ -28,20 +28,33 @@ class SelfObservabilityEngine:
         conn = getattr(mem, "_conn", None) if mem is not None else None
 
         trace_count = 0
+        avg_latency_ms: float | None = None
+        estimated_tokens_total = 0
         eval_total = 0
         action_success_count = 0
+        action_failure_count = 0
         action_verified_count = 0
+        decision_total = 0
+        decision_success_count = 0
         plan_total = 0
         plan_completed = 0
 
         if conn is not None:
             try:
                 async with conn.execute(
-                    "SELECT COUNT(*) FROM cognitive_traces WHERE created_at >= ?",
+                    """
+                    SELECT COUNT(*),
+                           AVG(total_latency_ms),
+                           SUM(COALESCE(estimated_tokens, 0))
+                    FROM cognitive_traces WHERE ts >= ?
+                    """,
                     (since_ts,),
                 ) as cur:
                     row = await cur.fetchone()
-                    trace_count = int(row[0]) if row else 0
+                    if row:
+                        trace_count = int(row[0] or 0)
+                        avg_latency_ms = round(float(row[1]), 2) if (row[1] is not None and trace_count > 0) else None
+                        estimated_tokens_total = int(row[2] or 0)
             except Exception:
                 trace_count = 0
 
@@ -50,9 +63,10 @@ class SelfObservabilityEngine:
                     """
                     SELECT COUNT(*),
                            SUM(CASE WHEN action_success = 1 THEN 1 ELSE 0 END),
+                           SUM(CASE WHEN action_success = 0 THEN 1 ELSE 0 END),
                            SUM(CASE WHEN verified = 1 THEN 1 ELSE 0 END)
                     FROM decision_evaluations
-                    WHERE created_at >= ? AND action_success IS NOT NULL
+                    WHERE ts >= ? AND action_success IS NOT NULL
                     """,
                     (since_ts,),
                 ) as cur:
@@ -60,9 +74,27 @@ class SelfObservabilityEngine:
                     if row:
                         eval_total = int(row[0] or 0)
                         action_success_count = int(row[1] or 0)
-                        action_verified_count = int(row[2] or 0)
+                        action_failure_count = int(row[2] or 0)
+                        action_verified_count = int(row[3] or 0)
             except Exception:
                 eval_total = 0
+
+            try:
+                async with conn.execute(
+                    """
+                    SELECT COUNT(*),
+                           SUM(CASE WHEN verdict IN ('success', 'advisory', 'blocked_safe', 'pending_approval') THEN 1 ELSE 0 END)
+                    FROM decision_evaluations
+                    WHERE ts >= ?
+                    """,
+                    (since_ts,),
+                ) as cur:
+                    row = await cur.fetchone()
+                    if row:
+                        decision_total = int(row[0] or 0)
+                        decision_success_count = int(row[1] or 0)
+            except Exception:
+                decision_total = 0
 
             try:
                 async with conn.execute(
@@ -106,14 +138,20 @@ class SelfObservabilityEngine:
                 lifecycle_status = None
 
         action_success_rate = (round(action_success_count / eval_total, 4) if eval_total > 0 else None)
+        action_failure_rate = (round(action_failure_count / eval_total, 4) if eval_total > 0 else None)
         action_verified_rate = (round(action_verified_count / eval_total, 4) if eval_total > 0 else None)
+        decision_success_rate = (round(decision_success_count / decision_total, 4) if decision_total > 0 else None)
         plan_completion_rate = (round(plan_completed / plan_total, 4) if plan_total > 0 else None)
 
+        pred_count = int(pred_metrics.get("total") or pred_metrics.get("sample_count") or 0)
+        pro_count = int(proactive_stats.get("total") or 0)
         has_any_data = (
             trace_count > 0
             or eval_total > 0
+            or decision_total > 0
             or plan_total > 0
-            or int(pred_metrics.get("sample_count") or 0) > 0
+            or pred_count > 0
+            or pro_count > 0
         )
 
         return {
@@ -121,9 +159,14 @@ class SelfObservabilityEngine:
             "status": "ok" if has_any_data else "insufficient_data",
             "cognitive": {
                 "trace_count": trace_count,
+                "decision_count": decision_total,
+                "decision_success_rate": decision_success_rate,
                 "evaluated_action_count": eval_total,
                 "action_success_rate": action_success_rate,
+                "action_failure_rate": action_failure_rate,
                 "action_verified_rate": action_verified_rate,
+                "avg_latency_ms": avg_latency_ms,
+                "estimated_tokens_total": estimated_tokens_total,
             },
             "planning": {
                 "structured_plan_count": plan_total,

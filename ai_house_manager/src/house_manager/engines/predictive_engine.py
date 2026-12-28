@@ -77,6 +77,37 @@ class PredictiveEngine:
                 """
             )
             await conn.commit()
+        await self._load_calibration_from_history()
+
+    async def _load_calibration_from_history(self) -> None:
+        conn = getattr(self._memory, "_conn", None)
+        if conn is None:
+            return
+        try:
+            async with conn.execute(
+                """
+                SELECT prediction_type, predicted_value, actual_observed
+                FROM predictions
+                WHERE evaluation_status = 'evaluated'
+                  AND predicted_value IS NOT NULL
+                  AND actual_observed IS NOT NULL
+                ORDER BY generated_at ASC
+                LIMIT 200
+                """
+            ) as cur:
+                rows = await cur.fetchall()
+        except Exception:
+            return
+        bias: dict[str, float] = {}
+        for r in rows:
+            ptype = str(r[0])
+            pred_val = float(r[1])
+            actual_val = float(r[2])
+            signed_err = actual_val - pred_val
+            prev = float(bias.get(ptype, 0.0))
+            step = max(-0.05, min(0.05, (signed_err / max(1.0, abs(pred_val))) * 0.1))
+            bias[ptype] = max(-0.25, min(0.25, prev + step))
+        self._calibration_bias.update(bias)
 
     def _compute_raw_forecast(
         self,
@@ -206,24 +237,45 @@ class PredictiveEngine:
                 "epistemic_kind": "prediction",
             }
         else:
-            val, rng, conf, assumptions, dq = self._compute_raw_forecast(ptype, inp, float(horizon_sec))
-            doc = {
-                "prediction_id": pred_id,
-                "prediction_type": ptype,
-                "input_data_refs": refs,
-                "generated_at": now_ep,
-                "horizon_sec": float(horizon_sec),
-                "predicted_value": val,
-                "predicted_range": rng,
-                "confidence": conf,
-                "model_version": PREDICTION_MODEL_VERSION,
-                "assumptions": assumptions,
-                "data_quality": dq,
-                "actual_observed": None,
-                "prediction_error": None,
-                "evaluation_status": "pending",
-                "epistemic_kind": "prediction",
-            }
+            try:
+                val, rng, conf, assumptions, dq = self._compute_raw_forecast(ptype, inp, float(horizon_sec))
+                if val is not None and not math.isfinite(float(val)):
+                    raise ValueError("non_finite_forecast")
+                doc = {
+                    "prediction_id": pred_id,
+                    "prediction_type": ptype,
+                    "input_data_refs": refs,
+                    "generated_at": now_ep,
+                    "horizon_sec": float(horizon_sec),
+                    "predicted_value": val,
+                    "predicted_range": rng,
+                    "confidence": conf,
+                    "model_version": PREDICTION_MODEL_VERSION,
+                    "assumptions": assumptions,
+                    "data_quality": dq,
+                    "actual_observed": None,
+                    "prediction_error": None,
+                    "evaluation_status": "pending",
+                    "epistemic_kind": "prediction",
+                }
+            except (TypeError, ValueError) as exc:
+                doc = {
+                    "prediction_id": pred_id,
+                    "prediction_type": ptype,
+                    "input_data_refs": refs,
+                    "generated_at": now_ep,
+                    "horizon_sec": float(horizon_sec),
+                    "predicted_value": None,
+                    "predicted_range": [],
+                    "confidence": 0.0,
+                    "model_version": PREDICTION_MODEL_VERSION,
+                    "assumptions": [f"invalid_inputs:{exc}"],
+                    "data_quality": "insufficient_data",
+                    "actual_observed": None,
+                    "prediction_error": None,
+                    "evaluation_status": "insufficient_data",
+                    "epistemic_kind": "prediction",
+                }
 
         if persist:
             conn = getattr(self._memory, "_conn", None)
@@ -398,8 +450,59 @@ class PredictiveEngine:
             }
         return {
             "total": total_all,
+            "sample_count": total_all,
             "evaluated": eval_all,
             "insufficient_data": ins_all,
             "mae": round(weighted_err / eval_all, 4) if eval_all > 0 else None,
             "by_type": by_type,
         }
+
+    async def generate_energy_bundle(
+        self,
+        home_state: dict[str, Any] | None,
+        *,
+        horizon_sec: float = 3600.0,
+        persist: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        """Generate solar, consumption, battery SOC, and EV demand forecasts from home_state."""
+        hs = dict(home_state or {})
+        en = dict(hs.get("energy") or {})
+        pv_kw = en.get("pv_power_kw")
+        load_kw = en.get("load_power_kw")
+        soc = en.get("battery_soc_pct")
+        pv_w = (float(pv_kw) * 1000.0) if pv_kw is not None else en.get("pv_power_w")
+        load_w = (float(load_kw) * 1000.0) if load_kw is not None else en.get("load_power_w")
+        local_hour = hs.get("local_hour")
+        ev_conn = en.get("ev_connected", hs.get("ev_connected"))
+        ev_soc = en.get("ev_soc_pct", hs.get("ev_soc_pct"))
+
+        bundle: dict[str, dict[str, Any]] = {}
+        bundle["solar_production"] = await self.generate_prediction(
+            "solar_production",
+            inputs={"pv_power_w": pv_w, "local_hour": local_hour},
+            input_data_refs=["energy.pv_power_kw", "local_hour"],
+            horizon_sec=horizon_sec,
+            persist=persist,
+        )
+        bundle["household_consumption"] = await self.generate_prediction(
+            "household_consumption",
+            inputs={"load_power_w": load_w},
+            input_data_refs=["energy.load_power_kw"],
+            horizon_sec=horizon_sec,
+            persist=persist,
+        )
+        bundle["battery_soc"] = await self.generate_prediction(
+            "battery_soc",
+            inputs={"battery_soc_pct": soc, "load_power_w": load_w, "pv_power_w": pv_w},
+            input_data_refs=["energy.battery_soc_pct", "energy.load_power_kw", "energy.pv_power_kw"],
+            horizon_sec=horizon_sec,
+            persist=persist,
+        )
+        bundle["ev_charging_demand"] = await self.generate_prediction(
+            "ev_charging_demand",
+            inputs={"ev_connected": ev_conn, **({"ev_soc_pct": ev_soc} if ev_soc is not None else {})},
+            input_data_refs=["energy.ev_connected"],
+            horizon_sec=horizon_sec,
+            persist=persist,
+        )
+        return bundle

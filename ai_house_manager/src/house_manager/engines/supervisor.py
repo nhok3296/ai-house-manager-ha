@@ -166,7 +166,7 @@ class Supervisor:
 
         self.predictive_engine = PredictiveEngine(self.memory_engine)
         self.family_intelligence = FamilyIntelligenceEngine(self.memory_engine)
-        self.task_tracker = ConversationTaskTracker()
+        self.task_tracker = ConversationTaskTracker(self.memory_engine)
         self.observability_engine = SelfObservabilityEngine(self)
         self.approval_queue.on_resolution(self.learning_engine.record_approval_feedback)
         # Phase 1.4: Reflection, 6-Source Causal Attribution & 0-LLM Decision Explainability
@@ -520,6 +520,7 @@ class Supervisor:
         await self.learning_engine.initialize()
         await self.predictive_engine.initialize()
         await self.family_intelligence.initialize()
+        await self.task_tracker.initialize()
         await self.planning_engine.initialize()
         if hasattr(self.memory_engine, "prune_old_records"):
             await self.memory_engine.prune_old_records()

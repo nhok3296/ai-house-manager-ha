@@ -5241,12 +5241,15 @@
         const cog = data?.cognitive || {};
         const pln = data?.planning || {};
         const prd = data?.predictions || {};
+        const pro = data?.proactive || {};
         const fmtRate = (v) => (v === null || v === undefined) ? '—' : (Math.round(Number(v) * 1000) / 10) + '%';
         const cards = [
           ['Cognitive Traces (24h)', String(cog.trace_count ?? 0)],
           ['Tỷ lệ thực thi đạt', fmtRate(cog.action_success_rate)],
           ['Kế hoạch hoàn tất', `${pln.completed_count ?? 0}/${pln.structured_plan_count ?? 0}`],
-          ['Mẫu dự báo', String(prd.sample_count ?? 0)],
+          ['Mẫu dự báo', String(prd.total ?? prd.sample_count ?? 0)],
+          ['Độ trễ TB (ms)', cog.avg_latency_ms != null ? String(cog.avg_latency_ms) : '—'],
+          ['Chặn trùng lặp chủ động', fmtRate(pro.suppression_rate)],
         ];
         grid.innerHTML = cards.map(([k, v]) =>
           `<div style="padding:10px; border-radius:8px; border:1px solid var(--border); background:var(--surface-2);">` +

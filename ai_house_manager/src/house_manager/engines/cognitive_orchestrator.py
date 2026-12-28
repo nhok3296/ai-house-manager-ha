@@ -111,6 +111,7 @@ class CognitiveOrchestrator:
 
         if routing.profile == PROFILE_FULL_PLANNING:
             plan_out = await self.process_planning(goal=msg_clean, home_state=hs, execute=True, trace_id=trace_id, routing_override=routing, owner_id=owner_id)
+            if hasattr(sup, "task_tracker"): sup.task_tracker.start_or_update_task(session_id, intent=routing.profile, known_slots={"goal": msg_clean[:80]}); sup.task_tracker.record_step_outcome(session_id, step_ok=plan_out.get("status") != "error_fail_closed", verified=plan_out.get("status") == "completed", insufficient_data=plan_out.get("status") == "insufficient_data")
             reply = f"Đã lập kế hoạch '{plan_out.get('goal')}' ({len(plan_out.get('actions') or [])} bước đề xuất) → trạng thái: {plan_out.get('status')}."
             if hasattr(sup.memory_engine, "log_chat_message"):
                 await sup.memory_engine.log_chat_message("assistant", reply, session_id=session_id, actions=plan_out.get("results") or [], metadata={"trace_id": trace_id, "pipeline_profile": routing.profile})
@@ -131,7 +132,7 @@ class CognitiveOrchestrator:
                 stages.extend(["GATE", "ACT", "VERIFY"])
                 disp = await sup.dispatch_governed_actions(rr.proposed_actions, server_origin="ai_proactive", origin_grant=sup._ai_origin_grant, summary=f"Suy luận: {msg_clean[:80]}", reason=rr.root_cause, trace_id=trace_id, home_state=hs)
                 exec_res, pending = disp["exec_results"], disp["pending_approval"]
-            stages.append("REFLECT")
+            stages.extend(["EVALUATE", "REFLECT"])
             self._reflect_exec(exec_res, trace_id, rr.root_cause)
             reply = rr.clarifying_question if rr.needs_clarification else (rr.analysis or rr.root_cause)
             non_exec = ("needs_clarification", "clarify", reply) if rr.needs_clarification else (("advisory", "advisory", rr.root_cause) if not exec_res and pending is None else None)
@@ -142,6 +143,7 @@ class CognitiveOrchestrator:
 
         try:
             house_ctx = await self._ctx_builder.build_chat_context(msg_clean, home_state=hs, situational_context=sit_ctx, data_quality=dq)
+            stages.append("RETRIEVE_MEMORY")
             res = await sup.ai_brain.chat_butler(msg_clean, house_ctx, history=eff_hist)
         except Exception as exc:
             logger.error("CHAT_DIRECT_CONTROL fail-closed error: %s", exc)
@@ -157,7 +159,7 @@ class CognitiveOrchestrator:
             disp = await sup.dispatch_governed_actions(ChatContextBuilder.sanitize_chat_actions(raw_actions), server_origin="chat_ai_extracted", origin_grant=sup._chat_origin_grant, summary=f"Lệnh từ Chat: {msg_clean[:100]}", reason="Lệnh được AI trích xuất từ cuộc hội thoại Chat", trace_id=trace_id, ai_meta=chat_meta, home_state=hs)
             exec_res, pending_approval = disp["exec_results"], disp["pending_approval"]
         reply, vision_out, exec_dicts = await self._ctx_builder.finalize_chat_turn(msg_clean=msg_clean, session_id=session_id, reply=str(res.get("reply") or ""), house_ctx=house_ctx, llm_res=res, raw_actions=raw_actions, exec_res=exec_res, pending_approval=pending_approval, captured_pref=pref, trace_id=trace_id, profile=routing.profile)
-        stages.append("REFLECT")
+        stages.extend(["EVALUATE", "REFLECT"])
         refs = self._reflect_exec(exec_res, trace_id, msg_clean)
         outcome = "error" if res.get("error") else ("pending_approval" if pending_approval else (refs[0]["verdict"] if refs else "advisory"))
         if hasattr(sup, "task_tracker"): sup.task_tracker.record_step_outcome(session_id, step_ok=not bool(res.get("error")), verified=bool(exec_res and all(getattr(r, "verified", False) for r in exec_res)), failure_reason=str(res.get("error")) if res.get("error") else None)
@@ -219,7 +221,7 @@ class CognitiveOrchestrator:
             stages.extend(["DECIDE", "GATE", "ACT", "VERIFY"])
             disp = await sup.dispatch_governed_actions(incident.suggested_actions, server_origin="ai_proactive", origin_grant=sup._ai_origin_grant, summary=incident.title, reason=incident.summary, trace_id=trace_id, home_state=hs)
             exec_res, pending = disp["exec_results"], disp["pending_approval"]
-        stages.append("REFLECT")
+        stages.extend(["EVALUATE", "REFLECT"])
         refs = self._reflect_exec(exec_res, trace_id, incident.summary)
         outcome = plan_dict.get("status") if isinstance(plan_dict, dict) else ("pending_approval" if pending else (refs[0]["verdict"] if refs else ("deferred_disconnected" if not routing.allow_execution else "advisory")))
         await self._save_trace(trace_id=trace_id, t0=t0, routing=routing, input_summary=f"Proactive[{incident.topic_key}]: {incident.title}", outcome=str(outcome), confidence=0.85, sit_ctx=sit_ctx, dq=dq, stages_run=stages, exec_results=exec_res or (plan_dict.get("results") if isinstance(plan_dict, dict) else None), non_exec_verdict=("advisory", "advisory", incident.summary) if not exec_res and pending is None and plan_dict is None else None)
@@ -236,13 +238,13 @@ class CognitiveOrchestrator:
         try:
             hs, sit_ctx, dq, ha_conn = self._observe(home_state)
             routing = routing_override or self._router.route(trigger_source="planning", message=goal, home_state=hs, situational_context=sit_ctx, kill_switch_active=sup.kill_switch_active, ha_connected=ha_conn)
-            plan_doc = await sup.planning_engine.build_and_run_energy_optimization_plan(goal=goal, home_state=hs, execute=execute, trace_id=eff_tid, record_trace=False)
+            plan_doc = await sup.planning_engine.build_and_run_energy_optimization_plan(goal=goal, home_state=hs, execute=execute, trace_id=eff_tid, record_trace=False, owner_id=owner_id)
         except Exception as exc:
             logger.error("process_planning fail-closed error: %s", exc)
             fb = routing_override or RoutingDecision(PROFILE_FAST_REFUSE_OR_DEFER, "planning", ("OBSERVE", "PLAN", "DECIDE"), ("REFLECT",), "complex", "high", False, 0, False, f"Fail-closed: {exc}")
             await self._save_trace(trace_id=eff_tid, t0=t0, routing=fb, input_summary=f"Plan: {goal}", outcome="error_fail_closed", confidence=0.0, sit_ctx=None, dq=None, stages_run=["OBSERVE", "PLAN", "REFLECT"], extra_unknowns=[str(exc)], non_exec_verdict=("blocked_safe", "safety_refusal", str(exc)), owner_id=owner_id)
             return {"plan_id": None, "trace_id": eff_tid, "pipeline_profile": fb.profile, "goal": goal, "status": "error_fail_closed", "steps": [], "actions": [], "results": [], "pending_approval": None, "error": str(exc)}
-        await self._save_trace(trace_id=eff_tid, t0=t0, routing=routing, input_summary=f"Plan: {goal}", outcome=str(plan_doc.get("status") or "completed"), confidence=0.85 if dq.ha_connected else 0.3, sit_ctx=sit_ctx, dq=dq, stages_run=["OBSERVE", "UNDERSTAND", "PLAN", "DECIDE", "GATE", "ACT", "VERIFY", "REFLECT"], exec_results=plan_doc.get("results") or [], owner_id=owner_id)
+        await self._save_trace(trace_id=eff_tid, t0=t0, routing=routing, input_summary=f"Plan: {goal}", outcome=str(plan_doc.get("status") or "completed"), confidence=0.85 if dq.ha_connected else 0.3, sit_ctx=sit_ctx, dq=dq, stages_run=list(UNIFIED_PIPELINE_STAGES), exec_results=plan_doc.get("results") or [], owner_id=owner_id)
         plan_doc["trace_id"], plan_doc["pipeline_profile"] = eff_tid, routing.profile
         return plan_doc
 

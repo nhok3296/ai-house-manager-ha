@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -30,8 +32,115 @@ class ConversationTaskTracker:
     continuation, and honest completion/failure verification per session.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, memory_engine: Any = None) -> None:
+        self._memory = memory_engine
         self._sessions: dict[str, dict[str, Any]] = {}
+
+    async def initialize(self) -> None:
+        conn = getattr(self._memory, "_conn", None)
+        lock = getattr(self._memory, "_write_lock", None)
+        if conn is None or lock is None:
+            return
+        async with lock:
+            await conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS conversation_tasks (
+                    session_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    intent TEXT NOT NULL,
+                    known_slots_json TEXT NOT NULL DEFAULT '{}',
+                    missing_slots_json TEXT NOT NULL DEFAULT '[]',
+                    total_steps INTEGER NOT NULL DEFAULT 1,
+                    completed_steps INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    verified_completion INTEGER NOT NULL DEFAULT 0,
+                    failure_reason TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            await conn.commit()
+        await self.load_tasks()
+
+    async def load_tasks(self) -> None:
+        conn = getattr(self._memory, "_conn", None)
+        if conn is None:
+            return
+        try:
+            async with conn.execute("SELECT * FROM conversation_tasks") as cur:
+                rows = await cur.fetchall()
+        except Exception:
+            return
+        for r in rows:
+            d = dict(r)
+            self._sessions[d["session_id"]] = {
+                "task_id": d["task_id"],
+                "session_id": d["session_id"],
+                "intent": d["intent"],
+                "known_slots": json.loads(d["known_slots_json"] or "{}"),
+                "missing_slots": json.loads(d["missing_slots_json"] or "[]"),
+                "total_steps": int(d["total_steps"] or 1),
+                "completed_steps": int(d["completed_steps"] or 0),
+                "status": d["status"],
+                "verified_completion": bool(d["verified_completion"]),
+                "failure_reason": d["failure_reason"],
+                "created_at": d["created_at"],
+                "updated_at": d["updated_at"],
+            }
+
+    async def persist_task(self, session_id: str) -> None:
+        sid = str(session_id or "default").strip() or "default"
+        task = self._sessions.get(sid)
+        conn = getattr(self._memory, "_conn", None)
+        lock = getattr(self._memory, "_write_lock", None)
+        if task is None or conn is None or lock is None:
+            return
+        async with lock:
+            await conn.execute(
+                """
+                INSERT INTO conversation_tasks (
+                    session_id, task_id, intent, known_slots_json, missing_slots_json,
+                    total_steps, completed_steps, status, verified_completion,
+                    failure_reason, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    task_id=excluded.task_id,
+                    intent=excluded.intent,
+                    known_slots_json=excluded.known_slots_json,
+                    missing_slots_json=excluded.missing_slots_json,
+                    total_steps=excluded.total_steps,
+                    completed_steps=excluded.completed_steps,
+                    status=excluded.status,
+                    verified_completion=excluded.verified_completion,
+                    failure_reason=excluded.failure_reason,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    task["session_id"],
+                    task["task_id"],
+                    task["intent"],
+                    json.dumps(task.get("known_slots") or {}, ensure_ascii=False),
+                    json.dumps(task.get("missing_slots") or [], ensure_ascii=False),
+                    int(task.get("total_steps") or 1),
+                    int(task.get("completed_steps") or 0),
+                    task["status"],
+                    1 if task.get("verified_completion") else 0,
+                    task.get("failure_reason"),
+                    task["created_at"],
+                    task["updated_at"],
+                ),
+            )
+            await conn.commit()
+
+    def _schedule_persist(self, sid: str) -> None:
+        if getattr(self._memory, "_conn", None) is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self.persist_task(sid))
+        except RuntimeError:
+            pass
 
     def start_or_update_task(
         self,
@@ -57,6 +166,7 @@ class ConversationTaskTracker:
             existing["missing_slots"] = remaining_missing
             existing["status"] = "awaiting_clarification" if remaining_missing else "in_progress"
             existing["updated_at"] = _utc_now()
+            self._schedule_persist(sid)
             return dict(existing)
 
         slots = {k: v for k, v in dict(known_slots or {}).items() if v is not None}
@@ -76,6 +186,7 @@ class ConversationTaskTracker:
             "updated_at": _utc_now(),
         }
         self._sessions[sid] = task
+        self._schedule_persist(sid)
         return dict(task)
 
     def build_clarification_prompt(self, session_id: str) -> str | None:
@@ -110,6 +221,7 @@ class ConversationTaskTracker:
             task["verified_completion"] = False
             task["failure_reason"] = failure_reason or "insufficient_data"
             task["updated_at"] = _utc_now()
+            self._schedule_persist(sid)
             return dict(task)
 
         if not step_ok:
@@ -117,6 +229,7 @@ class ConversationTaskTracker:
             task["verified_completion"] = False
             task["failure_reason"] = failure_reason or "step_execution_failed"
             task["updated_at"] = _utc_now()
+            self._schedule_persist(sid)
             return dict(task)
 
         task["completed_steps"] = min(task["total_steps"], int(task.get("completed_steps", 0)) + 1)
@@ -130,6 +243,7 @@ class ConversationTaskTracker:
         else:
             task["status"] = "in_progress"
         task["updated_at"] = _utc_now()
+        self._schedule_persist(sid)
         return dict(task)
 
     def get_task(self, session_id: str) -> dict[str, Any] | None:

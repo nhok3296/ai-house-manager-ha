@@ -56,12 +56,17 @@ class PlanningEngine:
                     status TEXT NOT NULL,
                     verification_criteria TEXT NOT NULL DEFAULT '',
                     recalculation_history_json TEXT NOT NULL DEFAULT '[]',
+                    owner_id TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_structured_plans_horizon ON structured_plans(horizon, status);
                 """
             )
+            async with conn.execute("PRAGMA table_info(structured_plans)") as cur:
+                cols = {str(r[1]) for r in await cur.fetchall()}
+            if "owner_id" not in cols:
+                await conn.execute("ALTER TABLE structured_plans ADD COLUMN owner_id TEXT")
             await conn.commit()
 
     async def _save_plan(self, plan: dict[str, Any]) -> None:
@@ -233,6 +238,8 @@ class PlanningEngine:
         execute: bool = True,
         trace_id: str | None = None,
         record_trace: bool = True,
+        owner_id: str | None = None,
+        horizon: str = "short_term",
     ) -> dict[str, Any]:
         """Build a transparent 6-step rainy-day/low-SOC energy plan respecting occupant comfort and safety invariants."""
         hs = home_state if home_state is not None else self._sup.get_home_state()
@@ -392,10 +399,65 @@ class PlanningEngine:
             }
         )
 
-        if not execute:
-            return {"plan_id": None, "goal": goal, "status": "preview", "steps": steps, "actions": actions}
+        # Phase B/C integration: generate real predictions (marked epistemic_kind='prediction', never fact)
+        pred_bundle: dict[str, Any] = {}
+        pred_eng = getattr(self._sup, "predictive_engine", None)
+        if pred_eng is not None and hasattr(pred_eng, "generate_energy_bundle"):
+            try:
+                pred_bundle = await pred_eng.generate_energy_bundle(hs, persist=True)
+                steps.append(
+                    {
+                        "step": 4.5,
+                        "name": "Dự báo PV, tiêu thụ, SOC pin & nhu cầu sạc EV (epistemic_kind=prediction)",
+                        "status": "done",
+                        "summary": ", ".join(
+                            f"{k}={v.get('predicted_value') if v.get('evaluation_status') != 'insufficient_data' else 'insufficient_data'}"
+                            for k, v in pred_bundle.items()
+                        ),
+                        "predictions": pred_bundle,
+                    }
+                )
+            except Exception as exc:
+                logger.debug("PredictiveEngine bundle skipped in plan: %s", exc)
 
-        return await self.execute_multi_step_plan(
+        eff_horizon = horizon if horizon in self.VALID_HORIZONS else "short_term"
+        avail_inputs = {
+            k: v
+            for k, v in {
+                "pv_power_kw": en.get("pv_power_kw"),
+                "load_power_kw": en.get("load_power_kw"),
+                "battery_soc_pct": en.get("battery_soc_pct"),
+            }.items()
+            if v is not None
+        }
+        s_plan = await self.create_structured_plan(
+            horizon=eff_horizon,
+            domain="solar_battery",
+            goal=goal,
+            constraints=["no_modbus_or_inverter_write", "respect_comfort_and_protected_entities"],
+            priorities=["safety_first", "pv_self_consumption", "occupant_comfort"],
+            required_inputs=["pv_power_kw", "load_power_kw", "battery_soc_pct"],
+            available_inputs=avail_inputs,
+            preconditions=["ha_telemetry_trustworthy" if telemetry_trustworthy else "telemetry_untrusted"],
+            steps=steps,
+            expected_outcome=f"Đề xuất {len(actions)} hành động an toàn; dự báo chỉ dùng tham khảo",
+            fallback="Giữ nguyên trạng thái thiết bị và thông báo chủ nhà nếu thiếu dữ liệu",
+            owner_id=owner_id,
+        )
+
+        if not execute:
+            return {
+                "plan_id": None,
+                "structured_plan_id": s_plan["plan_id"],
+                "structured_plan_status": s_plan["status"],
+                "predictions": pred_bundle,
+                "goal": goal,
+                "status": "preview" if s_plan["status"] != "insufficient_data" else "insufficient_data",
+                "steps": steps,
+                "actions": actions,
+            }
+
+        exec_doc = await self.execute_multi_step_plan(
             goal=goal,
             steps=steps,
             actions=actions,
@@ -405,6 +467,16 @@ class PlanningEngine:
             trace_id=trace_id,
             record_trace=record_trace,
         )
+        exec_doc["structured_plan_id"] = s_plan["plan_id"]
+        exec_doc["predictions"] = pred_bundle
+        await self.recalculate_plan(
+            s_plan["plan_id"],
+            new_inputs=avail_inputs,
+            reason=f"execution_status:{exec_doc.get('status')}",
+            progress=1.0 if exec_doc.get("status") in ("completed", "advisory_only") else 0.5,
+            new_status=str(exec_doc.get("status") or "planned"),
+        )
+        return exec_doc
 
     async def rollback_plan(self, plan_id: str) -> dict[str, Any]:
         """Roll back all executed actions associated with `plan_id` via SingleAutonomyGate."""
@@ -440,6 +512,7 @@ class PlanningEngine:
         fallback: str = "",
         deadline: float | None = None,
         verification_criteria: str = "",
+        owner_id: str | None = None,
     ) -> dict[str, Any]:
         h = (horizon or "").strip()
         d = (domain or "").strip()
@@ -478,6 +551,7 @@ class PlanningEngine:
                 if missing
                 else []
             ),
+            "owner_id": str(owner_id).strip() if owner_id else None,
             "created_at": now,
             "updated_at": now,
         }
@@ -495,8 +569,8 @@ class PlanningEngine:
                         plan_id, horizon, domain, goal, constraints_json, priorities_json,
                         required_inputs_json, preconditions_json, steps_json, expected_outcome,
                         fallback, deadline, progress, status, verification_criteria,
-                        recalculation_history_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        recalculation_history_json, owner_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         doc["plan_id"],
@@ -515,6 +589,7 @@ class PlanningEngine:
                         doc["status"],
                         doc["verification_criteria"],
                         json.dumps(doc["recalculation_history"], ensure_ascii=False),
+                        doc["owner_id"],
                         doc["created_at"],
                         doc["updated_at"],
                     ),
