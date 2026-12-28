@@ -2,7 +2,7 @@ app:
   name: "AI House Manager"
   version: "3.5.0"
   # readonly | stage2_basic | full_auto
-  default_mode: "readonly"
+  default_mode: "full_auto"
   bind_host: "127.0.0.1"
   bind_port: 8765
 
