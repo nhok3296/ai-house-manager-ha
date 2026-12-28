@@ -1237,13 +1237,52 @@ class Supervisor:
                 return True
         return False
 
-    async def run_manager_cycle(self, manager_name: str, *, trace_id: str | None = None) -> dict[str, Any]:
-        """Run one analyze -> policy -> action cycle for a specific manager with guaranteed cognitive trace linkage."""
-        manager = self.managers.get(manager_name)
-        if not manager:
-            raise ValueError(f"Unknown manager: {manager_name}")
-        is_standalone = trace_id is None
-        eff_trace_id = trace_id or f"trc_{uuid.uuid4().hex[:12]}"
+    async def _build_supervisor_memory_context(
+        self,
+        *,
+        domain: str | None = None,
+        query: str = "",
+        snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read-only, fail-safe memory_context builder for Supervisor snapshots & manager cycles."""
+        empty: dict[str, Any] = {
+            "active_owner_assertions": [],
+            "verified_habits_and_lessons": [],
+            "behavioral_clean_evidence": [],
+            "legacy_memories": [],
+            "open_conflicts": [],
+            "counts": {
+                "active_owner_assertions": 0,
+                "verified_habits_and_lessons": 0,
+                "behavioral_clean_evidence": 0,
+                "legacy_memories": 0,
+                "open_conflicts": 0,
+            },
+        }
+        mem_conn = getattr(getattr(self, "memory_engine", None), "_conn", None)
+        if mem_conn is None:
+            return empty
+        try:
+            from house_manager.engines.memory_context_adapter import build_memory_context, derive_vn_context_dims
+
+            snap = snapshot if isinstance(snapshot, dict) else self.context_engine.build_snapshot()
+            season_name = (snap.get("season") or {}).get("name") if isinstance(snap, dict) else None
+            period_now, day_type_now = derive_vn_context_dims()
+            return await build_memory_context(
+                mem_conn,
+                query=query,
+                domain=domain,
+                period=period_now,
+                day_type=day_type_now,
+                season=season_name,
+            )
+        except Exception as exc:
+            logger.debug("Supervisor _build_supervisor_memory_context fail-safe fallback: %s", exc)
+            return empty
+
+    async def build_manager_snapshot(self, manager_name: str = "home_manager") -> dict[str, Any]:
+        """Build a manager snapshot with tiered memory_context & provenance (0 DB writes)."""
+        from house_manager.engines.memory_context_adapter import summarize_memory_context_provenance
 
         snapshot = self.context_engine.build_snapshot()
         respect_sec = float(self.config.settings.get("supervisor", {}).get("climate_user_override_respect_sec", 1800))
@@ -1265,6 +1304,20 @@ class Supervisor:
                 snapshot["learned_preferences"] = await self.memory_engine.get_learned_preferences()
             except Exception:
                 pass
+        mem_ctx = await self._build_supervisor_memory_context(snapshot=snapshot)
+        snapshot["memory_context"] = mem_ctx
+        snapshot["memory_provenance"] = summarize_memory_context_provenance(mem_ctx)
+        return snapshot
+
+    async def run_manager_cycle(self, manager_name: str, *, trace_id: str | None = None) -> dict[str, Any]:
+        """Run one analyze -> policy -> action cycle for a specific manager with guaranteed cognitive trace linkage."""
+        manager = self.managers.get(manager_name)
+        if not manager:
+            raise ValueError(f"Unknown manager: {manager_name}")
+        is_standalone = trace_id is None
+        eff_trace_id = trace_id or f"trc_{uuid.uuid4().hex[:12]}"
+
+        snapshot = await self.build_manager_snapshot(manager_name)
         recent_events = self.event_engine.get_recent_events(limit=30)
         plan = await manager.evaluate(self.ai_brain, snapshot, recent_events)
         plan_dict = plan.to_dict()
