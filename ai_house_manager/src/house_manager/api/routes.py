@@ -929,6 +929,13 @@ async def get_proactive_decisions_api(request: Request) -> dict[str, Any]:
     return redact_sensitive_payload(sup.proactive_engine.get_proactive_stats())
 
 
+@router.get("/observability/metrics", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def get_observability_metrics_api(request: Request, window_hours: int = 24) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    data = await sup.observability_engine.compute_metrics(window_hours=window_hours)
+    return redact_sensitive_payload(data)
+
+
 class FamilyItemCreateRequest(BaseModel):
     visibility: str = "shared_family"
     category: str = "note"

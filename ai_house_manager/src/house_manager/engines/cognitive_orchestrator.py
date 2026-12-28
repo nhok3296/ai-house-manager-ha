@@ -22,8 +22,31 @@ from house_manager.engines.policy_engine import ProposedAction
 logger = logging.getLogger(__name__)
 
 
+UNIFIED_PIPELINE_STAGES: tuple[str, ...] = (
+    "OBSERVE",
+    "UNDERSTAND",
+    "RETRIEVE_MEMORY",
+    "REASON",
+    "PREDICT",
+    "PLAN",
+    "DECIDE",
+    "ACT",
+    "VERIFY",
+    "EVALUATE",
+    "REFLECT",
+)
+
+
 class CognitiveOrchestrator:
     """Thin selective pipeline orchestrator unifying Observe..Reflect across all AI House Manager flows."""
+
+    def describe_unified_pipeline(self) -> dict[str, Any]:
+        return {
+            "stages": list(UNIFIED_PIPELINE_STAGES),
+            "selective_routing": True,
+            "fail_closed": True,
+            "single_autonomy_gate": True,
+        }
 
     def __init__(self, supervisor: Any, router: CognitiveRouter | None = None, ctx_builder: ChatContextBuilder | None = None) -> None:
         self._sup = supervisor

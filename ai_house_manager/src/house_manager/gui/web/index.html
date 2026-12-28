@@ -1822,6 +1822,19 @@
           </div>
 
           <!-- MEMORY GOVERNANCE PANEL (PHASE 2.5C) -->
+          <div id="view-self_observability" style="margin-top:16px;">
+            <div class="card">
+              <div class="card-head">
+                <span class="card-label">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+                  Tự quan sát &amp; Dự báo (Self-Observability)
+                </span>
+                <span class="badge badge-muted" id="obs-status-badge">Đang tải...</span>
+              </div>
+              <div id="obs-metrics-grid" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; font-size:12.5px;"></div>
+            </div>
+          </div>
+
           <div id="view-memory_governance" style="margin-top:16px;">
             <div class="card">
               <div class="card-head">
@@ -5214,12 +5227,48 @@
       loadOwnerCandidates();
     }
 
+    async function loadSelfObservability() {
+      const badge = $('obs-status-badge');
+      const grid = $('obs-metrics-grid');
+      if (!grid) return;
+      try {
+        const data = await api('/observability/metrics?window_hours=24');
+        const st = String(data?.status || 'insufficient_data');
+        if (badge) {
+          badge.textContent = st === 'ok' ? 'Hoạt động (24h)' : 'Chưa đủ dữ liệu';
+          badge.className = 'badge ' + (st === 'ok' ? 'badge-ok' : 'badge-muted');
+        }
+        const cog = data?.cognitive || {};
+        const pln = data?.planning || {};
+        const prd = data?.predictions || {};
+        const fmtRate = (v) => (v === null || v === undefined) ? '—' : (Math.round(Number(v) * 1000) / 10) + '%';
+        const cards = [
+          ['Cognitive Traces (24h)', String(cog.trace_count ?? 0)],
+          ['Tỷ lệ thực thi đạt', fmtRate(cog.action_success_rate)],
+          ['Kế hoạch hoàn tất', `${pln.completed_count ?? 0}/${pln.structured_plan_count ?? 0}`],
+          ['Mẫu dự báo', String(prd.sample_count ?? 0)],
+        ];
+        grid.innerHTML = cards.map(([k, v]) =>
+          `<div style="padding:10px; border-radius:8px; border:1px solid var(--border); background:var(--surface-2);">` +
+          `<div style="color:var(--text-muted); font-size:11px;">${esc(k)}</div>` +
+          `<div style="font-size:15px; font-weight:600; margin-top:4px;">${esc(v)}</div></div>`
+        ).join('');
+      } catch (err) {
+        if (badge) {
+          badge.textContent = 'Không tải được';
+          badge.className = 'badge badge-muted';
+        }
+        grid.innerHTML = `<div style="color:var(--text-muted);">${esc(err?.message || 'Lỗi tải observability')}</div>`;
+      }
+    }
+
     async function refreshMemoryGovernance(force = false) {
       const nowMs = Date.now();
       if (!force && (nowMs - MG_STATE.lastFetchMs) < 30000) return;
       MG_STATE.lastFetchMs = nowMs;
       await loadGovernanceCapabilities();
       await Promise.all([
+        loadSelfObservability(),
         loadGovernanceConflicts(),
         loadGovernanceDrift(),
         loadGovernanceAssertions(),

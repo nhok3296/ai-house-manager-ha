@@ -162,10 +162,12 @@ class Supervisor:
         from house_manager.engines.predictive_engine import PredictiveEngine
         from house_manager.engines.family_intelligence import FamilyIntelligenceEngine
         from house_manager.engines.conversation_task_tracker import ConversationTaskTracker
+        from house_manager.engines.observability_engine import SelfObservabilityEngine
 
         self.predictive_engine = PredictiveEngine(self.memory_engine)
         self.family_intelligence = FamilyIntelligenceEngine(self.memory_engine)
         self.task_tracker = ConversationTaskTracker()
+        self.observability_engine = SelfObservabilityEngine(self)
         self.approval_queue.on_resolution(self.learning_engine.record_approval_feedback)
         # Phase 1.4: Reflection, 6-Source Causal Attribution & 0-LLM Decision Explainability
         _prov_cfg = config.settings.get("provenance") or {}
