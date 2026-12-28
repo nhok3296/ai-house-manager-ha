@@ -135,6 +135,7 @@ class ActionGateway:
         )
         self._memory: Any = None
         self._notifier: Any = None
+        self._audit_logger: Any = None
         # Track recent AI actions for user-override detection & rollback:
         # entity_id -> {"before": str|None, "after": str|None, "domain": str, "ts": float}
         self._recent_ai_targets: dict[str, dict[str, Any]] = {}
@@ -145,6 +146,27 @@ class ActionGateway:
         # Phase 1.2: strict 1-to-1 capability identity binding with SingleAutonomyGate (zero fallback!)
         self._gate_token: _GateExecutionToken = _GateExecutionToken(_GATE_TOKEN_MINT_KEY)
         self._bound_gate: Any | None = None
+
+    def attach_audit_logger(self, audit_logger: Any) -> None:
+        self._audit_logger = audit_logger
+
+    def _emit_audit(self, action: ProposedAction, *, stage: str, verification_status: str, trace_id: str | None = None, policy_decision: str | None = None, ha_result: dict[str, Any] | None = None, exception: BaseException | str | None = None, timeout: bool = False) -> None:
+        if self._audit_logger is None:
+            return
+        self._audit_logger.emit(
+            event_type="action_gateway",
+            engine="ActionGateway",
+            stage=stage,
+            trace_id=trace_id,
+            principal=action.command_origin or action.manager,
+            trigger_source=action.manager,
+            policy_decision=policy_decision,
+            action={"domain": action.domain, "service": action.full_service, "entity_id": action.entity_id, "data": dict(action.data or {})},
+            ha_result=ha_result,
+            verification_status=verification_status,
+            timeout=timeout,
+            exception=exception,
+        )
 
     @property
     def is_gate_bound(self) -> bool:
@@ -621,6 +643,7 @@ class ActionGateway:
                         action.entity_id,
                         decision_reason,
                     )
+                    self._emit_audit(action, stage="GATE", verification_status="BLOCKED_SAFE", trace_id=trace_id, policy_decision=decision_reason)
                     res = ActionExecutionResult(
                         allowed=False,
                         executed=False,
@@ -983,6 +1006,8 @@ class ActionGateway:
                 action.entity_id,
                 err_msg,
             )
+            is_to = isinstance(exc, (httpx.ReadTimeout, asyncio.TimeoutError))
+            self._emit_audit(action, stage="ACT", verification_status="TIMEOUT" if is_to else "FAILED", trace_id=trace_id, policy_decision=policy_reason, exception=exc, timeout=is_to)
             return ActionExecutionResult(
                 allowed=True,
                 executed=False,
@@ -1081,6 +1106,14 @@ class ActionGateway:
             before_state,
             after_state,
             verified,
+        )
+        self._emit_audit(
+            action,
+            stage="VERIFY",
+            verification_status="VERIFIED" if verified else "UNVERIFIED",
+            trace_id=trace_id,
+            policy_decision=policy_reason,
+            ha_result={"before_state": before_state, "after_state": after_state, "ha_context_id": ha_context_id},
         )
         return ActionExecutionResult(
             allowed=True,

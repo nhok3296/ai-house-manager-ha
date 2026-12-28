@@ -22,6 +22,7 @@ from house_manager.api.routes import router
 from house_manager.config import AppConfig
 from house_manager.engines.action_gateway import ActionGateway
 from house_manager.engines.ai_brain import AIBrain
+from house_manager.engines.audit_logger import get_correlation_id, reset_correlation_id, set_correlation_id
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.event_engine import EventEngine
 from house_manager.engines.memory_engine import MemoryEngine
@@ -240,43 +241,50 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def api_auth_middleware(request: Request, call_next):
-        env_token = os.getenv("API_SECRET_TOKEN", "").strip() or config.env.api_secret_token
-        scoped_tokens = getattr(app.state, "cognitive_api_tokens", None)
-        provenance_settings = getattr(app.state, "provenance_settings", None)
-        sup_ref = getattr(app.state, "supervisor", None)
-        sup_cfg = getattr(sup_ref, "config", None) if sup_ref is not None else config
-        sup_settings = getattr(sup_cfg, "settings", None) if sup_cfg is not None else None
-        if scoped_tokens is None and isinstance(sup_settings, dict):
-            scoped_tokens = sup_settings.get("cognitive_api_tokens")
-        if provenance_settings is None and isinstance(sup_settings, dict):
-            provenance_settings = sup_settings.get("provenance")
-        denied, principal = _resolve_request_auth(
-            request,
-            env_token,
-            scoped_tokens=scoped_tokens,
-            local_peer_capability=getattr(app.state, "local_peer_capability", None),
-            provenance_settings=provenance_settings if isinstance(provenance_settings, dict) else None,
-        )
-        if denied is not None:
-            return denied
-        if principal is not None:
-            request.state.auth_principal = principal
-        limiter: _APIRateLimiter | None = getattr(app.state, "api_rate_limiter", None)
-        if limiter is not None and request.url.path != "/":
-            peer_ip = (request.client.host if request.client else "").strip()
-            allowed, retry_after = limiter.check(peer_ip, request.method, request.url.path)
-            if not allowed:
-                return JSONResponse(
-                    status_code=429,
-                    headers={"Retry-After": str(retry_after)},
-                    content={
-                        "detail": (
-                            f"Vượt quá giới hạn tần suất gọi API ({request.method} {request.url.path}). "
-                            f"Vui lòng thử lại sau {retry_after} giây."
-                        )
-                    },
-                )
-        return await call_next(request)
+        cid_token = set_correlation_id(request.headers.get("X-Correlation-ID"))
+        try:
+            env_token = os.getenv("API_SECRET_TOKEN", "").strip() or config.env.api_secret_token
+            scoped_tokens = getattr(app.state, "cognitive_api_tokens", None)
+            provenance_settings = getattr(app.state, "provenance_settings", None)
+            sup_ref = getattr(app.state, "supervisor", None)
+            sup_cfg = getattr(sup_ref, "config", None) if sup_ref is not None else config
+            sup_settings = getattr(sup_cfg, "settings", None) if sup_cfg is not None else None
+            if scoped_tokens is None and isinstance(sup_settings, dict):
+                scoped_tokens = sup_settings.get("cognitive_api_tokens")
+            if provenance_settings is None and isinstance(sup_settings, dict):
+                provenance_settings = sup_settings.get("provenance")
+            denied, principal = _resolve_request_auth(
+                request,
+                env_token,
+                scoped_tokens=scoped_tokens,
+                local_peer_capability=getattr(app.state, "local_peer_capability", None),
+                provenance_settings=provenance_settings if isinstance(provenance_settings, dict) else None,
+            )
+            if denied is not None:
+                denied.headers["X-Correlation-ID"] = get_correlation_id()
+                return denied
+            if principal is not None:
+                request.state.auth_principal = principal
+            limiter: _APIRateLimiter | None = getattr(app.state, "api_rate_limiter", None)
+            if limiter is not None and request.url.path != "/":
+                peer_ip = (request.client.host if request.client else "").strip()
+                allowed, retry_after = limiter.check(peer_ip, request.method, request.url.path)
+                if not allowed:
+                    return JSONResponse(
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after), "X-Correlation-ID": get_correlation_id()},
+                        content={
+                            "detail": (
+                                f"Vượt quá giới hạn tần suất gọi API ({request.method} {request.url.path}). "
+                                f"Vui lòng thử lại sau {retry_after} giây."
+                            )
+                        },
+                    )
+            resp = await call_next(request)
+            resp.headers["X-Correlation-ID"] = get_correlation_id()
+            return resp
+        finally:
+            reset_correlation_id(cid_token)
 
     app.include_router(router)
     return app

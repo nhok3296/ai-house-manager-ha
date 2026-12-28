@@ -936,6 +936,37 @@ async def get_observability_metrics_api(request: Request, window_hours: int = 24
     return redact_sensitive_payload(data)
 
 
+@router.get("/logs/correlation/{correlation_id}", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def get_logs_by_correlation_api(correlation_id: str, request: Request, limit: int = 200) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    al = getattr(sup, "audit_logger", None)
+    events = al.query_by_correlation(correlation_id, limit=max(1, min(limit, 500))) if al is not None else []
+    return redact_sensitive_payload({"correlation_id": correlation_id, "count": len(events), "events": events})
+
+
+@router.get("/diagnostics/bundle", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def get_diagnostic_bundle_api(
+    request: Request, correlation_id: str | None = None, window_hours: int = 24
+) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    al = getattr(sup, "audit_logger", None)
+    obs = await sup.observability_engine.compute_metrics(window_hours=window_hours)
+    traces = await sup.memory_engine.list_cognitive_traces(limit=20) if hasattr(sup.memory_engine, "list_cognitive_traces") else []
+    events = al.query_by_correlation(correlation_id, limit=200) if (al is not None and correlation_id) else []
+    return redact_sensitive_payload(
+        {
+            "mode": sup.current_mode,
+            "autonomy_mode": sup.autonomy_mode,
+            "kill_switch_active": sup.kill_switch_active,
+            "log_file": str(al.log_file) if al is not None else None,
+            "correlation_id": correlation_id,
+            "correlated_events": events,
+            "observability": obs,
+            "recent_traces": traces,
+        }
+    )
+
+
 class FamilyItemCreateRequest(BaseModel):
     visibility: str = "shared_family"
     category: str = "note"

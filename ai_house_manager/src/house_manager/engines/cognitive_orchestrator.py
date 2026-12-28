@@ -55,8 +55,8 @@ class CognitiveOrchestrator:
             v_val, dt_val, rat_val = non_exec_verdict
             eval_id = await mem.create_decision_evaluation({"trace_id": trace_id, "decision_type": dt_val, "command_origin": "chat_ai_extracted" if routing.trigger_source == "chat" else "ai_proactive", "trigger_source": routing.trigger_source, "lifecycle_kind": "blocked_before_exec" if v_val == "blocked_safe" else "advisory", "rationale": rat_val, "sufficient_evidence": v_val != "needs_clarification", "confidence": confidence, "action_success": False if v_val == "blocked_safe" else None, "verified": False if v_val == "blocked_safe" else None, "verdict": v_val, "compact_explanation": expl})
             linked["evaluation_ids"].append(eval_id)
-        if mem is not None and hasattr(mem, "tag_trace_owner"):
-            await mem.tag_trace_owner(trace_id, eff_owner)
+        if mem is not None and hasattr(mem, "tag_trace_owner"): await mem.tag_trace_owner(trace_id, eff_owner)
+        if hasattr(self._sup, "audit_logger"): self._sup.audit_logger.emit(event_type="cognitive_trace", engine="CognitiveOrchestrator", stage=",".join(stages_run), trace_id=trace_id, principal=eff_owner, trigger_source=routing.trigger_source, context_refs=list(extra_observed or []), verification_status=outcome.upper(), latency_ms=max(0, int((time.time() - t0) * 1000)), extra={"profile": routing.profile, "linked": linked})
         if mem is not None and hasattr(mem, "save_cognitive_trace"):
             await mem.save_cognitive_trace({"trace_id": trace_id, "trigger_source": routing.trigger_source, "pipeline_profile": routing.profile, "input_summary": input_summary[:500], "complexity": routing.complexity, "risk_level": routing.risk_level, "confidence": confidence, "outcome": outcome, "estimated_tokens": 0, "total_latency_ms": max(0, int((time.time() - t0) * 1000)), "explanation": expl, "trace": {"trace_id": trace_id, "owner_id": eff_owner, "stages": stages_run, "routing": routing.to_dict(), "linked": linked}})
         return eval_id

@@ -163,6 +163,13 @@ class Supervisor:
         from house_manager.engines.family_intelligence import FamilyIntelligenceEngine
         from house_manager.engines.conversation_task_tracker import ConversationTaskTracker
         from house_manager.engines.observability_engine import SelfObservabilityEngine
+        from house_manager.engines.audit_logger import StructuredAuditLogger
+        from pathlib import Path as _Path
+
+        _log_dir = getattr(config, "log_dir", None) or (_Path(getattr(config, "base_dir", ".")) / "logs")
+        self.audit_logger = StructuredAuditLogger(_log_dir)
+        if hasattr(self.action_gateway, "attach_audit_logger"):
+            self.action_gateway.attach_audit_logger(self.audit_logger)
 
         self.predictive_engine = PredictiveEngine(self.memory_engine)
         self.family_intelligence = FamilyIntelligenceEngine(self.memory_engine)
