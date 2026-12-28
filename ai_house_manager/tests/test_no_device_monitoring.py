@@ -286,7 +286,7 @@ async def test_check_5_no_monitoring_api_ui_settings_db_and_live_js_pollall(tmp_
     # Settings YAML must have NO monitoring block
     settings_data = yaml.safe_load((ADDON_ROOT / "config" / "settings.yaml").read_text(encoding="utf-8"))
     assert "monitoring" not in settings_data
-    assert settings_data["app"]["version"] == APP_VERSION == "3.5.0"
+    assert settings_data["app"]["version"] == APP_VERSION == "4.0.0"
 
     # Legacy SQLite DB containing old monitoring tables & config -> dropped cleanly on MemoryEngine.initialize()
     legacy_db = tmp_path / "legacy_upgrade.db"
@@ -335,8 +335,8 @@ async def test_check_5_no_monitoring_api_ui_settings_db_and_live_js_pollall(tmp_
             assert r_meta.status_code == 200
             meta_json = r_meta.json()
             assert "monitoring_mode" not in meta_json
-            assert meta_json["version"] == "3.5.0"
-            assert meta_json["build_info"]["version"] == "3.5.0"
+            assert meta_json["version"] == "4.0.0"
+            assert meta_json["build_info"]["version"] == "4.0.0"
 
             # Verify Web UI HTML has ZERO monitoring panels/controls/endpoints
             html = (ADDON_ROOT / "src" / "house_manager" / "gui" / "web" / "index.html").read_text(encoding="utf-8")
@@ -448,7 +448,7 @@ vm.runInContext(jsCode, ctx, { filename: 'index.html' });
             out = json.loads(run.stdout.strip().splitlines()[-1])
             assert out["errors"] == [], f"JS console errors during pollAll(): {out['errors']}"
             assert not any("/monitoring" in u for u in out["fetchedUrls"])
-            assert "v3.5.0" in out["badge"]
+            assert "v4.0.0" in out["badge"]
             assert "kết nối lại" not in out["connText"].lower()
     finally:
         await sup.stop()

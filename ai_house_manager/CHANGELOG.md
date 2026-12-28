@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.0.0 — Cognitive Architecture (Phase 2–6), Full Auto Production & Structured JSONL Logging
+- **Chế độ vận hành mặc định `full_auto`** (`config.yaml`, `config/settings.yaml`, `entrypoint.py`, `config.py`): Tự động thực thi các hành động gia đình an toàn trong allowlist qua `PolicyEngine` → `SingleAutonomyGate` → `ActionGateway` với xác minh trạng thái sau thực thi; giữ nguyên khóa cứng miền nguy hiểm (`modbus`, `lock`, `automation`, `number`, inverter/SOC/camera/Frigate) và Kill Switch.
+- **6-Layer Epistemic Memory & Self-Evaluation**: Phân tách rõ `fact` / `inference` / `prediction` (`GET /memory/6-layers`), bảo vệ `user_edited_habit` & `confirmed` lessons, không nâng quyền legacy `NULL`, và `SelfEvaluator` 0-LLM phân biệt `success`, `unverified`, `blocked_safe`, `failed`, `interrupted_unknown`.
+- **Predictive, Planning & Proactive Intelligence**: 8 loại dự báo kèm `insufficient_data` & calibration lưu bền vững; kế hoạch đa tầm `short_term`/`medium_term`/`long_term` có `owner_id` và `recalculate_plan()`; `ProactiveEngine` chống trùng lặp & ức chế đề xuất bị từ chối.
+- **Family Intelligence & Multi-Step Conversation**: Cô lập quyền `shared_family` vs `personal` theo `AuthPrincipal`, hỗ trợ giao việc, nhắc hẹn, lặp lại (`daily`/`weekly`/`monthly`), lịch sử hoàn thành, và `ConversationTaskTracker` lưu SQLite phục hồi sau restart.
+- **Self-Observability & Structured JSONL Audit Logging**: Dashboard `Self-Observability` số liệu thật (`GET /observability/metrics`), `StructuredAuditLogger` ghi JSONL xoay vòng (`house_manager_events.jsonl` + fallback), `X-Correlation-ID`, tra cứu `GET /logs/correlation/{correlation_id}` & `GET /diagnostics/bundle`, `HEALTHCHECK` Add-on `/health`.
+
 ## 3.5.0 — Nâng cấp Bản tin Dự báo Thời tiết chuyên sâu (Chất lượng không khí AQI/PM2.5, Gió cấp Beaufort, UV & Khuyến nghị cây cối)
 - **Bản tin Dự báo Thời tiết sáng đầy đủ như phát thanh viên khí tượng** (`ButlerUtilitiesEngine.build_morning_weather_briefing()`):
   - **Nhiệt độ & Thời tiết**: nhiệt độ hiện tại, biên độ thấp/cao trong ngày (hỗ trợ cả NCHMF `today_temperature`/`tonight_temperature` lẫn chuẩn HA `forecast`), độ ẩm, trạng thái tiếng Việt tự dịch đầy đủ mọi mã thời tiết chuẩn HA, khả năng mưa và lượng mưa thực tế.
