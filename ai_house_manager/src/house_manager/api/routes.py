@@ -1501,6 +1501,175 @@ async def get_memory_governance_capabilities(
     }
 
 
+def _mask_ha_user_id(uid: str) -> str:
+    s = (uid or "").strip()
+    if len(s) <= 8:
+        return "***" if s else ""
+    return f"{s[:4]}...{s[-4:]}"
+
+
+def _resolve_person_states(sup: Any) -> list[dict[str, Any]]:
+    ctx = getattr(sup, "context_engine", None)
+    if ctx is None:
+        return []
+    raw_states = ctx.get_all_states() if hasattr(ctx, "get_all_states") else getattr(ctx, "states", {})
+    if not isinstance(raw_states, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for eid, st in sorted(raw_states.items()):
+        if not str(eid).startswith("person.") or not isinstance(st, dict):
+            continue
+        attrs = st.get("attributes") if isinstance(st.get("attributes"), dict) else {}
+        uid = str(attrs.get("user_id") or "").strip()
+        fname = str(attrs.get("friendly_name") or eid)
+        out.append({"entity_id": str(eid), "friendly_name": fname, "user_id": uid})
+    return out
+
+
+class OwnerVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    person_entity_id: str | None = Field(default=None, max_length=128)
+    ha_user_id: str | None = Field(default=None, max_length=128)
+    persist: bool = False
+
+
+def _persist_owner_ids_to_settings(sup: Any, owner_ids: list[str]) -> None:
+    cfg_dir = getattr(getattr(sup, "config", None), "config_dir", None)
+    if cfg_dir is None:
+        return
+    settings_path = Path(cfg_dir) / "settings.yaml"
+    if not settings_path.exists():
+        return
+    data = yaml.safe_load(settings_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        data = {}
+    prov = data.get("provenance")
+    if not isinstance(prov, dict):
+        prov = {}
+    prov["owner_ha_user_ids"] = list(owner_ids)
+    data["provenance"] = prov
+    tmp_path = settings_path.with_suffix(".yaml.tmp")
+    tmp_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    tmp_path.replace(settings_path)
+
+
+@router.get("/memory/owner-verification/candidates", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def list_owner_verification_candidates(request: Request) -> dict[str, Any]:
+    """Read-only list of HA person.* candidates with masked user_id previews."""
+    sup = request.app.state.supervisor
+    registered = sup.get_owner_ha_user_ids() if hasattr(sup, "get_owner_ha_user_ids") else frozenset()
+    candidates = []
+    for p in _resolve_person_states(sup):
+        uid = p["user_id"]
+        candidates.append(
+            {
+                "entity_id": p["entity_id"],
+                "friendly_name": p["friendly_name"],
+                "has_user_id": bool(uid),
+                "user_id_preview": _mask_ha_user_id(uid) if uid else None,
+                "already_registered": bool(uid and uid in registered),
+            }
+        )
+    preflight = sup.get_memory_lifecycle_preflight() if hasattr(sup, "get_memory_lifecycle_preflight") else {}
+    return redact_sensitive_payload(
+        {
+            "candidates": candidates,
+            "owner_count": len(registered),
+            "preflight": preflight,
+        }
+    )
+
+
+@router.post("/memory/owner-verification/verify")
+async def verify_owner_ha_identity(
+    body: OwnerVerifyRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(_require_human_admin()),
+) -> dict[str, Any]:
+    """Human-Admin-only registration of a verified HA user_id from trusted HA person state."""
+    sup = request.app.state.supervisor
+    target_uid = (body.ha_user_id or "").strip()
+
+    if body.person_entity_id:
+        pid = body.person_entity_id.strip()
+        persons = {p["entity_id"]: p for p in _resolve_person_states(sup)}
+        match = persons.get(pid)
+        if match is None:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy entity '{pid}'.")
+        person_uid = match["user_id"]
+        if not person_uid:
+            raise HTTPException(status_code=400, detail=f"Entity '{pid}' không có attributes.user_id từ HA.")
+        if target_uid and target_uid != person_uid:
+            raise HTTPException(status_code=400, detail="ha_user_id không khớp với attributes.user_id của person.")
+        target_uid = person_uid
+
+    if not target_uid or any(ch.isspace() for ch in target_uid):
+        raise HTTPException(status_code=400, detail="Cần cung cấp person_entity_id hoặc ha_user_id hợp lệ.")
+
+    settings = sup.config.settings if isinstance(getattr(sup.config, "settings", None), dict) else {}
+    prov = settings.get("provenance")
+    if not isinstance(prov, dict):
+        prov = {}
+        settings["provenance"] = prov
+    current = list(sup.get_owner_ha_user_ids()) if hasattr(sup, "get_owner_ha_user_ids") else []
+    if target_uid not in current:
+        current.append(target_uid)
+    prov["owner_ha_user_ids"] = current
+
+    if body.persist:
+        _persist_owner_ids_to_settings(sup, current)
+
+    return redact_sensitive_payload(
+        {
+            "verified": True,
+            "verified_by": principal.human_id,
+            "owner_count": len(current),
+            "preflight": sup.get_memory_lifecycle_preflight() if hasattr(sup, "get_memory_lifecycle_preflight") else {},
+        }
+    )
+
+
+@router.post("/memory/owner-verification/remove")
+async def remove_owner_ha_identity(
+    body: OwnerVerifyRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(_require_human_admin()),
+) -> dict[str, Any]:
+    """Human-Admin-only removal of a registered HA user_id."""
+    sup = request.app.state.supervisor
+    target_uid = (body.ha_user_id or "").strip()
+    if not target_uid and body.person_entity_id:
+        persons = {p["entity_id"]: p for p in _resolve_person_states(sup)}
+        match = persons.get(body.person_entity_id.strip())
+        if match is not None:
+            target_uid = match["user_id"]
+    if not target_uid:
+        raise HTTPException(status_code=400, detail="Cần cung cấp ha_user_id hoặc person_entity_id hợp lệ.")
+
+    current = list(sup.get_owner_ha_user_ids()) if hasattr(sup, "get_owner_ha_user_ids") else []
+    if target_uid not in current:
+        raise HTTPException(status_code=404, detail="HA user_id không nằm trong danh sách owner đã đăng ký.")
+    updated = [u for u in current if u != target_uid]
+    settings = sup.config.settings if isinstance(getattr(sup.config, "settings", None), dict) else {}
+    prov = settings.get("provenance")
+    if not isinstance(prov, dict):
+        prov = {}
+        settings["provenance"] = prov
+    prov["owner_ha_user_ids"] = updated
+    if body.persist:
+        _persist_owner_ids_to_settings(sup, updated)
+
+    return redact_sensitive_payload(
+        {
+            "removed": True,
+            "removed_by": principal.human_id,
+            "owner_count": len(updated),
+            "preflight": sup.get_memory_lifecycle_preflight() if hasattr(sup, "get_memory_lifecycle_preflight") else {},
+        }
+    )
+
+
 class ConflictResolveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

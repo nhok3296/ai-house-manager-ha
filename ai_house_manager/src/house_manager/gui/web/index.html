@@ -2010,6 +2010,27 @@
                 </div>
               </div>
             </div>
+
+            <!-- D. OWNER VERIFICATION (PHASE 2.8B) -->
+            <div class="card" id="mg-owner-verification-card">
+              <div class="card-head">
+                <span class="card-label">D. Xác minh Chủ nhà (Owner Verification)</span>
+                <span class="badge badge-muted" id="mg-ov-status-badge">--</span>
+              </div>
+              <div style="font-size:12px; color:var(--text-secondary); margin-bottom:8px;">
+                Liên kết tài khoản Home Assistant (<code>person.*</code>) của chủ nhà để xác thực nguồn <code>user_manual_confirmed</code>. Không tự suy luận quyền từ <code>user_id</code>.
+              </div>
+              <div class="table-wrap">
+                <table class="audit-table">
+                  <thead>
+                    <tr><th>Entity</th><th>Tên hiển thị</th><th>HA User ID (ẩn)</th><th>Trạng thái</th><th>Thao tác</th></tr>
+                  </thead>
+                  <tbody id="tbl-mg-owner-candidates">
+                    <tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Chưa tải dữ liệu.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -5150,10 +5171,47 @@
       }
     }
 
+    async function loadOwnerCandidates() {
+      const tbody = $('tbl-mg-owner-candidates');
+      const badge = $('mg-ov-status-badge');
+      try {
+        const res = await api('/memory/owner-verification/candidates', { method: 'GET' });
+        const pf = res.preflight || {};
+        if (badge) {
+          badge.className = 'badge ' + (res.owner_count > 0 ? 'badge-ok' : 'badge-warn');
+          badge.textContent = `${Number(res.owner_count || 0)} owner (${pf.status || '--'})`;
+        }
+        const items = res.candidates || [];
+        if (!tbody) return;
+        if (!items.length) {
+          tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Chưa có entity person.* từ Home Assistant.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = items.map(it => {
+          let act = '<span style="color:var(--text-muted); font-size:11.5px;">Chỉ đọc</span>';
+          if (MG_STATE.canWrite && it.has_user_id) {
+            act = it.already_registered
+              ? `<button class="btn btn-sm mg-ov-remove" data-pid="${esc(it.entity_id)}" type="button">Gỡ quyền</button>`
+              : `<button class="btn btn-sm btn-primary mg-ov-verify" data-pid="${esc(it.entity_id)}" type="button">Xác minh</button>`;
+          }
+          return `<tr>
+            <td><code>${esc(it.entity_id)}</code></td>
+            <td>${esc(it.friendly_name)}</td>
+            <td><code>${esc(it.user_id_preview || '--')}</code></td>
+            <td>${it.already_registered ? '<span class="badge badge-ok">Đã xác minh</span>' : '<span class="badge badge-muted">Chưa đăng ký</span>'}</td>
+            <td>${act}</td>
+          </tr>`;
+        }).join('');
+      } catch (e) {
+        if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:#fca5a5;">Lỗi tải danh sách person.*: ${esc(e.message || e)}</td></tr>`;
+      }
+    }
+
     function renderGovernanceAllReadOnly() {
       loadGovernanceConflicts();
       loadGovernanceDrift();
       loadGovernanceAssertions();
+      loadOwnerCandidates();
     }
 
     async function refreshMemoryGovernance(force = false) {
@@ -5165,8 +5223,43 @@
         loadGovernanceConflicts(),
         loadGovernanceDrift(),
         loadGovernanceAssertions(),
+        loadOwnerCandidates(),
       ]);
     }
+
+    $('tbl-mg-owner-candidates')?.addEventListener('click', async (e) => {
+      const verBtn = e.target.closest('.mg-ov-verify');
+      if (verBtn) {
+        const pid = verBtn.dataset.pid;
+        if (!confirm(`Xác nhận đăng ký "${pid}" làm Owner cho provenance?`)) return;
+        try {
+          await api('/memory/owner-verification/verify', {
+            method: 'POST',
+            body: JSON.stringify({ person_entity_id: pid, persist: false }),
+          });
+          showToast('Đã xác minh Owner.', 'ok');
+          await loadOwnerCandidates();
+        } catch (err) {
+          _mgHandlePostError(err, 'Xác minh Owner');
+        }
+        return;
+      }
+      const remBtn = e.target.closest('.mg-ov-remove');
+      if (remBtn) {
+        const pid = remBtn.dataset.pid;
+        if (!confirm(`Gỡ quyền Owner của "${pid}"?`)) return;
+        try {
+          await api('/memory/owner-verification/remove', {
+            method: 'POST',
+            body: JSON.stringify({ person_entity_id: pid, persist: false }),
+          });
+          showToast('Đã gỡ quyền Owner.', 'ok');
+          await loadOwnerCandidates();
+        } catch (err) {
+          _mgHandlePostError(err, 'Gỡ quyền Owner');
+        }
+      }
+    });
 
     $('btn-mg-refresh')?.addEventListener('click', () => refreshMemoryGovernance(true));
     $('mg-conflicts-filter')?.addEventListener('change', (e) => {
