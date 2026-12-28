@@ -590,11 +590,14 @@ async def cognitive_process(
                             _extract_eval_owner(ev_list[0]) if ev_list else None
                         )
                         _assert_record_accessible(owner, principal)
-        out = await sup.cognitive_orchestrator.process_request(
-            "api_cognitive",
-            {"message": msg, "session_id": body.session_id},
-            owner_id=principal.principal_id,
-        )
+        from house_manager.engines.chat_assertion_bridge import use_caller_principal
+
+        with use_caller_principal(principal):
+            out = await sup.cognitive_orchestrator.process_request(
+                "api_cognitive",
+                {"message": msg, "session_id": body.session_id},
+                owner_id=principal.principal_id,
+            )
         if not principal.has_scope(SCOPE_READ_ALL) and isinstance(out.get("explanation"), Mapping):
             exp_tid = out["explanation"].get("trace_id")
             exp_eid = out["explanation"].get("evaluation_id")

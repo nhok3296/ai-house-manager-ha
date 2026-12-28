@@ -75,6 +75,8 @@ class CognitiveOrchestrator:
         if hasattr(sup.memory_engine, "log_chat_message"):
             await sup.memory_engine.log_chat_message("user", msg_clean, session_id=session_id)
         pref = await sup._capture_explicit_chat_preference(msg_clean)
+        from house_manager.engines.chat_assertion_bridge import run_chat_bridge_for_supervisor
+        assertion_bridge = await run_chat_bridge_for_supervisor(sup, msg_clean)
         try:
             if hasattr(sup, "context_model") and hasattr(sup.context_model, "capture_chat_context_assertions"):
                 sup.context_model.capture_chat_context_assertions(msg_clean)
@@ -85,7 +87,7 @@ class CognitiveOrchestrator:
             fb = RoutingDecision(PROFILE_FAST_REFUSE_OR_DEFER, trigger_source, ("OBSERVE", "DECIDE"), ("REFLECT",), "simple", "high", False, 0, False, f"Fail-closed: {exc}")
             reply = "Hệ thống gặp lỗi khi đánh giá ngữ cảnh nên đã dừng an toàn và không thực hiện lệnh điều khiển nào ạ."
             await self._save_trace(trace_id=trace_id, t0=t0, routing=fb, input_summary=msg_clean, outcome="error_fail_closed", confidence=0.0, sit_ctx=None, dq=None, stages_run=["OBSERVE", "REFLECT"], extra_unknowns=[str(exc)], non_exec_verdict=("blocked_safe", "safety_refusal", str(exc)), owner_id=owner_id)
-            return self._chat_resp(reply, trace_id=trace_id, profile=fb.profile, t0=t0, pref=pref, error=str(exc))
+            return self._chat_resp(reply, trace_id=trace_id, profile=fb.profile, t0=t0, pref=pref, error=str(exc), extra={"assertion_bridge": assertion_bridge})
 
         stages = ["OBSERVE", "UNDERSTAND"]
         if routing.profile == PROFILE_FAST_EXPLAIN:

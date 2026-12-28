@@ -1048,8 +1048,11 @@ async def test_provider_connection(body: ProviderTestRequest, request: Request) 
 @router.post("/ai/chat", dependencies=[Depends(_require_any_scope(SCOPE_PROCESS, SCOPE_SERVICE_CHAT_UI))])
 async def butler_chat(body: ButlerChatRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
+    from house_manager.engines.chat_assertion_bridge import use_caller_principal
+
     try:
-        return await sup.chat_with_butler(body.message, history=body.history)
+        with use_caller_principal(getattr(request.state, "auth_principal", None)):
+            return await sup.chat_with_butler(body.message, history=body.history)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
