@@ -6,9 +6,7 @@ Coordinates the unified selective pipeline:
 
 from __future__ import annotations
 
-import logging
-import time
-import uuid
+import logging, time, uuid
 from typing import Any
 
 from house_manager.engines.chat_context_builder import ChatContextBuilder
@@ -17,48 +15,26 @@ from house_manager.engines.cognitive_router import (
     PROFILE_FAST_REFUSE_OR_DEFER, PROFILE_FULL_PLANNING, CognitiveRouter, RoutingDecision,
 )
 from house_manager.engines.context_model import DataQualityEvaluator, DataQualityReport
+from house_manager.engines.conversation_task_tracker import UNIFIED_PIPELINE_STAGES
 from house_manager.engines.policy_engine import ProposedAction
 
 logger = logging.getLogger(__name__)
-
-
-UNIFIED_PIPELINE_STAGES: tuple[str, ...] = (
-    "OBSERVE",
-    "UNDERSTAND",
-    "RETRIEVE_MEMORY",
-    "REASON",
-    "PREDICT",
-    "PLAN",
-    "DECIDE",
-    "ACT",
-    "VERIFY",
-    "EVALUATE",
-    "REFLECT",
-)
 
 
 class CognitiveOrchestrator:
     """Thin selective pipeline orchestrator unifying Observe..Reflect across all AI House Manager flows."""
 
     def describe_unified_pipeline(self) -> dict[str, Any]:
-        return {
-            "stages": list(UNIFIED_PIPELINE_STAGES),
-            "selective_routing": True,
-            "fail_closed": True,
-            "single_autonomy_gate": True,
-        }
-
+        return {"stages": list(UNIFIED_PIPELINE_STAGES), "selective_routing": True, "fail_closed": True, "single_autonomy_gate": True}
     def __init__(self, supervisor: Any, router: CognitiveRouter | None = None, ctx_builder: ChatContextBuilder | None = None) -> None:
         self._sup = supervisor
         self._router = router or getattr(supervisor, "cognitive_router", None) or CognitiveRouter()
         self._ctx_builder = ctx_builder or getattr(supervisor, "chat_context_builder", None) or ChatContextBuilder(supervisor)
-
     def _observe(self, home_state: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any] | None, DataQualityReport, bool]:
         sup = self._sup
         hs = sup.autonomy_gate._live_home_state(home_state)
         sit_ctx = sup.context_model.build_context(home_state=hs) if hasattr(sup, "context_model") else None
         return hs, sit_ctx, DataQualityEvaluator.evaluate(hs, sup.context_engine.build_snapshot()), sup.autonomy_gate._is_ha_transport_connected()
-
     def _reflect_exec(self, exec_results: list[Any], trace_id: str, rationale: str) -> list[dict[str, Any]]:
         evl = getattr(self._sup, "self_evaluator", None)
         return [evl.evaluate_execution(r, trace_id=trace_id, rationale=rationale).to_dict() for r in exec_results] if evl is not None else []
@@ -127,8 +103,7 @@ class CognitiveOrchestrator:
 
         if routing.profile in (PROFILE_FAST_CLARIFY, PROFILE_FAST_REFUSE_OR_DEFER):
             reply, is_ref = str(routing.refusal_or_clarify_text or routing.reason), routing.profile == PROFILE_FAST_REFUSE_OR_DEFER
-            if hasattr(sup, "task_tracker"):
-                sup.task_tracker.start_or_update_task(session_id, intent=routing.profile, missing_slots=[] if is_ref else ["clarification"])
+            if hasattr(sup, "task_tracker"): sup.task_tracker.start_or_update_task(session_id, intent=routing.profile, missing_slots=[] if is_ref else ["clarification"])
             await self._save_trace(trace_id=trace_id, t0=t0, routing=routing, input_summary=msg_clean, outcome="blocked_safe" if is_ref else "needs_clarification", confidence=0.95, sit_ctx=sit_ctx, dq=dq, stages_run=[*stages, "DECIDE", "REFLECT"], non_exec_verdict=("blocked_safe" if is_ref else "needs_clarification", "safety_refusal" if is_ref else "clarify", routing.reason), owner_id=owner_id)
             if hasattr(sup.memory_engine, "log_chat_message"):
                 await sup.memory_engine.log_chat_message("assistant", reply, session_id=session_id, metadata={"trace_id": trace_id, "pipeline_profile": routing.profile})
@@ -185,8 +160,7 @@ class CognitiveOrchestrator:
         stages.append("REFLECT")
         refs = self._reflect_exec(exec_res, trace_id, msg_clean)
         outcome = "error" if res.get("error") else ("pending_approval" if pending_approval else (refs[0]["verdict"] if refs else "advisory"))
-        if hasattr(sup, "task_tracker"):
-            sup.task_tracker.record_step_outcome(session_id, step_ok=not bool(res.get("error")), verified=bool(exec_res and all(getattr(r, "verified", False) for r in exec_res)), failure_reason=str(res.get("error")) if res.get("error") else None)
+        if hasattr(sup, "task_tracker"): sup.task_tracker.record_step_outcome(session_id, step_ok=not bool(res.get("error")), verified=bool(exec_res and all(getattr(r, "verified", False) for r in exec_res)), failure_reason=str(res.get("error")) if res.get("error") else None)
         await self._save_trace(trace_id=trace_id, t0=t0, routing=routing, input_summary=msg_clean, outcome=outcome, confidence=0.85 if not res.get("error") else 0.25, sit_ctx=sit_ctx, dq=dq, stages_run=stages, exec_results=exec_res, extra_unknowns=[str(res["error"])] if res.get("error") else None, non_exec_verdict=("advisory", "advisory", reply[:200]) if not exec_res and pending_approval is None else None, owner_id=owner_id)
         return self._chat_resp(reply, trace_id=trace_id, profile=routing.profile, t0=t0, pref=pref, actions=exec_dicts, pending=pending_approval, vision=vision_out, provider=str(res.get("provider_used") or ""), model=str(res.get("model_used") or ""), error=res.get("error"))
 

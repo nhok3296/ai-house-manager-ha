@@ -6,6 +6,20 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+UNIFIED_PIPELINE_STAGES: tuple[str, ...] = (
+    "OBSERVE",
+    "UNDERSTAND",
+    "RETRIEVE_MEMORY",
+    "REASON",
+    "PREDICT",
+    "PLAN",
+    "DECIDE",
+    "ACT",
+    "VERIFY",
+    "EVALUATE",
+    "REFLECT",
+)
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
