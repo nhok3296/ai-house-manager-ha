@@ -824,7 +824,8 @@ class MemoryEngine(CognitiveStorageMixin):
         async with self._conn.execute(
             """
             SELECT 1 FROM user_overrides
-            WHERE entity_id = ? AND ts > ? AND COALESCE(source, 'user_manual') = 'user_manual'
+            WHERE entity_id = ? AND ts > ?
+              AND COALESCE(source, 'user_manual') IN ('user_manual', 'user_manual_confirmed')
             LIMIT 1
             """,
             (entity_id, float(since_ts)),
@@ -1444,7 +1445,8 @@ class MemoryEngine(CognitiveStorageMixin):
         cutoff = time.time() - (max(1, days) * 86400.0)
         async with self._conn.execute(
             "SELECT ts, entity_id, user_state, note, source FROM user_overrides "
-            "WHERE ts IS NOT NULL AND ts >= ? AND COALESCE(source, 'user_manual') = 'user_manual' "
+            "WHERE ts IS NOT NULL AND ts >= ? "
+            "AND COALESCE(source, 'user_manual') IN ('user_manual', 'user_manual_confirmed') "
             "ORDER BY id DESC LIMIT 400",
             (cutoff,),
         ) as cur:

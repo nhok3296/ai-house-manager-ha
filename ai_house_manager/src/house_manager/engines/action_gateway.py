@@ -77,6 +77,7 @@ class ActionExecutionResult:
     action_id: str | None = None
     attempt_id: str | None = None
     evaluation_id: str | None = None
+    ha_context_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -104,6 +105,8 @@ class ActionExecutionResult:
             out["attempt_id"] = self.attempt_id
         if self.evaluation_id is not None:
             out["evaluation_id"] = self.evaluation_id
+        if self.ha_context_id is not None:
+            out["ha_context_id"] = self.ha_context_id
         return out
 
 
@@ -135,6 +138,8 @@ class ActionGateway:
         # Track recent AI actions for user-override detection & rollback:
         # entity_id -> {"before": str|None, "after": str|None, "domain": str, "ts": float}
         self._recent_ai_targets: dict[str, dict[str, Any]] = {}
+        # Phase 1.4: bounded cache of HA context.id values produced by AI service calls (`ai_self` provenance)
+        self._recent_ai_context_ids: dict[str, float] = {}
         # Per-entity locks to prevent race conditions when concurrent flows target the same device
         self._entity_locks: dict[str, asyncio.Lock] = {}
         # Phase 1.2: strict 1-to-1 capability identity binding with SingleAutonomyGate (zero fallback!)
@@ -187,16 +192,38 @@ class ActionGateway:
         return lock
 
     def _prune_recent_ai_targets(self, max_age_sec: float = 1800.0) -> None:
-        if len(self._recent_ai_targets) <= 64:
-            return
         now = time.time()
-        expired = [
-            eid
-            for eid, info in self._recent_ai_targets.items()
-            if not info.get("in_flight") and (now - float(info.get("ts") or 0.0)) > max_age_sec
-        ]
-        for eid in expired:
-            self._recent_ai_targets.pop(eid, None)
+        if len(self._recent_ai_targets) > 64:
+            expired = [
+                eid
+                for eid, info in self._recent_ai_targets.items()
+                if not info.get("in_flight") and (now - float(info.get("ts") or 0.0)) > max_age_sec
+            ]
+            for eid in expired:
+                self._recent_ai_targets.pop(eid, None)
+        if len(self._recent_ai_context_ids) > 256:
+            cutoff = now - max(max_age_sec, 3600.0)
+            self._recent_ai_context_ids = {
+                cid: ts for cid, ts in self._recent_ai_context_ids.items() if ts >= cutoff
+            }
+
+    def record_ai_context_id(self, ctx_id: str | None, *, ts: float | None = None) -> None:
+        cid = str(ctx_id or "").strip()
+        if not cid:
+            return
+        self._recent_ai_context_ids[cid] = float(ts) if ts is not None else time.time()
+        self._prune_recent_ai_targets()
+
+    def get_known_ai_context_ids(self, max_age_sec: float = 3600.0) -> set[str]:
+        cutoff = time.time() - max(1.0, float(max_age_sec))
+        return {cid for cid, ts in self._recent_ai_context_ids.items() if ts >= cutoff}
+
+    def is_known_ai_context_id(self, ctx_id: str | None, max_age_sec: float = 3600.0) -> bool:
+        cid = str(ctx_id or "").strip()
+        if not cid:
+            return False
+        ts = self._recent_ai_context_ids.get(cid)
+        return ts is not None and (time.time() - ts) <= max(1.0, float(max_age_sec))
 
     def attach_memory(self, memory_engine: Any) -> None:
         self._memory = memory_engine
@@ -820,8 +847,13 @@ class ActionGateway:
             attempt_id = str(started.get("attempt_id") or "") or None
 
         timed_out_but_sent = False
+        ha_context_id: str | None = None
+        before_ctx_id = HARestClient.extract_context_meta(before_obj).get("id")
         try:
-            await self._ha.call_service(action.domain, action.service, service_data)
+            changed_states = await self._ha.call_service(action.domain, action.service, service_data)
+            ha_context_id = HARestClient.extract_context_id(changed_states, action.entity_id)
+            if ha_context_id:
+                self.record_ai_context_id(ha_context_id)
             self._policy.mark_executed(action, rate_limit_already_reserved=rate_limit_already_reserved)
         except Exception as exc:
             err_msg = self._format_exc(exc)
@@ -836,11 +868,23 @@ class ActionGateway:
                 )
                 verified_after_to, after_after_to = await self._verify_entity_state(action, before_obj=before_obj)
                 if verified_after_to:
+                    post_obj_to = self._context.get_state(action.entity_id)
+                    post_ctx_to = HARestClient.extract_context_meta(post_obj_to).get("id")
+                    if post_ctx_to and post_ctx_to != before_ctx_id:
+                        ha_context_id = post_ctx_to
+                        self.record_ai_context_id(ha_context_id)
                     self._policy.mark_executed(action, rate_limit_already_reserved=rate_limit_already_reserved)
                     self._recent_ai_targets[action.entity_id] = {
                         "before": before_state,
                         "after": after_after_to,
                         "domain": action.domain,
+                        "service": action.full_service,
+                        "command_origin": action.command_origin,
+                        "ha_context_id": ha_context_id,
+                        "trace_id": trace_id,
+                        "action_id": action_id,
+                        "attempt_id": attempt_id,
+                        "evaluation_id": evaluation_id,
                         "ts": time.time(),
                         "in_flight": False,
                         "executed": True,
@@ -872,6 +916,7 @@ class ActionGateway:
                             executed=True,
                             verified=True,
                             after_state=after_after_to,
+                            ha_context_id=ha_context_id,
                         )
                     if evaluation_id and self._memory is not None and hasattr(self._memory, "update_decision_evaluation_lifecycle"):
                         await self._memory.update_decision_evaluation_lifecycle(
@@ -907,6 +952,7 @@ class ActionGateway:
                         action_id=action_id,
                         attempt_id=attempt_id,
                         evaluation_id=evaluation_id,
+                        ha_context_id=ha_context_id,
                     )
                 timed_out_but_sent = True
 
@@ -961,6 +1007,12 @@ class ActionGateway:
         after_state = before_state
         if action.entity_id and action.domain not in ("notify", "zalo_bot", "tts", "script"):
             verified, after_state = await self._verify_entity_state(action, before_obj=before_obj)
+            if ha_context_id is None:
+                post_obj = self._context.get_state(action.entity_id)
+                post_ctx_id = HARestClient.extract_context_meta(post_obj).get("id")
+                if post_ctx_id and post_ctx_id != before_ctx_id:
+                    ha_context_id = post_ctx_id
+                    self.record_ai_context_id(ha_context_id)
 
         if action.entity_id:
             # Keep grace-window target even when verified=False so slow IR/Tuya echoes arriving
@@ -969,6 +1021,13 @@ class ActionGateway:
                 "before": before_state,
                 "after": after_state if verified else (action.expected_state or after_state),
                 "domain": action.domain,
+                "service": action.full_service,
+                "command_origin": action.command_origin,
+                "ha_context_id": ha_context_id,
+                "trace_id": trace_id,
+                "action_id": action_id,
+                "attempt_id": attempt_id,
+                "evaluation_id": evaluation_id,
                 "ts": time.time(),
                 "in_flight": False,
                 "executed": True,
@@ -1001,6 +1060,7 @@ class ActionGateway:
                 executed=True,
                 verified=bool(verified),
                 after_state=after_state,
+                ha_context_id=ha_context_id,
                 error=None if verified else "Trạng thái sau thực thi chưa khớp kỳ vọng",
             )
         if evaluation_id and self._memory is not None and hasattr(self._memory, "update_decision_evaluation_lifecycle"):
@@ -1039,6 +1099,7 @@ class ActionGateway:
             action_id=action_id,
             attempt_id=attempt_id,
             evaluation_id=evaluation_id,
+            ha_context_id=ha_context_id,
         )
 
     async def _verify_entity_state(

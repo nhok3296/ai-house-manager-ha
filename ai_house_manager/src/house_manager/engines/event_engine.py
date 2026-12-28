@@ -25,9 +25,10 @@ class NormalizedEvent:
     severity: str  # critical | important | normal | noise
     category: str  # energy | security | environment | home | system
     changed_attributes: dict[str, Any] = field(default_factory=dict)
+    context: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "timestamp": self.timestamp,
             "entity_id": self.entity_id,
             "domain": self.domain,
@@ -38,6 +39,9 @@ class NormalizedEvent:
             "category": self.category,
             "changed_attributes": self.changed_attributes,
         }
+        if self.context:
+            out["context"] = dict(self.context)
+        return out
 
 
 BatchCallback = Callable[[list[NormalizedEvent]], Awaitable[None]]
@@ -72,6 +76,8 @@ class EventEngine:
         self._last_seen_fingerprints: dict[tuple[str, str | None], float] = {}
         self._last_wakeup_by_entity: dict[str, float] = {}
         self._entity_wakeup_cooldown_sec: float = 180.0
+        # Phase 1.4: bounded cache of recent HA automation/script context IDs for causal attribution
+        self._recent_automation_context_ids: dict[str, float] = {}
         self._pending_batch: list[NormalizedEvent] = []
         self._batch_task: asyncio.Task[None] | None = None
         self._batch_callbacks: list[BatchCallback] = []
@@ -131,6 +137,44 @@ class EventEngine:
             self._last_wakeup_by_entity = {
                 k: ts for k, ts in self._last_wakeup_by_entity.items() if ts >= cutoff
             }
+        if len(self._recent_automation_context_ids) > 500:
+            cutoff = now - 600.0
+            self._recent_automation_context_ids = {
+                k: ts for k, ts in self._recent_automation_context_ids.items() if ts >= cutoff
+            }
+
+    def record_automation_context_id(self, ctx_id: str | None, *, ts: float | None = None) -> None:
+        cid = str(ctx_id or "").strip()
+        if not cid:
+            return
+        now = float(ts) if ts is not None else time.time()
+        self._recent_automation_context_ids[cid] = now
+        self._prune_caches(now)
+
+    def get_recent_automation_context_ids(self, max_age_sec: float = 300.0) -> set[str]:
+        cutoff = time.time() - max(1.0, float(max_age_sec))
+        return {cid for cid, ts in self._recent_automation_context_ids.items() if ts >= cutoff}
+
+    def is_recent_automation_context(self, ctx_id: str | None, max_age_sec: float = 300.0) -> bool:
+        cid = str(ctx_id or "").strip()
+        if not cid:
+            return False
+        ts = self._recent_automation_context_ids.get(cid)
+        return ts is not None and (time.time() - ts) <= max(1.0, float(max_age_sec))
+
+    @staticmethod
+    def _extract_event_context(ha_event: dict[str, Any], new_state_obj: dict[str, Any] | None) -> dict[str, Any]:
+        raw_ctx: dict[str, Any] = {}
+        ev_ctx = ha_event.get("context")
+        if isinstance(ev_ctx, dict):
+            raw_ctx.update(ev_ctx)
+        if isinstance(new_state_obj, dict) and isinstance(new_state_obj.get("context"), dict):
+            for k, v in new_state_obj["context"].items():
+                if v is not None and str(v).strip() != "":
+                    raw_ctx[k] = v
+                elif k not in raw_ctx:
+                    raw_ctx[k] = v
+        return raw_ctx
 
     def get_recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
         items = list(self._recent_events)[-limit:]
@@ -139,7 +183,13 @@ class EventEngine:
     async def process_raw_event(self, ha_event: dict[str, Any]) -> NormalizedEvent | None:
         """Process a raw HA WebSocket event payload."""
         self.stats["received"] += 1
-        if ha_event.get("event_type") != "state_changed":
+        ev_type = ha_event.get("event_type")
+        if ev_type in ("automation_triggered", "script_started"):
+            ev_ctx = ha_event.get("context")
+            if isinstance(ev_ctx, dict):
+                self.record_automation_context_id(ev_ctx.get("id"))
+            return None
+        if ev_type != "state_changed":
             return None
 
         data = ha_event.get("data") or {}
@@ -150,6 +200,10 @@ class EventEngine:
         if not entity_id or not isinstance(new_state_obj, dict):
             return None
 
+        merged_ctx = self._extract_event_context(ha_event, new_state_obj)
+        if entity_id.startswith(("automation.", "script.")):
+            self.record_automation_context_id(merged_ctx.get("id"))
+
         # Drop entities excluded by user EntityFilter immediately (saves CPU, WebSocket churn & LLM tokens)
         if self._entity_filter_checker is not None and not self._entity_filter_checker(entity_id, new_state_obj):
             if self._raw_state_recorder is not None:
@@ -157,9 +211,14 @@ class EventEngine:
             self.stats["filtered_out"] += 1
             return None
 
-        # Always update Context Engine with the latest raw state
+        state_for_listener = new_state_obj
+        if merged_ctx and merged_ctx != new_state_obj.get("context"):
+            state_for_listener = dict(new_state_obj)
+            state_for_listener["context"] = dict(merged_ctx)
+
+        # Always update Context Engine with the latest raw state (preserving HA context provenance)
         for listener in self._state_listeners:
-            await listener(entity_id, new_state_obj)
+            await listener(entity_id, state_for_listener)
 
         new_val = new_state_obj.get("state")
         old_val = old_state_obj.get("state") if isinstance(old_state_obj, dict) else None
@@ -211,6 +270,7 @@ class EventEngine:
             severity=severity,
             category=category,
             changed_attributes=changed_attrs if new_val == old_val else {},
+            context=merged_ctx,
         )
 
         if severity != "noise":

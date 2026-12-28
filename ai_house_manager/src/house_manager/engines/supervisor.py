@@ -40,6 +40,13 @@ from house_manager.engines.policy_engine import (
 )
 from house_manager.engines.proactive_engine import ProactiveEngine
 from house_manager.engines.reasoning_engine import ReasoningEngine
+from house_manager.engines.self_evaluation import (
+    PROVENANCE_AI_SELF,
+    CausalOverrideAnalyzer,
+    DecisionExplainer,
+    SelfEvaluator,
+    StateChangeSourceClassifier,
+)
 from house_manager.engines.tool_registry import ToolRegistry
 from house_manager.ha.rest_client import HARestClient
 from house_manager.ha.ws_client import HAWebSocketClient
@@ -148,6 +155,19 @@ class Supervisor:
         )
         self.learning_engine = LearningEngine(self.memory_engine, min_occurrences=3, min_distinct_days=2)
         self.approval_queue.on_resolution(self.learning_engine.record_approval_feedback)
+        # Phase 1.4: Reflection, 6-Source Causal Attribution & 0-LLM Decision Explainability
+        _prov_cfg = config.settings.get("provenance") or {}
+        self.source_classifier = StateChangeSourceClassifier(
+            addon_user_id=_prov_cfg.get("addon_user_id"),
+            human_user_ids=_prov_cfg.get("human_user_ids"),
+            integration_user_ids=_prov_cfg.get("integration_user_ids"),
+        )
+        self.causal_analyzer = CausalOverrideAnalyzer()
+        self.self_evaluator = SelfEvaluator(
+            source_classifier=self.source_classifier,
+            causal_analyzer=self.causal_analyzer,
+        )
+        self.decision_explainer = DecisionExplainer(self.memory_engine)
         self.planning_engine = PlanningEngine(self)
         self.proactive_engine = ProactiveEngine(self)
         self.apply_entity_filter()
@@ -499,7 +519,7 @@ class Supervisor:
             )
 
     async def _on_state_changed(self, entity_id: str, state_obj: dict[str, Any]) -> None:
-        """Update ContextEngine and detect genuine manual user overrides (ignoring device faults/unavailable flips)."""
+        """Update ContextEngine, classify 6-source provenance, and run delayed causal reflection."""
         prev_obj = self.context_engine.get_state(entity_id)
         await self.context_engine.update_state(entity_id, state_obj)
         if hasattr(self, "context_model"):
@@ -510,7 +530,34 @@ class Supervisor:
         # Never treat device disconnect/reconnect/fault transitions as manual user preferences
         if old_state_l in ("unavailable", "unknown") or new_state_l in ("unavailable", "unknown", ""):
             return
-        recent = self.action_gateway.get_recent_ai_target(entity_id, window_sec=300.0)
+        recent = self.action_gateway.get_recent_ai_target(entity_id, window_sec=1800.0)
+
+        # Phase 1.4: Strict 6-source provenance classification
+        strictly_in_flight = bool(recent and recent.get("in_flight"))
+        known_ai_ctx = (
+            self.action_gateway.get_known_ai_context_ids()
+            if hasattr(self.action_gateway, "get_known_ai_context_ids")
+            else set()
+        )
+        ctx_meta = HARestClient.extract_context_meta(state_obj)
+        if hasattr(self.memory_engine, "has_ai_context_id"):
+            for cid in (ctx_meta.get("id"), ctx_meta.get("parent_id")):
+                if cid and cid not in known_ai_ctx and await self.memory_engine.has_ai_context_id(cid):
+                    known_ai_ctx.add(cid)
+        recent_auto_ctx = (
+            self.event_engine.get_recent_automation_context_ids()
+            if hasattr(self.event_engine, "get_recent_automation_context_ids")
+            else set()
+        )
+        src_cls = self.source_classifier.classify(
+            entity_id,
+            state_obj,
+            known_ai_context_ids=known_ai_ctx,
+            recent_automation_context_ids=recent_auto_ctx,
+            is_ai_in_flight=strictly_in_flight,
+        )
+        if src_cls.source == PROVENANCE_AI_SELF:
+            return
 
         # Detect manual temperature or HVAC mode adjustment on climate.* entities
         if entity_id.startswith("climate."):
@@ -525,13 +572,20 @@ class Supervisor:
                 and new_mode != old_mode
             )
             if temp_changed or mode_changed:
-                is_our_recent = self.action_gateway.is_ai_action_in_flight(entity_id, grace_sec=12.0)
+                is_our_recent = (
+                    strictly_in_flight
+                    or (
+                        self.action_gateway.is_ai_action_in_flight(entity_id, grace_sec=12.0)
+                        and src_cls.source != "user_manual_confirmed"
+                    )
+                )
                 if not is_our_recent:
                     self._climate_user_override_ts[entity_id] = time.time()
                     if temp_changed:
                         logger.info(
-                            "Manual AC temperature override detected on %s: %s°C -> %s°C",
+                            "AC temperature change detected on %s (source=%s): %s°C -> %s°C",
                             entity_id,
+                            src_cls.source,
                             old_temp,
                             new_temp,
                         )
@@ -539,12 +593,14 @@ class Supervisor:
                             entity_id=entity_id,
                             ai_state=f"{old_temp}°C",
                             user_state=f"{new_temp}°C",
-                            note="Người dùng chỉnh tay nhiệt độ điều hòa",
+                            note="Phát hiện thay đổi nhiệt độ điều hòa",
+                            source=src_cls.source,
                         )
                     else:
                         logger.info(
-                            "Manual AC mode override detected on %s: %s -> %s",
+                            "AC mode change detected on %s (source=%s): %s -> %s",
                             entity_id,
+                            src_cls.source,
                             old_mode,
                             new_mode,
                         )
@@ -552,7 +608,8 @@ class Supervisor:
                             entity_id=entity_id,
                             ai_state=old_mode,
                             user_state=new_mode,
-                            note="Người dùng chỉnh tay chế độ điều hòa",
+                            note="Phát hiện thay đổi chế độ điều hòa",
+                            source=src_cls.source,
                         )
 
         # Detect manual speed adjustment on fan.* entities (ignore turning fan off -> 0%)
@@ -570,12 +627,19 @@ class Supervisor:
                 and old_pct is not None
                 and str(new_pct) != str(old_pct)
             ):
-                is_our_recent = self.action_gateway.is_ai_action_in_flight(entity_id, grace_sec=12.0)
+                is_our_recent = (
+                    strictly_in_flight
+                    or (
+                        self.action_gateway.is_ai_action_in_flight(entity_id, grace_sec=12.0)
+                        and src_cls.source != "user_manual_confirmed"
+                    )
+                )
                 if not is_our_recent:
                     self._fan_user_override_ts[entity_id] = time.time()
                     logger.info(
-                        "Manual fan speed override detected on %s: %s%% -> %s%%",
+                        "Fan speed change detected on %s (source=%s): %s%% -> %s%%",
                         entity_id,
+                        src_cls.source,
                         old_pct,
                         new_pct,
                     )
@@ -583,19 +647,54 @@ class Supervisor:
                         entity_id=entity_id,
                         ai_state=f"{old_pct}%",
                         user_state=f"{new_pct}%",
-                        note="Người dùng chỉnh tay tốc độ quạt",
+                        note="Phát hiện thay đổi tốc độ quạt",
+                        source=src_cls.source,
                     )
+
+        # Phase 1.4: Delayed causal override reflection against recent verified AI evaluation
+        eval_doc: dict[str, Any] | None = None
+        if recent and recent.get("evaluation_id") and hasattr(self.memory_engine, "get_decision_evaluation"):
+            eval_doc = await self.memory_engine.get_decision_evaluation(str(recent["evaluation_id"]))
+        if eval_doc is None and hasattr(self.memory_engine, "get_latest_evaluation_for_entity"):
+            eval_doc = await self.memory_engine.get_latest_evaluation_for_entity(entity_id, within_sec=1800.0)
+        if eval_doc is not None:
+            live_ctx = (
+                self.context_model.build_context()
+                if hasattr(self, "context_model") and hasattr(self.context_model, "build_context")
+                else None
+            )
+            recent_evs = (
+                self.event_engine.get_recent_events(limit=30)
+                if hasattr(self.event_engine, "get_recent_events")
+                else []
+            )
+            await self.self_evaluator.apply_delayed_override_reflection(
+                self.memory_engine,
+                evaluation_doc=eval_doc,
+                entity_id=entity_id,
+                new_state_obj=state_obj,
+                before_state=recent.get("before") if recent else None,
+                ai_after_state=recent.get("after") if recent else None,
+                source_classification=src_cls,
+                known_ai_context_ids=known_ai_ctx,
+                recent_automation_context_ids=recent_auto_ctx,
+                is_ai_in_flight=strictly_in_flight,
+                live_context=live_ctx,
+                recent_events=recent_evs,
+            )
 
         if (
             recent
             and not recent.get("in_flight")
             and new_state != recent.get("after")
             and (time.time() - float(recent["ts"])) >= 2.0
+            and (time.time() - float(recent["ts"])) <= 300.0
         ):
             if not entity_id.startswith("climate.") and not entity_id.startswith("fan."):
                 logger.info(
-                    "User override detected on %s: AI set '%s', user changed to '%s'",
+                    "Post-AI state change detected on %s (source=%s): AI set '%s', new state '%s'",
                     entity_id,
+                    src_cls.source,
                     recent.get("after"),
                     new_state,
                 )
@@ -603,7 +702,8 @@ class Supervisor:
                     entity_id=entity_id,
                     ai_state=recent.get("after"),
                     user_state=str(new_state),
-                    note="Phát hiện người dùng điều chỉnh thủ công sau hành động của AI",
+                    note="Phát hiện thay đổi trạng thái sau hành động của AI",
+                    source=src_cls.source,
                 )
                 self.action_gateway.clear_ai_target(entity_id)
 

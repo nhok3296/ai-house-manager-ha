@@ -562,6 +562,266 @@ class CognitiveStorageMixin:
             await self._conn.commit()
             return (cur_u.rowcount or 0) == 1
 
+    async def update_evaluation_reflection(
+        self,
+        evaluation_id: str,
+        *,
+        data_used: list[Any] | None = None,
+        sufficient_evidence: bool | None = None,
+        confidence: float | None = None,
+        goal_alignment: float | None = None,
+        side_effects: list[str] | None = None,
+        should_decide_differently: bool | None = None,
+        causal_override_status: str | None = None,
+        override_source: str | None = None,
+        lesson_id: str | None = None,
+        compact_explanation_patch: dict[str, Any] | None = None,
+        score: float | None = None,
+        new_verdict: str | None = None,
+        note: str = "",
+        ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Update Phase 1.4 reflection/causal fields while strictly protecting verified terminal states.
+
+        Protection rules:
+        - NEVER overwrites `action_success` or `verified` on an existing evaluation.
+        - `new_verdict='overridden_by_user'` is permitted ONLY from `verdict='success'` with `verified=1`
+          (appends to `verdict_history_json` without erasing the prior `success` milestone).
+        - NEVER overwrites `blocked_safe`, `failed`, `interrupted_unknown`, `unverified`,
+          `pending_approval`, `advisory`, or `needs_clarification` with `overridden_by_user`
+          or another conflicting terminal verdict.
+        """
+        now = float(ts) if ts is not None else time.time()
+        async with self._write_lock:
+            if self._conn is None:
+                return {"updated": False, "verdict_changed": False, "reason": "SQLite chưa sẵn sàng"}
+            async with self._conn.execute(
+                "SELECT * FROM decision_evaluations WHERE evaluation_id = ?",
+                (evaluation_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return {"updated": False, "verdict_changed": False, "reason": "Không tìm thấy evaluation"}
+
+            ex = dict(row)
+            cur_verdict = str(ex.get("verdict") or "").strip()
+            cur_verified = ex.get("verified")
+            eff_verdict = cur_verdict
+            verdict_changed = False
+
+            if new_verdict is not None and new_verdict != cur_verdict:
+                if new_verdict == "overridden_by_user":
+                    # Only a verified successful execution may transition to delayed overridden_by_user
+                    if cur_verdict == "success" and cur_verified == 1:
+                        eff_verdict = "overridden_by_user"
+                        verdict_changed = True
+                    else:
+                        return {
+                            "updated": False,
+                            "verdict_changed": False,
+                            "protected_terminal": True,
+                            "reason": (
+                                f"Từ chối ghi đè verdict '{cur_verdict}' (verified={cur_verified}) "
+                                "bằng 'overridden_by_user'"
+                            ),
+                        }
+                elif cur_verdict in _PROTECTED_TERMINAL_VERDICTS or cur_verdict in (
+                    "failed",
+                    "interrupted_unknown",
+                    "unverified",
+                ):
+                    return {
+                        "updated": False,
+                        "verdict_changed": False,
+                        "protected_terminal": True,
+                        "reason": f"Bảo vệ trạng thái terminal đã chốt '{cur_verdict}' — không ghi đè sang '{new_verdict}'",
+                    }
+                else:
+                    eff_verdict = new_verdict
+                    verdict_changed = True
+
+            try:
+                hist = json.loads(ex.get("verdict_history_json") or "[]")
+                if not isinstance(hist, list):
+                    hist = []
+            except (TypeError, ValueError):
+                hist = []
+            if verdict_changed:
+                hist.append(
+                    {
+                        "verdict": eff_verdict,
+                        "ts": now,
+                        "attempt_id": ex.get("latest_attempt_id"),
+                        "note": str(note or "")[:240],
+                    }
+                )
+                hist = hist[-MAX_VERDICT_HISTORY:]
+
+            try:
+                compact = json.loads(ex.get("compact_explanation_json") or "{}")
+                if not isinstance(compact, dict):
+                    compact = {}
+            except (TypeError, ValueError):
+                compact = {}
+            if isinstance(compact_explanation_patch, dict) and compact_explanation_patch:
+                compact.update(compact_explanation_patch)
+            compact["verdict"] = eff_verdict
+            compact["updated_at"] = now
+            if causal_override_status is not None:
+                compact["causal_override_status"] = causal_override_status
+            if override_source is not None:
+                compact["override_source"] = override_source
+            if lesson_id is not None:
+                compact["lesson_id"] = lesson_id
+            if note:
+                compact["reflection_note"] = str(note)[:240]
+
+            eff_data_used_json = (
+                json.dumps(data_used, ensure_ascii=False)
+                if data_used is not None
+                else str(ex.get("data_used_json") or "[]")
+            )
+            eff_suff = (
+                (1 if sufficient_evidence else 0)
+                if sufficient_evidence is not None
+                else int(ex.get("sufficient_evidence") if ex.get("sufficient_evidence") is not None else 1)
+            )
+            eff_conf = (
+                max(0.0, min(1.0, float(confidence)))
+                if confidence is not None
+                else float(ex.get("confidence") if ex.get("confidence") is not None else 0.75)
+            )
+            eff_goal = (
+                max(0.0, min(1.0, float(goal_alignment)))
+                if goal_alignment is not None
+                else float(ex.get("goal_alignment") if ex.get("goal_alignment") is not None else 0.8)
+            )
+            eff_side_json = (
+                json.dumps(side_effects, ensure_ascii=False)
+                if side_effects is not None
+                else str(ex.get("side_effects_json") or "[]")
+            )
+            eff_diff = (
+                (1 if should_decide_differently else 0)
+                if should_decide_differently is not None
+                else int(ex.get("should_decide_differently") or 0)
+            )
+            eff_causal = (
+                str(causal_override_status)
+                if causal_override_status is not None
+                else str(ex.get("causal_override_status") or "none")
+            )
+            eff_ov_src = override_source if override_source is not None else ex.get("override_source")
+            eff_lesson = lesson_id if lesson_id is not None else ex.get("lesson_id")
+            eff_score = (
+                max(0.0, min(1.0, float(score)))
+                if score is not None
+                else float(ex.get("score") if ex.get("score") is not None else 0.8)
+            )
+
+            await self._conn.execute(
+                """
+                UPDATE decision_evaluations
+                SET data_used_json = ?,
+                    sufficient_evidence = ?,
+                    confidence = ?,
+                    goal_alignment = ?,
+                    side_effects_json = ?,
+                    should_decide_differently = ?,
+                    causal_override_status = ?,
+                    override_source = ?,
+                    lesson_id = ?,
+                    verdict = ?,
+                    verdict_history_json = ?,
+                    compact_explanation_json = ?,
+                    score = ?,
+                    updated_at = ?
+                WHERE evaluation_id = ?
+                """,
+                (
+                    eff_data_used_json,
+                    eff_suff,
+                    eff_conf,
+                    eff_goal,
+                    eff_side_json,
+                    eff_diff,
+                    eff_causal,
+                    eff_ov_src,
+                    eff_lesson,
+                    eff_verdict,
+                    json.dumps(hist, ensure_ascii=False),
+                    json.dumps(compact, ensure_ascii=False),
+                    eff_score,
+                    now,
+                    evaluation_id,
+                ),
+            )
+            await self._conn.commit()
+            return {
+                "updated": True,
+                "verdict_changed": verdict_changed,
+                "verdict": eff_verdict,
+                "protected_terminal": False,
+            }
+
+    async def get_latest_evaluation_for_entity(
+        self,
+        entity_id: str,
+        *,
+        within_sec: float = 1800.0,
+        now_ts: float | None = None,
+    ) -> dict[str, Any] | None:
+        if self._conn is None or not entity_id:
+            return None
+        now = float(now_ts) if now_ts is not None else time.time()
+        cutoff = now - max(1.0, float(within_sec))
+        async with self._conn.execute(
+            """
+            SELECT * FROM decision_evaluations
+            WHERE entity_id = ? AND ts >= ?
+            ORDER BY ts DESC, updated_at DESC
+            LIMIT 1
+            """,
+            (entity_id, cutoff),
+        ) as cur:
+            row = await cur.fetchone()
+        return self._decode_eval_row(dict(row)) if row is not None else None
+
+    async def has_ai_context_id(self, ha_context_id: str) -> bool:
+        cid = str(ha_context_id or "").strip()
+        if self._conn is None or not cid:
+            return False
+        async with self._conn.execute(
+            "SELECT 1 FROM execution_attempts WHERE ha_context_id = ? LIMIT 1",
+            (cid,),
+        ) as cur:
+            return (await cur.fetchone()) is not None
+
+    async def get_reusable_lesson_by_key(self, lesson_key: str) -> dict[str, Any] | None:
+        clean_key = str(lesson_key or "").strip()
+        if self._conn is None or not clean_key:
+            return None
+        async with self._conn.execute(
+            "SELECT * FROM reusable_lessons WHERE lesson_key = ?", (clean_key,)
+        ) as cur:
+            row = await cur.fetchone()
+        return self._decode_lesson_row(dict(row)) if row is not None else None
+
+    async def get_pending_approvals_by_trace(self, trace_id: str) -> list[dict[str, Any]]:
+        if self._conn is None or not trace_id:
+            return []
+        try:
+            async with self._conn.execute(
+                "SELECT id, created_at, expires_at, status, command_origin, risk_tier, summary, "
+                "reason, resolved_at, resolved_by, resolution_note, resolution_code, trace_id "
+                "FROM pending_approvals WHERE trace_id = ? ORDER BY created_at ASC",
+                (trace_id,),
+            ) as cur:
+                rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+        except Exception:
+            return []
+
     async def get_decision_evaluation(self, evaluation_id: str) -> dict[str, Any] | None:
         if self._conn is None:
             return None

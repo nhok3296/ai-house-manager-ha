@@ -11,7 +11,20 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 logger = logging.getLogger(__name__)
 
-_NON_MANUAL_SOURCES: frozenset[str] = frozenset({"ai", "automation", "fault", "system", "rollback", "ha_automation"})
+_NON_MANUAL_SOURCES: frozenset[str] = frozenset(
+    {
+        "ai",
+        "ai_self",
+        "automation",
+        "ha_automation",
+        "external_integration",
+        "user_origin_unverified",
+        "unknown",
+        "fault",
+        "system",
+        "rollback",
+    }
+)
 _NON_MANUAL_NOTE_MARKERS: tuple[str, ...] = (
     "automation",
     "tự động",
@@ -150,7 +163,7 @@ class LearningEngine:
         src = str(source or "user_manual").strip().lower()
         if src in _NON_MANUAL_SOURCES:
             return False
-        if src and src not in ("user_manual", "manual", "user"):
+        if src and src not in ("user_manual", "user_manual_confirmed", "manual", "user"):
             return False
         note_l = str(note or "").strip().lower()
         if note_l and any(marker in note_l for marker in _NON_MANUAL_NOTE_MARKERS):

@@ -114,6 +114,51 @@ class HARestClient:
         data = resp.json()
         return data if isinstance(data, list) else []
 
+    @staticmethod
+    def extract_context_meta(state_obj: Any) -> dict[str, str | None]:
+        """Extract normalized HA context provenance (`id`, `parent_id`, `user_id`) from a state dict."""
+        if not isinstance(state_obj, dict):
+            return {"id": None, "parent_id": None, "user_id": None}
+        ctx = state_obj.get("context")
+        if not isinstance(ctx, dict):
+            return {"id": None, "parent_id": None, "user_id": None}
+
+        def _norm(val: Any) -> str | None:
+            if val is None:
+                return None
+            s = str(val).strip()
+            return s if s else None
+
+        return {
+            "id": _norm(ctx.get("id")),
+            "parent_id": _norm(ctx.get("parent_id")),
+            "user_id": _norm(ctx.get("user_id")),
+        }
+
+    @staticmethod
+    def extract_context_id(
+        changed_states: Any,
+        entity_id: str | None = None,
+    ) -> str | None:
+        """Extract the Home Assistant `context.id` returned by `/api/services/{domain}/{service}`."""
+        if not isinstance(changed_states, list):
+            return None
+        target = (entity_id or "").strip().lower()
+        fallback_id: str | None = None
+        for item in changed_states:
+            if not isinstance(item, dict):
+                continue
+            meta = HARestClient.extract_context_meta(item)
+            cid = meta.get("id")
+            if not cid:
+                continue
+            item_eid = str(item.get("entity_id") or "").strip().lower()
+            if target and item_eid == target:
+                return cid
+            if fallback_id is None:
+                fallback_id = cid
+        return fallback_id
+
     async def call_service(
         self,
         domain: str,
