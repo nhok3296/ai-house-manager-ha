@@ -1820,6 +1820,197 @@
               </div>
             </div>
           </div>
+
+          <!-- MEMORY GOVERNANCE PANEL (PHASE 2.5C) -->
+          <div id="view-memory_governance" style="margin-top:16px;">
+            <div class="card">
+              <div class="card-head">
+                <span class="card-label">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+                  Quản trị Trí nhớ (Memory Governance)
+                </span>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <span class="badge badge-muted" id="mg-mode-badge">Đang kiểm tra quyền...</span>
+                  <button class="btn btn-sm" id="btn-mg-refresh" type="button">Làm mới</button>
+                </div>
+              </div>
+              <div id="mg-readonly-banner" style="display:none; margin-bottom:10px; padding:10px 12px; border-radius:10px; background:rgba(148,163,184,0.12); border:1px solid var(--border-strong); color:var(--text-secondary); font-size:12.5px;"></div>
+              <div id="mg-error-banner" style="display:none; margin-bottom:10px; padding:10px 12px; border-radius:10px; background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.35); color:#fca5a5; font-size:12.5px;"></div>
+            </div>
+
+            <!-- A. MEMORY CONFLICTS -->
+            <div class="card">
+              <div class="card-head">
+                <span class="card-label">A. Xung đột Trí nhớ (Memory Conflicts)</span>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <select id="mg-conflicts-filter" class="input" style="min-width:160px; padding:4px 8px; font-size:12px;">
+                    <option value="open" selected>open (Đang mở)</option>
+                    <option value="">Tất cả trạng thái</option>
+                    <option value="resolved_keep_left">resolved_keep_left</option>
+                    <option value="resolved_keep_right">resolved_keep_right</option>
+                    <option value="resolved_merged">resolved_merged</option>
+                    <option value="dismissed">dismissed</option>
+                  </select>
+                  <span class="badge badge-muted" id="mg-conflicts-count">0 mục</span>
+                </div>
+              </div>
+
+              <div id="mg-merge-box" style="display:none; margin-bottom:12px; padding:12px; border-radius:10px; background:rgba(15,23,42,0.85); border:1px solid rgba(99,102,241,0.45);">
+                <div style="font-size:13px; font-weight:600; margin-bottom:6px;">Gộp xung đột: <code id="mg-merge-id"></code></div>
+                <div style="font-size:12px; color:#fbbf24; margin-bottom:8px;">Lưu ý: <code>merged_value</code> chỉ là quyết định governance đã lưu, không tự động tạo assertion hay sửa habit.</div>
+                <div class="setup-form-grid" style="gap:8px; margin-bottom:8px;">
+                  <div>
+                    <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Giá trị gộp (<code>merged_value</code>, bắt buộc)</label>
+                    <input id="mg-merge-value" class="input" maxlength="512" style="width:100%;" placeholder="Ví dụ: 25°C"/>
+                  </div>
+                  <div>
+                    <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Ghi chú quyết định (tùy chọn)</label>
+                    <input id="mg-merge-note" class="input" maxlength="500" style="width:100%;" placeholder="Lý do gộp"/>
+                  </div>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                  <button class="btn btn-sm btn-primary" id="btn-mg-merge-submit" type="button">Xác nhận Gộp</button>
+                  <button class="btn btn-sm" id="btn-mg-merge-cancel" type="button">Hủy</button>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="audit-table">
+                  <thead>
+                    <tr><th>Conflict / Entity</th><th>Trái (Left)</th><th>Phải (Right)</th><th>Trạng thái &amp; Thời gian</th><th>Merged / Ghi chú</th><th>Thao tác</th></tr>
+                  </thead>
+                  <tbody id="tbl-mg-conflicts">
+                    <tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Chưa tải dữ liệu.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-top:10px; font-size:12px; color:var(--text-muted);">
+                <span id="mg-conflicts-page-info">Trang 1</span>
+                <div style="display:flex; gap:6px;">
+                  <button class="btn btn-sm" id="btn-mg-conflicts-prev" type="button" disabled>Trước</button>
+                  <button class="btn btn-sm" id="btn-mg-conflicts-next" type="button" disabled>Sau</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- B. HABIT DRIFT -->
+            <div class="card">
+              <div class="card-head">
+                <span class="card-label">B. Trôi dạt Thói quen (Habit Drift)</span>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <select id="mg-drift-filter" class="input" style="min-width:175px; padding:4px 8px; font-size:12px;">
+                    <option value="pending_owner_review" selected>pending_owner_review</option>
+                    <option value="">Tất cả trạng thái</option>
+                    <option value="accepted">accepted</option>
+                    <option value="dismissed">dismissed</option>
+                    <option value="candidate">candidate</option>
+                    <option value="auto_marked_stale">auto_marked_stale</option>
+                    <option value="expired">expired</option>
+                  </select>
+                  <span class="badge badge-muted" id="mg-drift-count">0 mục</span>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="audit-table">
+                  <thead>
+                    <tr><th>Entity</th><th>Thay đổi (Baseline → Observed)</th><th>Chỉ số định lượng</th><th>Trạng thái &amp; Thời gian</th><th>Thao tác</th></tr>
+                  </thead>
+                  <tbody id="tbl-mg-drift">
+                    <tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Chưa tải dữ liệu.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-top:10px; font-size:12px; color:var(--text-muted);">
+                <span id="mg-drift-page-info">Trang 1</span>
+                <div style="display:flex; gap:6px;">
+                  <button class="btn btn-sm" id="btn-mg-drift-prev" type="button" disabled>Trước</button>
+                  <button class="btn btn-sm" id="btn-mg-drift-next" type="button" disabled>Sau</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- C. OWNER ASSERTIONS -->
+            <div class="card">
+              <div class="card-head">
+                <span class="card-label">C. Khẳng định Chủ nhà (Owner Assertions)</span>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <select id="mg-assert-status-filter" class="input" style="min-width:130px; padding:4px 8px; font-size:12px;">
+                    <option value="">Tất cả trạng thái</option>
+                    <option value="active">active</option>
+                    <option value="superseded">superseded</option>
+                    <option value="revoked">revoked</option>
+                    <option value="expired">expired</option>
+                  </select>
+                  <input id="mg-assert-entity-filter" class="input" style="min-width:140px; padding:4px 8px; font-size:12px;" placeholder="Lọc entity_id..."/>
+                  <button class="btn btn-sm" id="btn-mg-assert-search" type="button">Lọc</button>
+                  <span class="badge badge-muted" id="mg-assert-count">0 mục</span>
+                </div>
+              </div>
+
+              <form id="mg-create-assertion-form" style="display:none; margin-bottom:14px; padding:12px; border-radius:10px; background:rgba(15,23,42,0.75); border:1px solid var(--border-strong);">
+                <div style="font-size:13px; font-weight:600; margin-bottom:8px;">Tạo Owner Assertion thủ công</div>
+                <div class="setup-form-grid" style="gap:8px; margin-bottom:8px;">
+                  <div>
+                    <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Assertion Key *</label>
+                    <input id="mg-new-key" class="input" maxlength="256" required style="width:100%;" placeholder="ac_master_evening"/>
+                  </div>
+                  <div>
+                    <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Loại (Kind) *</label>
+                    <select id="mg-new-kind" class="select" style="width:100%;">
+                      <option value="temporary_preference">temporary_preference</option>
+                      <option value="durable_preference">durable_preference</option>
+                      <option value="manual_lesson_confirmation">manual_lesson_confirmation</option>
+                      <option value="habit_edit">habit_edit</option>
+                      <option value="baseline_protection">baseline_protection</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Giá trị mong muốn *</label>
+                    <input id="mg-new-val" class="input" maxlength="512" required style="width:100%;" placeholder="25"/>
+                  </div>
+                  <div>
+                    <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Entity ID (tùy chọn)</label>
+                    <input id="mg-new-entity" class="input" maxlength="128" style="width:100%;" placeholder="climate.ac_master"/>
+                  </div>
+                  <div id="mg-new-ttl-wrap">
+                    <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">TTL giây (1..86400, chỉ cho temporary)</label>
+                    <input id="mg-new-ttl" type="number" min="1" max="86400" class="input" style="width:100%;" value="3600"/>
+                  </div>
+                  <div>
+                    <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Lý do</label>
+                    <input id="mg-new-reason" class="input" maxlength="500" style="width:100%;" placeholder="Ghi chú chủ nhà"/>
+                  </div>
+                </div>
+                <button class="btn btn-sm btn-primary" type="submit">Tạo Assertion</button>
+              </form>
+
+              <div id="mg-history-box" style="display:none; margin-bottom:12px; padding:12px; border-radius:10px; background:rgba(15,23,42,0.85); border:1px solid var(--border-strong);">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                  <strong style="font-size:12.5px;">Lịch sử Supersession: <code id="mg-history-key"></code></strong>
+                  <button class="btn btn-sm" id="btn-mg-history-close" type="button">Đóng</button>
+                </div>
+                <div id="mg-history-body" style="font-size:12px; display:grid; gap:6px;"></div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="audit-table">
+                  <thead>
+                    <tr><th>Key / Kind</th><th>Entity</th><th>Giá trị</th><th>Nguồn / TTL</th><th>Trạng thái &amp; Tạo lúc</th><th>Thao tác</th></tr>
+                  </thead>
+                  <tbody id="tbl-mg-assertions">
+                    <tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Chưa tải dữ liệu.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-top:10px; font-size:12px; color:var(--text-muted);">
+                <span id="mg-assert-page-info">Trang 1</span>
+                <div style="display:flex; gap:6px;">
+                  <button class="btn btn-sm" id="btn-mg-assert-prev" type="button" disabled>Trước</button>
+                  <button class="btn btn-sm" id="btn-mg-assert-next" type="button" disabled>Sau</button>
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- VIEW 3B: BUTLER UTILITIES -->
@@ -2544,7 +2735,9 @@
       if (!res.ok) {
         let detail = res.statusText;
         try { const j = await res.json(); detail = j.detail || detail; } catch {}
-        throw new Error(detail);
+        const err = new Error(detail);
+        err.status = res.status;
+        throw err;
       }
       return res.json();
     }
@@ -2557,7 +2750,7 @@
         document.querySelectorAll('.view-panel').forEach(p => p.classList.toggle('active', p.id === 'view-' + v));
         $('topbar-title').textContent = VIEW_TITLES[v] || 'AI House Manager';
         if (v === 'settings') refreshLogs();
-        if (v === 'vision') { refreshCameraThumbs(); loadAIInsights(); refreshMemoryLifecycle(true); }
+        if (v === 'vision') { refreshCameraThumbs(); loadAIInsights(); refreshMemoryLifecycle(true); refreshMemoryGovernance(true); }
         if (v === 'setup') loadSetupConfig();
       });
     });
@@ -4678,6 +4871,7 @@
         const panel = $('view-vision');
         if (panel && panel.classList.contains('active') && !document.hidden) {
           refreshMemoryLifecycle(false);
+          refreshMemoryGovernance(false);
         }
       }, 30000);
       document.addEventListener('visibilitychange', () => {
@@ -4685,6 +4879,431 @@
       });
     }
 
+    // Memory Governance Panel (Phase 2.5C)
+    const MG_STATE = {
+      canWrite: false,
+      mode: 'read_only',
+      reason: null,
+      conflictsOffset: 0,
+      conflictsLimit: 10,
+      conflictsFilter: 'open',
+      driftOffset: 0,
+      driftLimit: 10,
+      driftFilter: 'pending_owner_review',
+      assertOffset: 0,
+      assertLimit: 10,
+      assertStatusFilter: '',
+      assertEntityFilter: '',
+      lastFetchMs: 0,
+      mergingConflictId: null,
+    };
+
+    function _mgSetError(msg) {
+      const el = $('mg-error-banner');
+      if (!el) return;
+      if (!msg) {
+        el.style.display = 'none';
+        el.textContent = '';
+      } else {
+        el.style.display = 'block';
+        el.textContent = String(msg);
+      }
+    }
+
+    function _mgApplyCapabilitiesUI() {
+      const badge = $('mg-mode-badge');
+      const roBanner = $('mg-readonly-banner');
+      const form = $('mg-create-assertion-form');
+      if (badge) {
+        badge.className = 'badge ' + (MG_STATE.canWrite ? 'badge-ok' : 'badge-muted');
+        badge.textContent = MG_STATE.canWrite ? 'Human Admin (Có quyền ghi)' : 'Chỉ đọc (Read-Only)';
+      }
+      if (roBanner) {
+        if (MG_STATE.canWrite) {
+          roBanner.style.display = 'none';
+        } else {
+          roBanner.style.display = 'block';
+          roBanner.textContent = 'Chế độ chỉ đọc: chỉ Human Admin đã xác minh mới có quyền thao tác ghi' + (MG_STATE.reason ? ` (${MG_STATE.reason})` : '.');
+        }
+      }
+      if (form) form.style.display = MG_STATE.canWrite ? 'block' : 'none';
+      if (!MG_STATE.canWrite && $('mg-merge-box')) $('mg-merge-box').style.display = 'none';
+    }
+
+    function _mgHandlePostError(err, actionLabel) {
+      const st = err && err.status;
+      if (st === 401) {
+        showToast('Phiên xác thực không hợp lệ hoặc đã hết hạn (401).', 'err');
+      } else if (st === 403) {
+        MG_STATE.canWrite = false;
+        MG_STATE.mode = 'read_only';
+        MG_STATE.reason = 'forbidden_403';
+        _mgApplyCapabilitiesUI();
+        renderGovernanceAllReadOnly();
+        showToast('Không đủ quyền Human Admin (403). Đã chuyển về chế độ chỉ đọc.', 'err');
+      } else if (st === 409) {
+        showToast('Dữ liệu đã được xử lý hoặc xung đột trạng thái (409).', 'err');
+      } else if (st === 422 || st === 400) {
+        showToast('Dữ liệu gửi lên không hợp lệ: ' + (err.message || st), 'err');
+      } else {
+        showToast(`${actionLabel} thất bại (${st || 'lỗi'}): ${err.message || err}`, 'err');
+      }
+    }
+
+    async function loadGovernanceCapabilities() {
+      try {
+        const cap = await api('/memory/governance/capabilities', { method: 'GET' });
+        MG_STATE.canWrite = Boolean(cap && cap.can_write);
+        MG_STATE.mode = (cap && cap.mode) || 'read_only';
+        MG_STATE.reason = (cap && cap.reason) || null;
+        _mgSetError('');
+      } catch (e) {
+        MG_STATE.canWrite = false;
+        MG_STATE.mode = 'read_only';
+        MG_STATE.reason = 'capabilities_error';
+        _mgSetError('Không kiểm tra được quyền quản trị, tạm khóa ở chế độ chỉ đọc: ' + (e.message || e));
+      }
+      _mgApplyCapabilitiesUI();
+    }
+
+    async function loadGovernanceConflicts() {
+      const tbody = $('tbl-mg-conflicts');
+      if (tbody) tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Đang tải...</td></tr>';
+      try {
+        const qs = new URLSearchParams({ limit: String(MG_STATE.conflictsLimit), offset: String(MG_STATE.conflictsOffset) });
+        if (MG_STATE.conflictsFilter) qs.set('status', MG_STATE.conflictsFilter);
+        const res = await api('/memory/conflicts?' + qs.toString(), { method: 'GET' });
+        const items = res.items || [];
+        $('mg-conflicts-count').textContent = `${Number(res.total || 0)} mục`;
+        $('mg-conflicts-page-info').textContent = `Trang ${Math.floor(MG_STATE.conflictsOffset / MG_STATE.conflictsLimit) + 1} (tổng ${Number(res.total || 0)})`;
+        $('btn-mg-conflicts-prev').disabled = MG_STATE.conflictsOffset <= 0;
+        $('btn-mg-conflicts-next').disabled = !res.has_more;
+
+        if (!items.length) {
+          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Không có xung đột phù hợp.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = items.map(it => {
+          const left = it.left || {};
+          const right = it.right || {};
+          const actions = (MG_STATE.canWrite && it.status === 'open')
+            ? `<div style="display:flex; gap:4px; flex-wrap:wrap;">
+                <button class="btn btn-sm mg-cnf-act" data-id="${esc(it.conflict_id)}" data-res="resolved_keep_left" type="button">Giữ trái</button>
+                <button class="btn btn-sm mg-cnf-act" data-id="${esc(it.conflict_id)}" data-res="resolved_keep_right" type="button">Giữ phải</button>
+                <button class="btn btn-sm mg-cnf-merge" data-id="${esc(it.conflict_id)}" type="button">Gộp</button>
+                <button class="btn btn-sm mg-cnf-act" data-id="${esc(it.conflict_id)}" data-res="dismissed" type="button">Bỏ qua</button>
+              </div>`
+            : '<span style="color:var(--text-muted); font-size:11.5px;">Chỉ đọc</span>';
+          const mergedHtml = it.merged_value ? `<div><code>merged:</code> <b>${esc(it.merged_value)}</b></div>` : '';
+          const noteHtml = it.resolution_note ? `<div style="color:var(--text-secondary);">${esc(it.resolution_note)}</div>` : '';
+          return `<tr>
+            <td><div><code>${esc(it.conflict_id)}</code></div><div style="font-size:11.5px; color:var(--text-muted);">${esc(it.entity_id || it.subject || '--')}</div></td>
+            <td><div><b>${esc(left.value || '--')}</b></div><div style="font-size:11px; color:var(--text-muted);">${esc(left.layer || '')} · ${esc(left.provenance || '')}</div></td>
+            <td><div><b>${esc(right.value || '--')}</b></div><div style="font-size:11px; color:var(--text-muted);">${esc(right.layer || '')} · ${esc(right.provenance || '')}</div></td>
+            <td><span class="badge ${it.status === 'open' ? 'badge-warn' : 'badge-muted'}">${esc(it.status)}</span><div style="font-size:11px; color:var(--text-muted);">${esc(_mlFmtTs(it.detected_at))}</div></td>
+            <td style="word-break:break-word;">${mergedHtml}${noteHtml || (!mergedHtml ? '--' : '')}</td>
+            <td>${actions}</td>
+          </tr>`;
+        }).join('');
+      } catch (e) {
+        if (tbody) tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:#fca5a5;">Lỗi tải conflicts: ${esc(e.message || e)}</td></tr>`;
+      }
+    }
+
+    async function loadGovernanceDrift() {
+      const tbody = $('tbl-mg-drift');
+      if (tbody) tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Đang tải...</td></tr>';
+      try {
+        const qs = new URLSearchParams({ limit: String(MG_STATE.driftLimit), offset: String(MG_STATE.driftOffset) });
+        if (MG_STATE.driftFilter) qs.set('status', MG_STATE.driftFilter);
+        const res = await api('/memory/drift-events?' + qs.toString(), { method: 'GET' });
+        const items = res.items || [];
+        $('mg-drift-count').textContent = `${Number(res.total || 0)} mục`;
+        $('mg-drift-page-info').textContent = `Trang ${Math.floor(MG_STATE.driftOffset / MG_STATE.driftLimit) + 1} (tổng ${Number(res.total || 0)})`;
+        $('btn-mg-drift-prev').disabled = MG_STATE.driftOffset <= 0;
+        $('btn-mg-drift-next').disabled = !res.has_more;
+
+        if (!items.length) {
+          tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted);">Không có drift event phù hợp.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = items.map(it => {
+          const canAct = MG_STATE.canWrite && ['pending_owner_review', 'candidate', 'auto_marked_stale'].includes(it.status);
+          const actions = canAct
+            ? `<div style="display:flex; gap:4px; flex-wrap:wrap;">
+                <button class="btn btn-sm btn-primary mg-drf-act" data-id="${esc(it.drift_id)}" data-act="accept" type="button">Chấp nhận</button>
+                <button class="btn btn-sm mg-drf-act" data-id="${esc(it.drift_id)}" data-act="dismiss" type="button">Từ chối</button>
+              </div>`
+            : '<span style="color:var(--text-muted); font-size:11.5px;">Chỉ đọc</span>';
+          const metrics = `${Number(it.independent_days || 0)} ngày · tỷ lệ ${Number(it.dominance_ratio || 0).toFixed(2)} · tin cậy ${Number(it.confidence || 0).toFixed(2)}`;
+          return `<tr>
+            <td><b>${esc(it.entity_id)}</b><div style="font-size:11px; color:var(--text-muted);">${esc(it.period)} · ${esc(it.day_type)}</div></td>
+            <td><code>${esc(it.baseline_state)}</code> → <b><code>${esc(it.observed_state)}</code></b></td>
+            <td style="font-size:12px;">${esc(metrics)}</td>
+            <td><span class="badge ${it.status === 'pending_owner_review' ? 'badge-warn' : 'badge-muted'}">${esc(it.status)}</span><div style="font-size:11px; color:var(--text-muted);">${esc(_mlFmtTs(it.updated_at))}</div></td>
+            <td>${actions}</td>
+          </tr>`;
+        }).join('');
+      } catch (e) {
+        if (tbody) tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:#fca5a5;">Lỗi tải drift events: ${esc(e.message || e)}</td></tr>`;
+      }
+    }
+
+    async function loadGovernanceAssertions() {
+      const tbody = $('tbl-mg-assertions');
+      if (tbody) tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Đang tải...</td></tr>';
+      try {
+        const qs = new URLSearchParams({ limit: String(MG_STATE.assertLimit), offset: String(MG_STATE.assertOffset) });
+        if (MG_STATE.assertStatusFilter) qs.set('status', MG_STATE.assertStatusFilter);
+        if (MG_STATE.assertEntityFilter) qs.set('entity_id', MG_STATE.assertEntityFilter);
+        const res = await api('/memory/assertions?' + qs.toString(), { method: 'GET' });
+        const items = res.items || [];
+        $('mg-assert-count').textContent = `${Number(res.total || 0)} mục`;
+        $('mg-assert-page-info').textContent = `Trang ${Math.floor(MG_STATE.assertOffset / MG_STATE.assertLimit) + 1} (tổng ${Number(res.total || 0)})`;
+        $('btn-mg-assert-prev').disabled = MG_STATE.assertOffset <= 0;
+        $('btn-mg-assert-next').disabled = !res.has_more;
+
+        if (!items.length) {
+          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted);">Không có owner assertion nào.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = items.map(it => {
+          const revBtn = (MG_STATE.canWrite && it.status === 'active')
+            ? `<button class="btn btn-sm mg-ast-rev" data-key="${esc(it.assertion_key)}" type="button">Thu hồi</button>`
+            : '';
+          const ttlTxt = it.ttl_sec ? `${Number(it.ttl_sec)}s` : 'Lâu dài';
+          return `<tr>
+            <td><code>${esc(it.assertion_key)}</code><div style="font-size:11px; color:var(--text-muted);">${esc(it.assertion_kind)}</div></td>
+            <td>${esc(it.entity_id || '--')}</td>
+            <td><b>${esc(it.desired_value)}</b></td>
+            <td style="font-size:11.5px;">${esc(it.provenance_source)} · ${esc(ttlTxt)}</td>
+            <td><span class="badge ${it.status === 'active' ? 'badge-ok' : 'badge-muted'}">${esc(it.status)}</span><div style="font-size:11px; color:var(--text-muted);">${esc(_mlFmtTs(it.asserted_at))}</div></td>
+            <td><div style="display:flex; gap:4px; flex-wrap:wrap;"><button class="btn btn-sm mg-ast-hist" data-key="${esc(it.assertion_key)}" type="button">Lịch sử</button>${revBtn}</div></td>
+          </tr>`;
+        }).join('');
+      } catch (e) {
+        if (tbody) tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:#fca5a5;">Lỗi tải assertions: ${esc(e.message || e)}</td></tr>`;
+      }
+    }
+
+    function renderGovernanceAllReadOnly() {
+      loadGovernanceConflicts();
+      loadGovernanceDrift();
+      loadGovernanceAssertions();
+    }
+
+    async function refreshMemoryGovernance(force = false) {
+      const nowMs = Date.now();
+      if (!force && (nowMs - MG_STATE.lastFetchMs) < 30000) return;
+      MG_STATE.lastFetchMs = nowMs;
+      await loadGovernanceCapabilities();
+      await Promise.all([
+        loadGovernanceConflicts(),
+        loadGovernanceDrift(),
+        loadGovernanceAssertions(),
+      ]);
+    }
+
+    $('btn-mg-refresh')?.addEventListener('click', () => refreshMemoryGovernance(true));
+    $('mg-conflicts-filter')?.addEventListener('change', (e) => {
+      MG_STATE.conflictsFilter = e.target.value;
+      MG_STATE.conflictsOffset = 0;
+      loadGovernanceConflicts();
+    });
+    $('btn-mg-conflicts-prev')?.addEventListener('click', () => {
+      MG_STATE.conflictsOffset = Math.max(0, MG_STATE.conflictsOffset - MG_STATE.conflictsLimit);
+      loadGovernanceConflicts();
+    });
+    $('btn-mg-conflicts-next')?.addEventListener('click', () => {
+      MG_STATE.conflictsOffset += MG_STATE.conflictsLimit;
+      loadGovernanceConflicts();
+    });
+    $('mg-drift-filter')?.addEventListener('change', (e) => {
+      MG_STATE.driftFilter = e.target.value;
+      MG_STATE.driftOffset = 0;
+      loadGovernanceDrift();
+    });
+    $('btn-mg-drift-prev')?.addEventListener('click', () => {
+      MG_STATE.driftOffset = Math.max(0, MG_STATE.driftOffset - MG_STATE.driftLimit);
+      loadGovernanceDrift();
+    });
+    $('btn-mg-drift-next')?.addEventListener('click', () => {
+      MG_STATE.driftOffset += MG_STATE.driftLimit;
+      loadGovernanceDrift();
+    });
+    $('mg-assert-status-filter')?.addEventListener('change', (e) => {
+      MG_STATE.assertStatusFilter = e.target.value;
+      MG_STATE.assertOffset = 0;
+      loadGovernanceAssertions();
+    });
+    $('btn-mg-assert-search')?.addEventListener('click', () => {
+      MG_STATE.assertEntityFilter = ($('mg-assert-entity-filter')?.value || '').trim();
+      MG_STATE.assertOffset = 0;
+      loadGovernanceAssertions();
+    });
+    $('btn-mg-assert-prev')?.addEventListener('click', () => {
+      MG_STATE.assertOffset = Math.max(0, MG_STATE.assertOffset - MG_STATE.assertLimit);
+      loadGovernanceAssertions();
+    });
+    $('btn-mg-assert-next')?.addEventListener('click', () => {
+      MG_STATE.assertOffset += MG_STATE.assertLimit;
+      loadGovernanceAssertions();
+    });
+    $('btn-mg-history-close')?.addEventListener('click', () => {
+      if ($('mg-history-box')) $('mg-history-box').style.display = 'none';
+    });
+
+    $('mg-new-kind')?.addEventListener('change', (e) => {
+      const wrap = $('mg-new-ttl-wrap');
+      if (wrap) wrap.style.display = e.target.value === 'temporary_preference' ? 'block' : 'none';
+    });
+
+    $('tbl-mg-conflicts')?.addEventListener('click', async (e) => {
+      const mergeBtn = e.target.closest('.mg-cnf-merge');
+      if (mergeBtn) {
+        MG_STATE.mergingConflictId = mergeBtn.dataset.id;
+        $('mg-merge-id').textContent = MG_STATE.mergingConflictId || '';
+        $('mg-merge-value').value = '';
+        $('mg-merge-note').value = '';
+        $('mg-merge-box').style.display = 'block';
+        return;
+      }
+      const actBtn = e.target.closest('.mg-cnf-act');
+      if (!actBtn) return;
+      const cid = actBtn.dataset.id;
+      const resolution = actBtn.dataset.res;
+      if (!confirm(`Xác nhận xử lý xung đột (${resolution})?`)) return;
+      try {
+        await api(`/memory/conflicts/${encodeURIComponent(cid)}/resolve`, {
+          method: 'POST',
+          body: JSON.stringify({ resolution }),
+        });
+        showToast('Đã lưu quyết định xung đột.', 'ok');
+        await loadGovernanceConflicts();
+      } catch (err) {
+        _mgHandlePostError(err, 'Xử lý xung đột');
+      }
+    });
+
+    $('btn-mg-merge-cancel')?.addEventListener('click', () => {
+      MG_STATE.mergingConflictId = null;
+      if ($('mg-merge-box')) $('mg-merge-box').style.display = 'none';
+    });
+
+    $('btn-mg-merge-submit')?.addEventListener('click', async () => {
+      const cid = MG_STATE.mergingConflictId;
+      const mv = ($('mg-merge-value')?.value || '').trim();
+      const note = ($('mg-merge-note')?.value || '').trim();
+      if (!mv) {
+        showToast('Vui lòng nhập merged_value.', 'err');
+        return;
+      }
+      if (!confirm(`Xác nhận gộp xung đột với giá trị "${mv}"? (Chỉ lưu quyết định governance.)`)) return;
+      try {
+        await api(`/memory/conflicts/${encodeURIComponent(cid)}/resolve`, {
+          method: 'POST',
+          body: JSON.stringify({ resolution: 'resolved_merged', merged_value: mv, resolution_note: note }),
+        });
+        MG_STATE.mergingConflictId = null;
+        $('mg-merge-box').style.display = 'none';
+        showToast('Đã lưu quyết định gộp.', 'ok');
+        await loadGovernanceConflicts();
+      } catch (err) {
+        _mgHandlePostError(err, 'Gộp xung đột');
+      }
+    });
+
+    $('tbl-mg-drift')?.addEventListener('click', async (e) => {
+      const btn = e.target.closest('.mg-drf-act');
+      if (!btn) return;
+      const did = btn.dataset.id;
+      const action = btn.dataset.act;
+      const msg = action === 'accept'
+        ? 'Chấp nhận drift sẽ cập nhật thói quen mục tiêu sang trạng thái mới?'
+        : 'Từ chối drift sẽ bỏ qua đề xuất này và giữ thói quen cũ?';
+      if (!confirm(msg)) return;
+      try {
+        await api(`/memory/drift-events/${encodeURIComponent(did)}/resolve`, {
+          method: 'POST',
+          body: JSON.stringify({ action }),
+        });
+        showToast('Đã cập nhật drift event.', 'ok');
+        await loadGovernanceDrift();
+      } catch (err) {
+        _mgHandlePostError(err, 'Xử lý drift');
+      }
+    });
+
+    $('tbl-mg-assertions')?.addEventListener('click', async (e) => {
+      const histBtn = e.target.closest('.mg-ast-hist');
+      if (histBtn) {
+        const key = histBtn.dataset.key;
+        try {
+          const res = await api(`/memory/assertions/${encodeURIComponent(key)}/history`, { method: 'GET' });
+          $('mg-history-key').textContent = key;
+          const items = res.items || [];
+          $('mg-history-body').innerHTML = items.length
+            ? items.map(h => `<div>• <code>${esc(h.assertion_id)}</code> [<b>${esc(h.status)}</b>] = <b>${esc(h.desired_value)}</b> (${esc(h.provenance_source)}, ${esc(_mlFmtTs(h.asserted_at))})</div>`).join('')
+            : '<div style="color:var(--text-muted);">Không có lịch sử.</div>';
+          $('mg-history-box').style.display = 'block';
+        } catch (err) {
+          showToast('Lỗi tải lịch sử assertion: ' + (err.message || err), 'err');
+        }
+        return;
+      }
+      const revBtn = e.target.closest('.mg-ast-rev');
+      if (!revBtn) return;
+      const key = revBtn.dataset.key;
+      if (!confirm(`Xác nhận thu hồi assertion "${key}"? Lịch sử vẫn được giữ nguyên.`)) return;
+      try {
+        await api(`/memory/assertions/${encodeURIComponent(key)}/revoke`, {
+          method: 'POST',
+          body: JSON.stringify({ reason: 'Thu hồi từ Governance Dashboard' }),
+        });
+        showToast('Đã thu hồi assertion.', 'ok');
+        await loadGovernanceAssertions();
+      } catch (err) {
+        _mgHandlePostError(err, 'Thu hồi assertion');
+      }
+    });
+
+    $('mg-create-assertion-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const key = ($('mg-new-key')?.value || '').trim();
+      const kind = $('mg-new-kind')?.value;
+      const desired = ($('mg-new-val')?.value || '').trim();
+      const entity = ($('mg-new-entity')?.value || '').trim();
+      const reason = ($('mg-new-reason')?.value || '').trim();
+      const allowedKinds = ['temporary_preference', 'durable_preference', 'manual_lesson_confirmation', 'habit_edit', 'baseline_protection'];
+      if (!key || !desired || !allowedKinds.includes(kind)) {
+        showToast('Vui lòng nhập đầy đủ key, loại hợp lệ và giá trị.', 'err');
+        return;
+      }
+      const payload = { assertion_key: key, assertion_kind: kind, desired_value: desired, reason };
+      if (entity) payload.entity_id = entity;
+      if (kind === 'temporary_preference') {
+        const ttl = Number($('mg-new-ttl')?.value);
+        if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 86400) {
+          showToast('TTL của temporary_preference phải nằm trong khoảng 1..86400 giây.', 'err');
+          return;
+        }
+        payload.ttl_sec = ttl;
+      }
+      if (!confirm(`Xác nhận tạo assertion "${key}" (${kind}) = "${desired}"?`)) return;
+      try {
+        await api('/memory/assertions', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        $('mg-new-key').value = '';
+        $('mg-new-val').value = '';
+        $('mg-new-reason').value = '';
+        showToast('Đã tạo owner assertion.', 'ok');
+        await loadGovernanceAssertions();
+      } catch (err) {
+        _mgHandlePostError(err, 'Tạo assertion');
+      }
+    });
     // Read-Only Memory Lifecycle Observability (Slice 2.4D-B)
     const ML_STATE = {
       runsOffset: 0,
@@ -4893,6 +5512,7 @@
       ML_STATE.monthsOffset += ML_STATE.monthsLimit;
       loadMemoryLifecycleMonths();
     });
+
 
     init();
   </script>

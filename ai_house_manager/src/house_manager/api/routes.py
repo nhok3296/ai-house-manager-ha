@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from house_manager.api.cognitive_routes import (
     AuthPrincipal,
+    SCOPE_LESSONS_ADMIN,
     SCOPE_PROCESS,
     SCOPE_READ,
     SCOPE_SERVICE_CHAT_UI,
@@ -1413,6 +1414,29 @@ async def get_owner_assertion_history(
             "items": items,
         }
     )
+
+
+@router.get("/memory/governance/capabilities")
+async def get_memory_governance_capabilities(
+    principal: AuthPrincipal = Depends(_require_scope(SCOPE_READ)),
+) -> dict[str, Any]:
+    """Read-only server-stamped governance capabilities for UI role differentiation."""
+    is_human = principal.principal_kind != "service"
+    has_admin = principal.has_scope(SCOPE_LESSONS_ADMIN)
+    can_write = bool(is_human and principal.human_verified and has_admin)
+    if can_write:
+        reason: str | None = None
+    elif not is_human:
+        reason = "service_principal_read_only"
+    elif not principal.human_verified:
+        reason = "human_verification_required"
+    else:
+        reason = "missing_lessons_admin_scope"
+    return {
+        "can_write": can_write,
+        "mode": "human_admin" if can_write else "read_only",
+        "reason": reason,
+    }
 
 
 class ConflictResolveRequest(BaseModel):
