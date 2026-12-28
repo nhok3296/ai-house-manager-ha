@@ -735,6 +735,38 @@ async def search_memory(
     }
 
 
+@router.get("/memory/selective", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def selective_memory_search(
+    request: Request,
+    q: str = "",
+    entity_id: str | None = None,
+    domain: str | None = None,
+    period: str | None = None,
+    day_type: str | None = None,
+    season: str | None = None,
+    limit: int = 12,
+) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    from house_manager.engines.memory_retriever import RetrievalContext, SelectiveMemoryRetriever
+
+    conn = getattr(sup.memory_engine, "_conn", None)
+    if conn is None:
+        return {"count": 0, "results": []}
+    retriever = SelectiveMemoryRetriever(conn)
+    items = await retriever.retrieve(
+        RetrievalContext(
+            query=q,
+            entity_id=entity_id,
+            domain=domain,
+            period=period,
+            day_type=day_type,
+            season=season,
+            limit=max(1, min(limit, 50)),
+        )
+    )
+    return {"query": q, "count": len(items), "results": items}
+
+
 class ReasonRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     domain_hint: str = "general"
