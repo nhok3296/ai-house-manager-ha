@@ -851,6 +851,10 @@ async def get_memory_lifecycle_status(request: Request) -> dict[str, Any]:
 
     mem = getattr(sup, "memory_engine", None)
     conn = getattr(mem, "_conn", None) if mem is not None else None
+    if conn is not None and ml is not None and hasattr(ml, "sync_persisted_pause_state"):
+        await ml.sync_persisted_pause_state(conn)
+        if hasattr(ml, "get_runtime_status"):
+            runtime_section.update(ml.get_runtime_status())
     if conn is not None:
         async with conn.execute(
             """
@@ -910,6 +914,47 @@ async def get_memory_lifecycle_status(request: Request) -> dict[str, Any]:
             },
         }
     )
+
+
+class LifecycleResumeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="", max_length=500)
+
+
+@router.post("/memory/lifecycle/resume")
+async def resume_memory_lifecycle_api(
+    request: Request,
+    body: LifecycleResumeRequest | None = None,
+    principal: AuthPrincipal = Depends(_require_human_admin()),
+) -> dict[str, Any]:
+    """Human-Admin-only controlled resume of an auto-paused MemoryLifecycleManager."""
+    import time as _time
+    from house_manager.engines.owner_assertions import OwnerAssertionAuthError
+
+    sup = request.app.state.supervisor
+    ml = getattr(sup, "memory_lifecycle", None)
+    if ml is None or not hasattr(ml, "resume_lifecycle"):
+        raise HTTPException(status_code=503, detail="MemoryLifecycleManager chưa sẵn sàng.")
+    try:
+        res = await ml.resume_lifecycle(
+            caller_principal=principal,
+            now_ts=_time.time(),
+            reason=body.reason if body is not None else "",
+        )
+    except OwnerAssertionAuthError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Lỗi nội bộ khi khôi phục lifecycle.") from exc
+
+    st = res.get("status")
+    if st == "not_paused":
+        raise HTTPException(status_code=409, detail="MemoryLifecycleManager hiện không ở trạng thái auto_paused.")
+    if st == "skipped_locked":
+        raise HTTPException(status_code=409, detail="MemoryLifecycleManager đang bận xử lý.")
+    if not res.get("resumed"):
+        raise HTTPException(status_code=500, detail="Không thể khôi phục MemoryLifecycleManager.")
+    return redact_sensitive_payload(res)
 
 
 @router.get("/memory/lifecycle/runs", dependencies=[Depends(_require_scope(SCOPE_READ))])

@@ -11,8 +11,10 @@ from typing import Any
 
 import aiosqlite
 
+from house_manager.api.cognitive_routes import AuthPrincipal
 from house_manager.engines.behavioral_rollup import BehavioralRollupEngine, RollupSealError
 from house_manager.engines.habit_consolidation import HabitConsolidationEngine
+from house_manager.engines.owner_assertions import verify_owner_assertion_principal
 from house_manager.engines.sqlite_conn import (
     LOGICAL_DAY_TZ,
     compute_cutoff_ym_py,
@@ -83,6 +85,74 @@ class MemoryLifecycleManager:
                     "MemoryLifecycleManager auto-paused after %d consecutive failures.",
                     self._consecutive_failures,
                 )
+
+    async def sync_persisted_pause_state(self, conn: aiosqlite.Connection) -> tuple[bool, str | None]:
+        """Load persisted auto_paused state from memory_consolidation_runs (0 schema changes)."""
+        async with conn.execute(
+            """
+            SELECT trigger_source, summary_json
+            FROM memory_consolidation_runs
+            WHERE trigger_source IN ('lifecycle_auto_paused', 'lifecycle_resumed')
+            ORDER BY started_at DESC, rowid DESC
+            LIMIT 1
+            """
+        ) as cur:
+            row = await cur.fetchone()
+        if row is not None and str(row[0]) == "lifecycle_auto_paused":
+            reason = "persisted_auto_paused"
+            try:
+                parsed = json.loads(str(row[1] or "{}"))
+                if isinstance(parsed, dict) and parsed.get("reason"):
+                    reason = str(parsed["reason"])[:128]
+            except Exception:
+                pass
+            self._auto_paused = True
+            self._auto_pause_reason = reason
+            return True, reason
+        return False, None
+
+    async def resume_lifecycle(
+        self,
+        *,
+        caller_principal: AuthPrincipal | None,
+        now_ts: Any,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Human-Admin-only controlled resume after auto_paused state."""
+        resumed_by, _ = verify_owner_assertion_principal(caller_principal, assertion_kind="habit_edit")
+        now_ep, _ = validate_and_normalize_ts(now_ts, label="now_ts")
+
+        if self._lifecycle_lock.locked():
+            return {"status": "skipped_locked", "resumed": False}
+
+        async with self._lifecycle_lock:
+            conn: aiosqlite.Connection | None = getattr(self._memory, "_conn", None)
+            lock: asyncio.Lock | None = getattr(self._memory, "_write_lock", None)
+            if conn is None or lock is None:
+                return {"status": "memory_unavailable", "resumed": False}
+
+            await self.sync_persisted_pause_state(conn)
+            if not self._auto_paused:
+                return {"status": "not_paused", "resumed": False}
+
+            await self._record_lifecycle_run(
+                conn,
+                lock,
+                trigger_source="lifecycle_resumed",
+                now_ep=now_ep,
+                summary={"reason": (reason or "").strip()[:200], "resumed_by": resumed_by},
+            )
+            self._auto_paused = False
+            self._auto_pause_reason = None
+            self._consecutive_failures = 0
+            self._last_tick_status = "resumed"
+            self._last_tick_errors = []
+            return {
+                "status": "resumed",
+                "resumed": True,
+                "resumed_by": resumed_by,
+                "resumed_at": now_ep,
+            }
 
     def get_runtime_status(self) -> dict[str, Any]:
         """Return process-local runtime state of MemoryLifecycleManager (read-only)."""
@@ -195,6 +265,11 @@ class MemoryLifecycleManager:
             if conn is None or lock is None:
                 self._record_runtime_state("memory_unavailable", at_ep=now_ep)
                 return {"status": "memory_unavailable"}
+
+            await self.sync_persisted_pause_state(conn)
+            if self._auto_paused:
+                self._record_runtime_state("auto_paused", at_ep=now_ep)
+                return {"status": "auto_paused", "reason": self._auto_pause_reason}
 
             current_ld, _ = compute_cutoff_ym_py(now_ep, retention_months=0)
             current_ym = current_ld[:7]
@@ -377,4 +452,15 @@ class MemoryLifecycleManager:
                 at_ep=now_ep,
                 errors=report["errors"],
             )
+            if self._auto_paused:
+                try:
+                    await self._record_lifecycle_run(
+                        conn,
+                        lock,
+                        trigger_source="lifecycle_auto_paused",
+                        now_ep=now_ep,
+                        summary={"reason": self._auto_pause_reason},
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to persist lifecycle_auto_paused state: %s", exc)
             return report
