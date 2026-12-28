@@ -22,7 +22,7 @@ ports:
 ports_description:
   8765/tcp: "Web Dashboard trực tiếp (tùy chọn — mặc định dùng HA Ingress không cần mở cổng)"
 options:
-  mode: "readonly"
+  mode: "full_auto"
   llm_provider: "9router"
   llm_fallback_provider: "none"
   ninerouter_base_url: "http://homeassistant.local:20128/v1"

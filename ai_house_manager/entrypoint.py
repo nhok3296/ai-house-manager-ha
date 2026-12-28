@@ -85,7 +85,7 @@ def main() -> None:
             if s or env_key not in os.environ:
                 os.environ[env_key] = s
 
-    _set_opt("ORCHESTRATOR_MODE", "mode", "readonly")
+    _set_opt("ORCHESTRATOR_MODE", "mode", "full_auto")
     _set_opt("LLM_PROVIDER", "llm_provider", "9router")
     fb = str(opts.get("llm_fallback_provider") or "").strip()
     os.environ["LLM_FALLBACK_PROVIDER"] = "" if fb.lower() in ("none", "off", "false") else fb
@@ -107,6 +107,19 @@ def main() -> None:
     _set_opt("ZALO_ENABLED", "zalo_enabled", "true")
     _set_opt("API_SECRET_TOKEN", "api_secret_token", "")
     _set_opt("LOG_LEVEL", "log_level", "INFO")
+
+    # Validate required configs & HA authentication before starting uvicorn
+    missing_cfg = [f for f in ("settings.yaml", "policies.yaml") if not (cfg_dir / f).exists()]
+    if missing_cfg:
+        print(f"[entrypoint] ERROR: Missing required config files in {cfg_dir}: {missing_cfg}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if not os.environ.get("HA_TOKEN") or not os.environ.get("HA_URL"):
+        print(
+            "[entrypoint] ERROR: Missing HA authentication (SUPERVISOR_TOKEN or ha_url_override/ha_token_override).",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
 
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
