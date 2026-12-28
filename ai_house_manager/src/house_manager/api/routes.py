@@ -21,6 +21,7 @@ from house_manager.api.cognitive_routes import (
     _require_human_admin,
     _require_scope,
     cognitive_router,
+    redact_sensitive_payload,
 )
 from house_manager.engines.butler_utilities import ALL_UTILITY_KEYS
 from house_manager.engines.butler_voice import PREVIEW_SCENARIOS, VOICE_STYLES
@@ -765,6 +766,284 @@ async def selective_memory_search(
         )
     )
     return {"query": q, "count": len(items), "results": items}
+
+
+_LIFECYCLE_TRIGGER_SOURCES: tuple[str, ...] = (
+    "lifecycle_rollup",
+    "lifecycle_seal",
+    "lifecycle_consolidation",
+    "lifecycle_purge",
+    "lifecycle_daily",
+)
+_VALID_RUN_TRIGGER_FILTERS: frozenset[str] = frozenset(_LIFECYCLE_TRIGGER_SOURCES) | frozenset(
+    {"scheduled", "manual"}
+)
+_VALID_MONTH_STATUS_FILTERS: frozenset[str] = frozenset({"open", "sealed"})
+_ALLOWED_RUN_SUMMARY_KEYS: tuple[str, ...] = (
+    "year_month",
+    "daily_rows",
+    "sealed_months",
+    "purge_months",
+    "quarantine_purged",
+    "dry_run",
+)
+
+
+def _sanitize_run_summary(raw_json: Any) -> dict[str, Any]:
+    """Parse summary_json and return only allowlisted, redacted summary fields."""
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except Exception:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in _ALLOWED_RUN_SUMMARY_KEYS:
+        if key in parsed:
+            out[key] = parsed[key]
+    return out
+
+
+@router.get("/memory/lifecycle/status", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def get_memory_lifecycle_status(request: Request) -> dict[str, Any]:
+    """Read-only observability for process-local lifecycle runtime and persisted DB history."""
+    sup = request.app.state.supervisor
+    ml = getattr(sup, "memory_lifecycle", None)
+    lc_task = getattr(sup, "_memory_lifecycle_task", None)
+    ingest_q = getattr(sup, "_behavioral_ingest_queue", None)
+    ingest_task = getattr(sup, "_behavioral_ingest_worker_task", None)
+
+    if ml is not None and hasattr(ml, "get_runtime_status"):
+        ml_runtime = ml.get_runtime_status()
+    else:
+        ml_runtime = {
+            "enabled": bool(getattr(ml, "enabled", False)) if ml is not None else False,
+            "startup_delay_sec": None,
+            "rollup_interval_sec": None,
+            "daily_interval_sec": None,
+            "started_at_ep": None,
+            "lock_held": False,
+            "last_tick_at": None,
+            "last_tick_status": "unavailable",
+            "last_tick_errors": [],
+        }
+
+    runtime_section: dict[str, Any] = {
+        **ml_runtime,
+        "task_running": bool(lc_task is not None and not lc_task.done()),
+        "ingest_queue": {
+            "qsize": int(ingest_q.qsize()) if ingest_q is not None else 0,
+            "maxsize": int(getattr(ingest_q, "maxsize", 0)) if ingest_q is not None else 0,
+            "dropped_count": int(getattr(sup, "_behavioral_ingest_dropped", 0)),
+            "worker_running": bool(ingest_task is not None and not ingest_task.done()),
+        },
+    }
+
+    last_runs: dict[str, float | None] = {src: None for src in _LIFECYCLE_TRIGGER_SOURCES}
+    months_counts: dict[str, int] = {"open": 0, "sealed": 0}
+    quarantine_count = 0
+    open_conflicts = 0
+
+    mem = getattr(sup, "memory_engine", None)
+    conn = getattr(mem, "_conn", None) if mem is not None else None
+    if conn is not None:
+        async with conn.execute(
+            """
+            SELECT trigger_source, MAX(finished_at)
+            FROM memory_consolidation_runs
+            WHERE finished_at IS NOT NULL
+            GROUP BY trigger_source
+            """
+        ) as cur:
+            for src, ts_val in await cur.fetchall():
+                if src is not None and ts_val is not None:
+                    last_runs[str(src)] = float(ts_val)
+
+        async with conn.execute(
+            "SELECT status, COUNT(*) FROM behavioral_rollup_months GROUP BY status"
+        ) as cur:
+            for st, cnt in await cur.fetchall():
+                if st in months_counts:
+                    months_counts[str(st)] = int(cnt or 0)
+
+        async with conn.execute("SELECT COUNT(*) FROM behavioral_sealed_quarantine") as cur:
+            row_q = await cur.fetchone()
+            quarantine_count = int(row_q[0] or 0) if row_q is not None else 0
+
+        async with conn.execute(
+            "SELECT COUNT(*) FROM memory_conflicts WHERE status = 'open'"
+        ) as cur:
+            row_c = await cur.fetchone()
+            open_conflicts = int(row_c[0] or 0) if row_c is not None else 0
+
+    return redact_sensitive_payload(
+        {
+            "db_available": conn is not None,
+            "runtime": runtime_section,
+            "db_history": {
+                "last_runs": last_runs,
+                "months": months_counts,
+                "quarantine_count": quarantine_count,
+                "open_conflicts": open_conflicts,
+            },
+        }
+    )
+
+
+@router.get("/memory/lifecycle/runs", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def list_memory_lifecycle_runs(
+    request: Request,
+    trigger_source: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Read-only paginated list of memory_consolidation_runs with allowlisted summary fields."""
+    if limit < 1 or limit > 100 or offset < 0:
+        raise HTTPException(status_code=400, detail="limit phải trong khoảng 1..100 và offset >= 0.")
+    if trigger_source is not None and trigger_source not in _VALID_RUN_TRIGGER_FILTERS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"trigger_source '{trigger_source}' không hợp lệ. "
+                f"Hợp lệ: {sorted(_VALID_RUN_TRIGGER_FILTERS)}"
+            ),
+        )
+
+    sup = request.app.state.supervisor
+    mem = getattr(sup, "memory_engine", None)
+    conn = getattr(mem, "_conn", None) if mem is not None else None
+    if conn is None:
+        return {"items": [], "total": 0, "limit": limit, "offset": offset, "has_more": False}
+
+    where_sql = "WHERE trigger_source = ?" if trigger_source is not None else ""
+    params_where: tuple[Any, ...] = (trigger_source,) if trigger_source is not None else ()
+
+    async with conn.execute(
+        f"SELECT COUNT(*) FROM memory_consolidation_runs {where_sql}",
+        params_where,
+    ) as cur:
+        row_cnt = await cur.fetchone()
+        total = int(row_cnt[0] or 0) if row_cnt is not None else 0
+
+    items: list[dict[str, Any]] = []
+    async with conn.execute(
+        f"""
+        SELECT run_id, started_at, finished_at, trigger_source,
+               months_recomputed, months_sealed, temporary_assertions_expired,
+               stale_lessons_marked, causal_freshness_flagged, conflicts_detected,
+               drift_candidates, drift_reviews_opened, fts_orphans_cleaned, summary_json
+        FROM memory_consolidation_runs
+        {where_sql}
+        ORDER BY started_at DESC, run_id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (*params_where, limit, offset),
+    ) as cur:
+        for r in await cur.fetchall():
+            items.append(
+                {
+                    "run_id": r[0],
+                    "started_at": r[1],
+                    "finished_at": r[2],
+                    "trigger_source": r[3],
+                    "months_recomputed": int(r[4] or 0),
+                    "months_sealed": int(r[5] or 0),
+                    "temporary_assertions_expired": int(r[6] or 0),
+                    "stale_lessons_marked": int(r[7] or 0),
+                    "causal_freshness_flagged": int(r[8] or 0),
+                    "conflicts_detected": int(r[9] or 0),
+                    "drift_candidates": int(r[10] or 0),
+                    "drift_reviews_opened": int(r[11] or 0),
+                    "fts_orphans_cleaned": int(r[12] or 0),
+                    "summary": _sanitize_run_summary(r[13]),
+                }
+            )
+
+    return redact_sensitive_payload(
+        {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": (offset + len(items)) < total,
+        }
+    )
+
+
+@router.get("/memory/lifecycle/months", dependencies=[Depends(_require_scope(SCOPE_READ))])
+async def list_memory_lifecycle_months(
+    request: Request,
+    status: str | None = None,
+    limit: int = 24,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Read-only paginated list of behavioral_rollup_months."""
+    if limit < 1 or limit > 100 or offset < 0:
+        raise HTTPException(status_code=400, detail="limit phải trong khoảng 1..100 và offset >= 0.")
+    if status is not None and status not in _VALID_MONTH_STATUS_FILTERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"status '{status}' không hợp lệ. Hợp lệ: {sorted(_VALID_MONTH_STATUS_FILTERS)}",
+        )
+
+    sup = request.app.state.supervisor
+    mem = getattr(sup, "memory_engine", None)
+    conn = getattr(mem, "_conn", None) if mem is not None else None
+    if conn is None:
+        return {"items": [], "total": 0, "limit": limit, "offset": offset, "has_more": False}
+
+    where_sql = "WHERE status = ?" if status is not None else ""
+    params_where: tuple[Any, ...] = (status,) if status is not None else ()
+
+    async with conn.execute(
+        f"SELECT COUNT(*) FROM behavioral_rollup_months {where_sql}",
+        params_where,
+    ) as cur:
+        row_cnt = await cur.fetchone()
+        total = int(row_cnt[0] or 0) if row_cnt is not None else 0
+
+    items: list[dict[str, Any]] = []
+    async with conn.execute(
+        f"""
+        SELECT year_month, status, dirty, dirty_reason, dirty_since_at,
+               schema_version, canonicalizer_version, source_daily_row_count,
+               total_clean_votes_verified, rollup_checksum, last_rollup_at, sealed_at
+        FROM behavioral_rollup_months
+        {where_sql}
+        ORDER BY year_month DESC
+        LIMIT ? OFFSET ?
+        """,
+        (*params_where, limit, offset),
+    ) as cur:
+        for r in await cur.fetchall():
+            items.append(
+                {
+                    "year_month": r[0],
+                    "status": r[1],
+                    "dirty": bool(r[2]),
+                    "dirty_reason": r[3],
+                    "dirty_since_at": r[4],
+                    "schema_version": r[5],
+                    "canonicalizer_version": r[6],
+                    "source_daily_row_count": int(r[7] or 0),
+                    "total_clean_votes_verified": int(r[8] or 0),
+                    "has_checksum": bool(r[9]),
+                    "last_rollup_at": r[10],
+                    "sealed_at": r[11],
+                }
+            )
+
+    return redact_sensitive_payload(
+        {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": (offset + len(items)) < total,
+        }
+    )
 
 
 class ReasonRequest(BaseModel):

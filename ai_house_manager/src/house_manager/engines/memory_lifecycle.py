@@ -52,6 +52,32 @@ class MemoryLifecycleManager:
             else datetime.datetime.now(tz=LOGICAL_DAY_TZ).timestamp()
         )
         self._lifecycle_lock: asyncio.Lock = asyncio.Lock()
+        self._last_tick_at: float | None = None
+        self._last_tick_status: str = "never_run"
+        self._last_tick_errors: list[str] = []
+
+    def _record_runtime_state(self, status: str, *, at_ep: float | None = None, errors: list[str] | None = None) -> None:
+        self._last_tick_at = (
+            float(at_ep)
+            if at_ep is not None
+            else datetime.datetime.now(tz=LOGICAL_DAY_TZ).timestamp()
+        )
+        self._last_tick_status = str(status)
+        self._last_tick_errors = [str(e)[:256] for e in (errors or [])[:10]]
+
+    def get_runtime_status(self) -> dict[str, Any]:
+        """Return process-local runtime state of MemoryLifecycleManager (read-only)."""
+        return {
+            "enabled": self.enabled,
+            "startup_delay_sec": self._startup_delay_sec,
+            "rollup_interval_sec": self._rollup_interval_sec,
+            "daily_interval_sec": self._daily_interval_sec,
+            "started_at_ep": self._started_at_ep,
+            "lock_held": self._lifecycle_lock.locked(),
+            "last_tick_at": self._last_tick_at,
+            "last_tick_status": self._last_tick_status,
+            "last_tick_errors": list(self._last_tick_errors),
+        }
 
     async def _get_last_run_ts(self, conn: aiosqlite.Connection, trigger_source: str) -> float:
         async with conn.execute(
@@ -122,21 +148,25 @@ class MemoryLifecycleManager:
     async def tick(self, *, now_ts: Any = None) -> dict[str, Any]:
         """Run due lifecycle jobs in strict order (Rollup -> Seal -> Consolidation -> Purge)."""
         if not self.enabled:
+            self._record_runtime_state("disabled")
             return {"status": "disabled"}
 
         now_arg = now_ts if now_ts is not None else datetime.datetime.now(tz=LOGICAL_DAY_TZ).timestamp()
         now_ep, _ = validate_and_normalize_ts(now_arg, label="now_ts")
 
         if (now_ep - self._started_at_ep) < self._startup_delay_sec:
+            self._record_runtime_state("startup_delay", at_ep=now_ep)
             return {"status": "startup_delay"}
 
         if self._lifecycle_lock.locked():
+            self._record_runtime_state("skipped_locked", at_ep=now_ep)
             return {"status": "skipped_locked"}
 
         async with self._lifecycle_lock:
             conn: aiosqlite.Connection | None = getattr(self._memory, "_conn", None)
             lock: asyncio.Lock | None = getattr(self._memory, "_write_lock", None)
             if conn is None or lock is None:
+                self._record_runtime_state("memory_unavailable", at_ep=now_ep)
                 return {"status": "memory_unavailable"}
 
             current_ld, _ = compute_cutoff_ym_py(now_ep, retention_months=0)
@@ -221,6 +251,7 @@ class MemoryLifecycleManager:
 
                 if not seal_ok:
                     report["status"] = "partial_failed"
+                    self._record_runtime_state("partial_failed", at_ep=now_ep, errors=report["errors"])
                     return report
 
                 # 2b. Habit consolidation (skipped if already completed in this daily window)
@@ -246,6 +277,7 @@ class MemoryLifecycleManager:
 
                 if not cons_ok:
                     report["status"] = "partial_failed"
+                    self._record_runtime_state("partial_failed", at_ep=now_ep, errors=report["errors"])
                     return report
 
                 # 2c. Retention purge (16m sealed months + 90d quarantine)
@@ -279,6 +311,7 @@ class MemoryLifecycleManager:
 
                 if not purge_ok:
                     report["status"] = "partial_failed"
+                    self._record_runtime_state("partial_failed", at_ep=now_ep, errors=report["errors"])
                     return report
 
                 await self._record_lifecycle_run(
@@ -305,4 +338,11 @@ class MemoryLifecycleManager:
                     },
                 )
 
+            if report["errors"] and report["status"] == "ok":
+                report["status"] = "partial_failed"
+            self._record_runtime_state(
+                str(report["status"]),
+                at_ep=now_ep,
+                errors=report["errors"],
+            )
             return report
