@@ -1993,11 +1993,28 @@ async def get_ai_insights(request: Request) -> dict[str, Any]:
         else []
     )
     overrides = await sup.memory_engine.get_recent_overrides(limit=12)
-    return {
-        "learned_preferences": prefs,
-        "recent_overrides": overrides,
-        "ai_status": sup.ai_brain.get_status(),
+
+    mem_ctx: dict[str, Any] = {
+        "active_owner_assertions": [],
+        "verified_habits_and_lessons": [],
+        "behavioral_clean_evidence": [],
+        "legacy_memories": [],
+        "open_conflicts": [],
     }
+    conn = getattr(sup.memory_engine, "_conn", None)
+    if conn is not None:
+        from house_manager.engines.memory_context_adapter import build_memory_context
+
+        mem_ctx = await build_memory_context(conn, per_tier_limit=6, total_limit=24)
+
+    return redact_sensitive_payload(
+        {
+            "learned_preferences": prefs,
+            "recent_overrides": overrides,
+            "ai_status": sup.ai_brain.get_status(),
+            "memory_context": mem_ctx,
+        }
+    )
 
 
 @router.post("/notify/zalo/toggle")

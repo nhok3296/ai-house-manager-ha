@@ -1708,12 +1708,12 @@
             <div class="card-head">
               <span class="card-label">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 6L9 19h6l.7-4c2-1.3 3.3-3.5 3.3-6a7 7 0 0 0-7-7Z"/><path d="M9 22h6"/></svg>
-                Thói quen gia đình AI đã tự học (30 ngày)
+                Trí nhớ &amp; Thói quen theo Nguồn xác thực (Provenance)
               </span>
               <button class="btn btn-sm" id="btn-refresh-insights">Làm mới</button>
             </div>
-            <div id="learned-prefs-box" class="dev-pills">
-              <span style="font-size:12.5px; color:var(--text-muted);">Hệ thống tự ghi nhận khi bạn chỉnh tay điều hòa/quạt để AI học theo thói quen riêng của gia đình.</span>
+            <div id="learned-prefs-box" style="display:grid; gap:10px; width:100%;">
+              <span style="font-size:12.5px; color:var(--text-muted);">Đang phân loại trí nhớ theo nguồn xác thực...</span>
             </div>
           </div>
 
@@ -2956,12 +2956,76 @@
       if (!box) return;
       try {
         const r = await api('/ai/insights');
-        const prefs = r.learned_preferences || [];
-        if (!prefs.length) {
-          box.innerHTML = `<span style="font-size:12.5px; color:var(--text-muted);">Chưa đủ dữ liệu chỉnh tay lặp lại (cần ít nhất 2 lần chỉnh tay cùng thiết bị trong 30 ngày để AI tự rút ra thói quen).</span>`;
-          return;
-        }
-        box.innerHTML = prefs.map(p => `<span class="badge badge-sky">${esc(friendlyName(p.entity_id))}: ${esc(p.summary)}</span>`).join('');
+        const ctx = r.memory_context || {};
+        const owners = ctx.active_owner_assertions || [];
+        const verified = ctx.verified_habits_and_lessons || [];
+        const behavioral = ctx.behavioral_clean_evidence || [];
+        const legacy = ctx.legacy_memories || [];
+        const conflicts = ctx.open_conflicts || [];
+
+        const renderSection = (title, badgeText, badgeCls, items, emptyText, itemFn) => {
+          const body = items.length
+            ? `<div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;">${items.map(itemFn).join('')}</div>`
+            : `<div style="font-size:12px; color:var(--text-muted); margin-top:4px;">${esc(emptyText)}</div>`;
+          return `<div style="padding:10px 12px; border-radius:10px; background:rgba(15,23,42,0.55); border:1px solid var(--border-strong);">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+              <strong style="font-size:12.5px;">${esc(title)}</strong>
+              <span class="badge ${badgeCls}">${esc(badgeText)} (${items.length})</span>
+            </div>
+            ${body}
+          </div>`;
+        };
+
+        const itemBadge = (it, cls, extraLabel = '') => {
+          const label = it.entity_id ? friendlyName(it.entity_id) : (it.subject || it.memory_id || 'Chung');
+          const content = it.content || it.desired_value || it.summary || '';
+          const prov = it.provenance_source ? ` · ${it.provenance_source}` : '';
+          const staleTag = it.is_stale ? ' [Cần rà soát]' : '';
+          return `<span class="badge ${cls}">${esc(label)}: ${esc(content)}${esc(extraLabel)}${esc(prov)}${esc(staleTag)}</span>`;
+        };
+
+        box.innerHTML = [
+          renderSection(
+            '1. Khẳng định chủ nhà',
+            'Chủ nhà xác nhận',
+            'badge-ok',
+            owners,
+            'Chưa có khẳng định chủ nhà đang hiệu lực.',
+            (it) => itemBadge(it, 'badge-ok'),
+          ),
+          renderSection(
+            '2. Thói quen và bài học đã xác nhận',
+            'Đã xác nhận',
+            'badge-sky',
+            verified,
+            'Chưa có thói quen hoặc bài học đã xác nhận.',
+            (it) => itemBadge(it, it.is_stale ? 'badge-warn' : 'badge-sky'),
+          ),
+          renderSection(
+            '3. Behavioral evidence — chưa xác nhận',
+            'Chưa xác nhận (Quan sát)',
+            'badge-muted',
+            behavioral,
+            'Chưa có bằng chứng hành vi (chỉ là quan sát thô, chưa phải sở thích chính thức).',
+            (it) => itemBadge(it, 'badge-muted', ' (chưa xác nhận)'),
+          ),
+          renderSection(
+            '4. Legacy memories — provenance chưa xác định',
+            'Chưa rõ nguồn',
+            'badge-muted',
+            legacy,
+            'Không có dữ liệu legacy chưa rõ nguồn.',
+            (it) => itemBadge(it, 'badge-muted'),
+          ),
+          renderSection(
+            '5. Xung đột đang mở',
+            'Chờ xử lý ở Governance',
+            'badge-warn',
+            conflicts,
+            'Không có xung đột trí nhớ nào đang mở.',
+            (it) => `<span class="badge badge-warn">${esc(friendlyName(it.entity_id || it.subject || 'Chung'))}: ${esc(it.left_value || '')} ↔ ${esc(it.right_value || '')}</span>`,
+          ),
+        ].join('');
       } catch {}
     }
     $('btn-refresh-insights').addEventListener('click', loadAIInsights);
