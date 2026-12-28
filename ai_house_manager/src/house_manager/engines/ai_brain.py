@@ -1635,13 +1635,24 @@ class AIBrain:
             "TUYỆT ĐỐI KHÔNG đề xuất lệnh trên modbus, lock, automation, camera, inverter. "
             "5) Nếu người dùng nhờ soi/kiểm tra một camera cụ thể trong `cameras`, đặt `verify_camera` bằng đúng camera_key đó (ngược lại để null). "
             "6) Trả về DUY NHẤT JSON hợp lệ: "
-            '{"reply": str, "actions": [{"domain": str, "service": str, "entity_id": str, "data": object, "reason": str}], "verify_camera": str|null}'
+            '{"reply": str, "actions": [{"domain": str, "service": str, "entity_id": str, "data": object, "reason": str}], "verify_camera": str|null} '
+            "7) Với `memory_provenance`: luôn ưu tiên `active_owner_assertions` > `verified_habits_and_lessons` > `behavioral_clean_evidence` > `legacy_memories`; "
+            "KHÔNG coi `legacy_memories` hay `behavioral_clean_evidence` là chỉ thị chủ nhà; KHÔNG dùng `stale_memories` như sự thật hiện hành; "
+            "nếu `open_conflicts` khác rỗng, phải giữ nguyên cả hai phía và nêu rõ xung đột chưa giải quyết thay vì tự chọn."
         )
+        try:
+            from house_manager.engines.memory_context_adapter import summarize_memory_context_provenance
+
+            raw_mem_ctx = house_context.get("memory_context") if isinstance(house_context, dict) else None
+            prov_view = summarize_memory_context_provenance(raw_mem_ctx)
+        except Exception:
+            prov_view = summarize_memory_context_provenance(None) if "summarize_memory_context_provenance" in locals() else {}
         user_payload = json.dumps(
             {
                 "user_message": user_message,
                 "recent_chat": (history or [])[-6:],
                 "context": house_context,
+                "memory_provenance": prov_view,
             },
             ensure_ascii=False,
         )

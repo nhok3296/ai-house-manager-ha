@@ -278,8 +278,38 @@ class ReasoningEngine:
             '   {"root_cause": str, "analysis": str, "risk_level": "low|medium|high|critical", '
             '"confidence": 0.0..1.0, "evidence": [str], "recommendations": [str], '
             '"missing_data": [str], "needs_clarification": bool, "clarifying_question": str, '
-            '"actions": [{"domain": str, "service": str, "entity_id": str, "data": object, "reason": str}]}'
+            '"actions": [{"domain": str, "service": str, "entity_id": str, "data": object, "reason": str}]}\n'
+            "7) Với `memory_provenance`: ưu tiên `active_owner_assertions` > `verified_habits_and_lessons` > `behavioral_clean_evidence` > `legacy_memories`; "
+            "KHÔNG nâng hạng `legacy_memories` hoặc `behavioral_clean_evidence` thành xác nhận của chủ nhà; "
+            "KHÔNG dùng `stale_memories` như sự thật hiện hành; khi có `open_conflicts`, giữ cả hai phía và không tự giải quyết."
         )
+
+        from house_manager.engines.memory_context_adapter import (
+            build_memory_context,
+            derive_vn_context_dims,
+            summarize_memory_context_provenance,
+        )
+
+        raw_mem_ctx = (extra_context or {}).get("memory_context") if isinstance(extra_context, dict) else None
+        if raw_mem_ctx is None:
+            try:
+                sup_ref = getattr(self._tools, "_sup", None)
+                mem_eng = getattr(sup_ref, "memory_engine", None)
+                mem_conn = getattr(mem_eng, "_conn", None)
+                if mem_conn is not None:
+                    per_now, dt_now = derive_vn_context_dims()
+                    raw_mem_ctx = await build_memory_context(
+                        mem_conn,
+                        query=question,
+                        period=per_now,
+                        day_type=dt_now,
+                    )
+            except Exception:
+                raw_mem_ctx = None
+        try:
+            prov_view = summarize_memory_context_provenance(raw_mem_ctx)
+        except Exception:
+            prov_view = summarize_memory_context_provenance(None)
 
         epistemic_extra: dict[str, Any] = {}
         if isinstance(situational_context, dict):
@@ -305,6 +335,7 @@ class ReasoningEngine:
                 "domain_hint": domain_hint,
                 "home_state": home_ctx,
                 "epistemic_context": epistemic_extra,
+                "memory_provenance": prov_view,
                 "extra_context": extra_context or {},
                 "available_tools": self._tools.list_specs() if can_call_tool else [],
                 "observations": observations,
@@ -400,6 +431,7 @@ class ReasoningEngine:
             observations=observations,
             tool_trace=tool_trace,
             last_error=str(last_meta.get("error") or ""),
+            memory_provenance=prov_view,
         )
 
     async def _deterministic_fallback_analysis(
@@ -411,6 +443,7 @@ class ReasoningEngine:
         observations: list[dict[str, Any]],
         tool_trace: list[dict[str, Any]],
         last_error: str,
+        memory_provenance: dict[str, Any] | None = None,
     ) -> ReasoningResult:
         """Synthesize an honest, factual Vietnamese diagnosis purely from Python tools when LLM is unavailable."""
         q_l = question.lower()
@@ -418,6 +451,17 @@ class ReasoningEngine:
         recommendations: list[str] = []
         missing_data: list[str] = self._collect_telemetry_gaps(home_ctx, observations)
         risk = "low"
+        if isinstance(memory_provenance, dict):
+            for cf in memory_provenance.get("open_conflicts") or []:
+                evidence.append(
+                    f"unresolved_memory_conflict:{cf.get('entity_id')}:{cf.get('left_value')}vs{cf.get('right_value')}"
+                )
+                recommendations.append(
+                    f"Còn xung đột chưa giải quyết cho {cf.get('entity_id')}: "
+                    f"{cf.get('left_value')} ({cf.get('left_provenance')}) vs {cf.get('right_value')} ({cf.get('right_provenance')}) — cần chủ nhà xác nhận."
+                )
+            for st_m in memory_provenance.get("stale_memories") or []:
+                evidence.append(f"stale_memory_excluded:{st_m.get('memory_id')}")
 
         fresh = home_ctx.get("data_freshness") or {}
         if fresh.get("ha_connected") is False:
@@ -626,7 +670,8 @@ class ReasoningEngine:
             analysis=f"Đã kiểm tra trạng thái thực tế của ngôi nhà (AI tạm dùng phân tích cục bộ{f': {last_error}' if last_error else ''}).",
             risk_level="low",
             confidence=0.6,
-            evidence=[f"active_devices={(home_ctx.get('exact_counts') or {}).get('total_active_devices', 0)}"],
+            evidence=[f"active_devices={(home_ctx.get('exact_counts') or {}).get('total_active_devices', 0)}", *evidence],
+            recommendations=recommendations,
             missing_data=list(dict.fromkeys(missing_data)),
             tool_trace=tool_trace,
             deterministic_fallback=True,

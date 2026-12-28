@@ -244,6 +244,51 @@ class PlanningEngine:
             },
         ]
 
+        from house_manager.engines.memory_context_adapter import (
+            build_memory_context,
+            derive_vn_context_dims,
+            summarize_memory_context_provenance,
+        )
+
+        raw_mem_ctx = hs.get("memory_context") if isinstance(hs, dict) else None
+        if raw_mem_ctx is None:
+            try:
+                mem_eng = getattr(self._sup, "memory_engine", None)
+                mem_conn = getattr(mem_eng, "_conn", None)
+                if mem_conn is not None:
+                    per_now, dt_now = derive_vn_context_dims()
+                    raw_mem_ctx = await build_memory_context(
+                        mem_conn,
+                        domain="climate",
+                        period=per_now,
+                        day_type=dt_now,
+                    )
+            except Exception:
+                raw_mem_ctx = None
+        try:
+            prov_view = summarize_memory_context_provenance(raw_mem_ctx)
+        except Exception:
+            prov_view = summarize_memory_context_provenance(None)
+
+        protected_ac_entities = set(prov_view.get("protected_entities") or []) | set(
+            prov_view.get("conflicted_entities") or []
+        )
+        steps.append(
+            {
+                "step": 3.2,
+                "name": "Kiểm tra provenance bộ nhớ & xung đột chủ nhà",
+                "status": "done",
+                "summary": (
+                    f"assertions={len(prov_view['active_owner_assertions'])}, "
+                    f"verified={len(prov_view['verified_habits_and_lessons'])}, "
+                    f"behavioral={len(prov_view['behavioral_clean_evidence'])}, "
+                    f"stale={len(prov_view['stale_memories'])}, "
+                    f"open_conflicts={len(prov_view['open_conflicts'])}"
+                ),
+                "memory_provenance": prov_view,
+            }
+        )
+
         actions: list[ProposedAction] = []
         empty_ac_ids = {a["entity_id"] for a in (anom.get("ac_in_empty_rooms") or [])}
 
@@ -297,7 +342,7 @@ class PlanningEngine:
         elif soc is not None and soc <= 45.0:
             for ac in climates_on:
                 eid = ac["entity_id"]
-                if eid in empty_ac_ids:
+                if eid in empty_ac_ids or eid in protected_ac_entities:
                     continue
                 sp = ac.get("setpoint")
                 rm_info = rooms.get(ac.get("room_id") or "") or {}

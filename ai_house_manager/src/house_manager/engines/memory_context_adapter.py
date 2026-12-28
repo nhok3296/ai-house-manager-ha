@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
-from typing import Any
+from typing import Any, Mapping
 
 import aiosqlite
 
@@ -140,4 +140,95 @@ async def build_memory_context(
             "legacy_memories": len(legacy_memories),
             "open_conflicts": len(open_conflicts),
         },
+    }
+
+
+_INACTIVE_MEM_MARKERS = frozenset({"expired", "revoked", "deactivated", "superseded"})
+
+
+def summarize_memory_context_provenance(memory_ctx: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Pure fail-safe provenance classifier for AIBrain, ReasoningEngine & PlanningEngine."""
+    empty: dict[str, Any] = {
+        "active_owner_assertions": [],
+        "verified_habits_and_lessons": [],
+        "behavioral_clean_evidence": [],
+        "stale_memories": [],
+        "legacy_memories": [],
+        "open_conflicts": [],
+        "protected_entities": [],
+        "conflicted_entities": [],
+    }
+    if not isinstance(memory_ctx, Mapping):
+        return empty
+
+    def _is_inactive(item: Mapping[str, Any]) -> bool:
+        st = str(item.get("status") or "").strip().lower()
+        fr = str(item.get("freshness") or "").strip().lower()
+        return st in _INACTIVE_MEM_MARKERS or fr in _INACTIVE_MEM_MARKERS
+
+    def _is_stale(item: Mapping[str, Any]) -> bool:
+        return bool(item.get("is_stale")) or str(item.get("freshness") or "").strip().lower() == "stale_review"
+
+    active_oas: list[dict[str, Any]] = []
+    verified: list[dict[str, Any]] = []
+    behavioral: list[dict[str, Any]] = []
+    stale: list[dict[str, Any]] = []
+    legacy: list[dict[str, Any]] = []
+    protected_entities: set[str] = set()
+
+    for raw in memory_ctx.get("active_owner_assertions") or []:
+        if not isinstance(raw, Mapping) or _is_inactive(raw):
+            continue
+        item = redact_sensitive_payload(dict(raw))
+        active_oas.append(item)
+        eid = str(item.get("entity_id") or "").strip()
+        if eid:
+            protected_entities.add(eid)
+
+    for raw in memory_ctx.get("verified_habits_and_lessons") or []:
+        if not isinstance(raw, Mapping) or _is_inactive(raw):
+            continue
+        item = redact_sensitive_payload(dict(raw))
+        if _is_stale(item):
+            stale.append({**item, "is_stale": True, "stale_do_not_treat_as_current_fact": True})
+        else:
+            verified.append(item)
+
+    for raw in memory_ctx.get("behavioral_clean_evidence") or []:
+        if not isinstance(raw, Mapping) or _is_inactive(raw):
+            continue
+        item = redact_sensitive_payload(dict(raw))
+        behavioral.append({**item, "is_owner_preference": False})
+
+    for raw in memory_ctx.get("legacy_memories") or []:
+        if not isinstance(raw, Mapping) or _is_inactive(raw):
+            continue
+        item = redact_sensitive_payload(dict(raw))
+        if _is_stale(item):
+            stale.append({**item, "is_stale": True, "stale_do_not_treat_as_current_fact": True})
+        else:
+            legacy.append({**item, "unverified_legacy": True})
+
+    conflicts: list[dict[str, Any]] = []
+    conflicted_entities: set[str] = set()
+    for raw in memory_ctx.get("open_conflicts") or []:
+        if not isinstance(raw, Mapping):
+            continue
+        if str(raw.get("status") or "open").strip().lower() != "open":
+            continue
+        cf = redact_sensitive_payload({**dict(raw), "unresolved": True})
+        conflicts.append(cf)
+        eid = str(cf.get("entity_id") or "").strip()
+        if eid:
+            conflicted_entities.add(eid)
+
+    return {
+        "active_owner_assertions": active_oas,
+        "verified_habits_and_lessons": verified,
+        "behavioral_clean_evidence": behavioral,
+        "stale_memories": stale,
+        "legacy_memories": legacy,
+        "open_conflicts": conflicts,
+        "protected_entities": sorted(protected_entities),
+        "conflicted_entities": sorted(conflicted_entities),
     }
