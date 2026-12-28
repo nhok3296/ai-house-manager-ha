@@ -14,6 +14,15 @@ from typing import Any
 import aiosqlite
 
 from house_manager.engines.cognitive_storage import CognitiveStorageMixin
+from house_manager.engines.sqlite_conn import (
+    configure_database_wal_mode,
+    open_governed_sqlite_connection,
+    run_tx_retry,
+)
+from house_manager.engines.stage2_schema import (
+    apply_stage2_schema_and_migrations,
+    gc_fts5_orphans as _gc_fts5_orphans_in_tx,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,12 +51,8 @@ class MemoryEngine(CognitiveStorageMixin):
         return self._fts5_enabled
 
     async def initialize(self) -> None:
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = await aiosqlite.connect(str(self._db_path))
-        self._conn.row_factory = aiosqlite.Row
-        await self._conn.execute("PRAGMA journal_mode=WAL")
-        await self._conn.execute("PRAGMA synchronous=NORMAL")
-        await self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn = await open_governed_sqlite_connection(self._db_path)
+        await configure_database_wal_mode(self._conn)
         await self._create_tables()
 
     async def close(self) -> None:
@@ -234,6 +239,9 @@ class MemoryEngine(CognitiveStorageMixin):
         # reusable_lessons, storage_retention_events + nullable linkage columns
         await self._create_cognitive_tables_and_migrations()
 
+        # Phase 2.1: Stage 2 tables, 25 immutability/FSM triggers & safe nullable migrations (0 legacy backfill)
+        await apply_stage2_schema_and_migrations(self._conn)
+
         # Remove legacy Device Monitoring tables/config completely (v3.3.0) without touching any other history
         await self._conn.executescript(
             """
@@ -292,6 +300,20 @@ class MemoryEngine(CognitiveStorageMixin):
             )
         except Exception as exc:
             logger.debug("FTS5 index update skipped for %s: %s", memory_ref, exc)
+
+    async def gc_fts5_orphans(self) -> int:
+        """Delete orphan rows from memory_fts whose underlying memory record no longer exists."""
+        if not self._fts5_enabled or self._conn is None:
+            return 0
+
+        async def _tx(conn: aiosqlite.Connection) -> tuple[str, dict[str, Any]]:
+            deleted = await _gc_fts5_orphans_in_tx(conn)
+            return "commit", {"deleted": deleted}
+
+        res = await run_tx_retry(self._conn, self._write_lock, _tx)
+        if res["outcome"] != "committed":
+            return 0
+        return int((res.get("payload") or {}).get("deleted") or 0)
 
     async def _delete_fts_locked(self, memory_ref: str) -> None:
         if not self._fts5_enabled or self._conn is None:

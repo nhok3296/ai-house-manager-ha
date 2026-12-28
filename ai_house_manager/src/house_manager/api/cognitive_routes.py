@@ -54,17 +54,27 @@ SCOPE_READ_ALL: str = "cognitive:read_all"
 SCOPE_PROCESS: str = "cognitive:process"
 SCOPE_ASSERT: str = "cognitive:assert"
 SCOPE_LESSONS_ADMIN: str = "cognitive:lessons_admin"
+SCOPE_SERVICE_CHAT_UI: str = "service:chat_ui"
 
 ALL_COGNITIVE_SCOPES: frozenset[str] = frozenset(
     {SCOPE_READ, SCOPE_READ_ALL, SCOPE_PROCESS, SCOPE_ASSERT, SCOPE_LESSONS_ADMIN}
 )
+ALL_KNOWN_SCOPES: frozenset[str] = ALL_COGNITIVE_SCOPES | frozenset({SCOPE_SERVICE_CHAT_UI})
 
 ROLE_SCOPES: dict[str, frozenset[str]] = {
+    "service_reader": frozenset({SCOPE_READ, SCOPE_SERVICE_CHAT_UI}),
     "reader": frozenset({SCOPE_READ}),
     "operator": frozenset({SCOPE_READ, SCOPE_PROCESS, SCOPE_ASSERT}),
-    "owner": ALL_COGNITIVE_SCOPES,
-    "admin": ALL_COGNITIVE_SCOPES,
+    "owner": ALL_COGNITIVE_SCOPES | frozenset({SCOPE_SERVICE_CHAT_UI}),
+    "admin": ALL_COGNITIVE_SCOPES | frozenset({SCOPE_SERVICE_CHAT_UI}),
 }
+
+
+@dataclass(frozen=True)
+class LocalPeerCapability:
+    """Process-local capability minted at app startup for local peer identification."""
+
+    secret: str
 
 
 @dataclass(frozen=True)
@@ -75,6 +85,11 @@ class AuthPrincipal:
     role: str
     scopes: frozenset[str]
     auth_method: str
+    principal_kind: str = "human"
+    service_verified: bool = False
+    human_verified: bool = False
+    human_id: str | None = None
+    human_role: str | None = None
 
     def has_scope(self, scope: str) -> bool:
         return scope in self.scopes
@@ -95,19 +110,52 @@ def _normalize_scoped_tokens(raw_tokens: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _get_provenance_settings(request: Request | None) -> Mapping[str, Any]:
+    if request is None:
+        return {}
+    app = getattr(request, "app", None)
+    state = getattr(app, "state", None)
+    app_prov = getattr(state, "provenance_settings", None)
+    if isinstance(app_prov, Mapping):
+        return app_prov
+    sup = getattr(state, "supervisor", None)
+    sup_cfg = getattr(sup, "config", None) if sup is not None else None
+    settings = getattr(sup_cfg, "settings", None) if sup_cfg is not None else None
+    if isinstance(settings, Mapping) and isinstance(settings.get("provenance"), Mapping):
+        return settings["provenance"]
+    return {}
+
+
 def resolve_request_auth(
     request: Request,
     configured_token: str,
     scoped_tokens: Any = None,
+    *,
+    local_peer_capability: LocalPeerCapability | None = None,
+    provenance_settings: Mapping[str, Any] | None = None,
 ) -> tuple[JSONResponse | None, AuthPrincipal | None]:
-    """Fail-closed authentication & server-side principal resolution.
+    """Fail-closed authentication & dual-identity server-side principal resolution.
 
     - Trusts ONLY real TCP peer IP (127.0.0.1, ::1, HA Ingress 172.30.32.2) OR constant-time
       verified Bearer tokens.
-    - NEVER trusts spoofable headers (`X-Ingress-Path`, `X-Forwarded-For`, `X-Role`, `X-User-Id`).
-    - When a scoped Bearer token is presented (even from local peer), strictly enforces that
-      token's restricted scopes rather than elevating to local owner.
+    - Raw local TCP peers without Bearer resolve ONLY to a Service Principal
+      (`cognitive:read`, `service:chat_ui`), NEVER auto-elevating to `owner`/`admin`.
+    - NEVER trusts `X-Hass-User-ID` unless `trust_ingress_user_header=True` AND peer_ip == `172.30.32.2`.
+    - Rejects Bearer vs Ingress identity conflicts with HTTP 403.
     """
+    _ = local_peer_capability
+    prov_cfg = provenance_settings if isinstance(provenance_settings, Mapping) else _get_provenance_settings(request)
+    trust_ingress_user_header = bool(prov_cfg.get("trust_ingress_user_header", False))
+    raw_owner_ids = prov_cfg.get("owner_ha_user_ids") or []
+    owner_ha_user_ids: frozenset[str] = frozenset(str(x).strip() for x in raw_owner_ids if str(x).strip())
+    raw_roles_map = prov_cfg.get("human_roles_map") or {}
+    human_roles_map: dict[str, str] = (
+        {str(k).strip(): str(v).strip().lower() for k, v in raw_roles_map.items() if str(k).strip() and str(v).strip()}
+        if isinstance(raw_roles_map, Mapping)
+        else {}
+    )
+    ha_user_id = (request.headers.get("x-hass-user-id") or "").strip()
+
     peer_ip = (request.client.host if request.client else "").strip()
     primary_token = (configured_token or "").strip()
     scoped_list = _normalize_scoped_tokens(scoped_tokens)
@@ -120,6 +168,11 @@ def resolve_request_auth(
                 role="owner",
                 scopes=ROLE_SCOPES["owner"],
                 auth_method="primary_bearer",
+                principal_kind="human",
+                service_verified=False,
+                human_verified=True,
+                human_id="token_owner",
+                human_role="owner",
             )
         matched_entry: dict[str, Any] | None = None
         for entry in scoped_list:
@@ -130,15 +183,33 @@ def resolve_request_auth(
             role = str(matched_entry.get("role") or "reader").strip().lower()
             raw_scopes = matched_entry.get("scopes")
             if isinstance(raw_scopes, (list, set, tuple, frozenset)):
-                eff_scopes = frozenset(str(s).strip() for s in raw_scopes if str(s).strip() in ALL_COGNITIVE_SCOPES)
+                eff_scopes = frozenset(str(s).strip() for s in raw_scopes if str(s).strip() in ALL_KNOWN_SCOPES)
             else:
                 eff_scopes = ROLE_SCOPES.get(role, ROLE_SCOPES["reader"])
             pid = str(matched_entry.get("principal_id") or f"scoped_{role}").strip() or f"scoped_{role}"
+            p_kind = str(matched_entry.get("principal_kind") or "human").strip().lower()
+            if p_kind == "service":
+                return AuthPrincipal(
+                    principal_id=pid,
+                    role=role,
+                    scopes=eff_scopes,
+                    auth_method="scoped_bearer",
+                    principal_kind="service",
+                    service_verified=True,
+                    human_verified=False,
+                    human_id=None,
+                    human_role=None,
+                )
             return AuthPrincipal(
                 principal_id=pid,
                 role=role,
                 scopes=eff_scopes,
                 auth_method="scoped_bearer",
+                principal_kind="human",
+                service_verified=False,
+                human_verified=True,
+                human_id=pid,
+                human_role=role,
             )
         return None
 
@@ -165,17 +236,62 @@ def resolve_request_auth(
                     None,
                 )
             return JSONResponse(status_code=401, content={"detail": "API Token không hợp lệ."}), None
+
+        if trust_ingress_user_header and peer_ip == "172.30.32.2" and ha_user_id:
+            conflict = False
+            if principal.principal_id == "token_owner":
+                if owner_ha_user_ids and ha_user_id not in owner_ha_user_ids:
+                    conflict = True
+            elif principal.human_id != ha_user_id:
+                conflict = True
+            if conflict:
+                return (
+                    JSONResponse(
+                        status_code=403,
+                        content={"detail": "Xung đột danh tính giữa Bearer Token và Home Assistant Ingress user."},
+                    ),
+                    None,
+                )
         return None, principal
 
     # No Authorization header: allow ONLY real trusted local TCP peers (loopback / HA Ingress)
     if peer_ip in TRUSTED_LOCAL_PEERS:
+        base_scopes = ROLE_SCOPES["service_reader"]
+        service_pid = "ha_ingress_service" if peer_ip == "172.30.32.2" else "local_service"
+        if trust_ingress_user_header and peer_ip == "172.30.32.2" and ha_user_id:
+            if ha_user_id in owner_ha_user_ids:
+                h_role = "owner"
+            elif ha_user_id in human_roles_map:
+                h_role = human_roles_map[ha_user_id]
+            else:
+                h_role = "reader"
+            human_scopes = ROLE_SCOPES.get(h_role, ROLE_SCOPES["reader"])
+            return (
+                None,
+                AuthPrincipal(
+                    principal_id=ha_user_id,
+                    role=h_role,
+                    scopes=base_scopes | human_scopes,
+                    auth_method="trusted_ingress_hybrid",
+                    principal_kind="hybrid",
+                    service_verified=True,
+                    human_verified=True,
+                    human_id=ha_user_id,
+                    human_role=h_role,
+                ),
+            )
         return (
             None,
             AuthPrincipal(
-                principal_id="local_owner",
-                role="owner",
-                scopes=ROLE_SCOPES["owner"],
+                principal_id=service_pid,
+                role="service_reader",
+                scopes=base_scopes,
                 auth_method="trusted_local_peer",
+                principal_kind="service",
+                service_verified=True,
+                human_verified=False,
+                human_id=None,
+                human_role=None,
             ),
         )
 
@@ -207,7 +323,12 @@ def _get_configured_scoped_tokens(request: Request) -> Any:
     return None
 
 
-def _require_cognitive_principal(request: Request, required_scope: str) -> AuthPrincipal:
+def _require_cognitive_principal(
+    request: Request,
+    required_scope: str | tuple[str, ...],
+    *,
+    require_human_verified: bool = False,
+) -> AuthPrincipal:
     """Verify server-stamped principal (with fail-closed fallback if middleware wasn't mounted) and enforce scope."""
     principal: AuthPrincipal | None = getattr(request.state, "auth_principal", None)
     if principal is None:
@@ -215,10 +336,12 @@ def _require_cognitive_principal(request: Request, required_scope: str) -> AuthP
         cfg_token = os.getenv("API_SECRET_TOKEN", "").strip()
         if not cfg_token and sup is not None:
             cfg_token = str(getattr(sup.config.env, "api_secret_token", "") or "").strip()
+        cap = getattr(request.app.state, "local_peer_capability", None)
         denied, principal = resolve_request_auth(
             request,
             cfg_token,
             scoped_tokens=_get_configured_scoped_tokens(request),
+            local_peer_capability=cap,
         )
         if denied is not None or principal is None:
             status_code = denied.status_code if denied is not None else 403
@@ -234,13 +357,19 @@ def _require_cognitive_principal(request: Request, required_scope: str) -> AuthP
             raise HTTPException(status_code=status_code, detail=detail)
         request.state.auth_principal = principal
 
-    if not principal.has_scope(required_scope):
+    needed = (required_scope,) if isinstance(required_scope, str) else tuple(required_scope)
+    if not any(principal.has_scope(s) for s in needed):
         raise HTTPException(
             status_code=403,
             detail=(
-                f"Không đủ quyền thực hiện thao tác này: yêu cầu quyền '{required_scope}' "
+                f"Không đủ quyền thực hiện thao tác này: yêu cầu quyền '{' | '.join(needed)}' "
                 f"(vai trò hiện tại: '{principal.role}')."
             ),
+        )
+    if require_human_verified and not principal.human_verified:
+        raise HTTPException(
+            status_code=403,
+            detail="Thao tác quản trị thói quen/bài học yêu cầu xác thực danh tính người dùng (human_verified).",
         )
     return principal
 
@@ -250,6 +379,24 @@ def _require_scope(required_scope: str) -> Any:
 
     def _dep(request: Request) -> AuthPrincipal:
         return _require_cognitive_principal(request, required_scope)
+
+    return _dep
+
+
+def _require_any_scope(*required_scopes: str) -> Any:
+    """FastAPI dependency enforcing that caller holds at least one of the listed scopes."""
+
+    def _dep(request: Request) -> AuthPrincipal:
+        return _require_cognitive_principal(request, required_scopes)
+
+    return _dep
+
+
+def _require_human_admin() -> Any:
+    """FastAPI dependency enforcing human_verified + cognitive:lessons_admin."""
+
+    def _dep(request: Request) -> AuthPrincipal:
+        return _require_cognitive_principal(request, SCOPE_LESSONS_ADMIN, require_human_verified=True)
 
     return _dep
 

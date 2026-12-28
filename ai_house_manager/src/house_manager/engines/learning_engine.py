@@ -237,6 +237,13 @@ class LearningEngine:
             info["days"].add(logical_day)
             info["last_ts"] = max(info["last_ts"], ts_val)
 
+        existing_habits: dict[str, dict[str, Any]] = {}
+        if hasattr(self._memory, "get_semantic_memories"):
+            for h in await self._memory.get_semantic_memories(category="learned_habit", active_only=True, limit=200):
+                k = str(h.get("mem_key") or "").strip().lower()
+                if k:
+                    existing_habits[k] = h
+
         promoted: list[dict[str, Any]] = []
         for (eid, period, ust), info in groups.items():
             cnt = int(info["count"])
@@ -248,6 +255,13 @@ class LearningEngine:
             conf = min(0.95, round(0.6 + 0.08 * cnt, 2))
             summary = f"Thói quen lặp lại: thường đặt {eid} ở mức {ust} vào {period_vi} ({cnt} lần qua {n_days} ngày)"
             mem_key = f"habit:{eid}:{period}"
+            existing = existing_habits.get(mem_key.lower())
+            if existing is not None:
+                ex_src = str(existing.get("source") or "").strip().lower()
+                ex_meta = existing.get("metadata") if isinstance(existing.get("metadata"), dict) else {}
+                if ex_src == "user_edited_habit" or bool(ex_meta.get("user_edited")):
+                    # R2 in-place guard: never overwrite an owner-edited habit during multi-day distillation
+                    continue
             if hasattr(self._memory, "upsert_semantic"):
                 await self._memory.upsert_semantic(
                     key=mem_key,

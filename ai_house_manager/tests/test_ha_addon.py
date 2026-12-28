@@ -1907,7 +1907,12 @@ async def test_v240_butler_chat_learned_preferences_and_live_provider_config(tmp
             )
 
         brain._call_provider = _fake_call_provider  # type: ignore[method-assign]
-        r_chat = client.post("/ai/chat", json={"message": "Tắt đèn trần phòng khách giúp anh"})
+        monkeypatch.setenv("API_SECRET_TOKEN", "ha-addon-test-owner-token")
+        r_chat = client.post(
+            "/ai/chat",
+            json={"message": "Tắt đèn trần phòng khách giúp anh"},
+            headers={"Authorization": "Bearer ha-addon-test-owner-token"},
+        )
         assert r_chat.status_code == 200
         chat_data = r_chat.json()
         assert "tắt đèn" in chat_data["reply"].lower()

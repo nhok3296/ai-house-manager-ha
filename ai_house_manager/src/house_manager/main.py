@@ -14,6 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from house_manager.api.cognitive_routes import (
+    LocalPeerCapability,
     TRUSTED_LOCAL_PEERS as _TRUSTED_LOCAL_PEERS,
     resolve_request_auth as _resolve_request_auth,
 )
@@ -229,6 +230,7 @@ def create_app() -> FastAPI:
         version=APP_VERSION,
         lifespan=lifespan,
     )
+    app.state.local_peer_capability = LocalPeerCapability(secret=os.urandom(32).hex())
     app.state.api_rate_limiter = _APIRateLimiter(
         general_per_min=int(os.getenv("API_RATE_LIMIT_PER_MIN", "240")),
         mutation_per_min=int(os.getenv("API_MUTATION_RATE_LIMIT_PER_MIN", "60")),
@@ -240,12 +242,21 @@ def create_app() -> FastAPI:
     async def api_auth_middleware(request: Request, call_next):
         env_token = os.getenv("API_SECRET_TOKEN", "").strip() or config.env.api_secret_token
         scoped_tokens = getattr(app.state, "cognitive_api_tokens", None)
-        if scoped_tokens is None:
-            sup_ref = getattr(app.state, "supervisor", None)
-            sup_cfg = getattr(sup_ref, "config", None) if sup_ref is not None else None
-            if sup_cfg is not None and isinstance(getattr(sup_cfg, "settings", None), dict):
-                scoped_tokens = sup_cfg.settings.get("cognitive_api_tokens")
-        denied, principal = _resolve_request_auth(request, env_token, scoped_tokens=scoped_tokens)
+        provenance_settings = getattr(app.state, "provenance_settings", None)
+        sup_ref = getattr(app.state, "supervisor", None)
+        sup_cfg = getattr(sup_ref, "config", None) if sup_ref is not None else config
+        sup_settings = getattr(sup_cfg, "settings", None) if sup_cfg is not None else None
+        if scoped_tokens is None and isinstance(sup_settings, dict):
+            scoped_tokens = sup_settings.get("cognitive_api_tokens")
+        if provenance_settings is None and isinstance(sup_settings, dict):
+            provenance_settings = sup_settings.get("provenance")
+        denied, principal = _resolve_request_auth(
+            request,
+            env_token,
+            scoped_tokens=scoped_tokens,
+            local_peer_capability=getattr(app.state, "local_peer_capability", None),
+            provenance_settings=provenance_settings if isinstance(provenance_settings, dict) else None,
+        )
         if denied is not None:
             return denied
         if principal is not None:

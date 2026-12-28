@@ -291,6 +291,8 @@ async def test_learning_engine_asia_hcm_tz_midnight_source_filter_and_crud_api(t
         gw = ActionGateway(ha, PolicyEngine(cfg.policies), ctx)
         sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem)  # type: ignore[arg-type]
 
+        monkeypatch.setenv("API_SECRET_TOKEN", "v301-test-owner-token")
+        auth_headers = {"Authorization": "Bearer v301-test-owner-token"}
         app = FastAPI()
         app.include_router(router)
         app.state.supervisor = sup
@@ -298,14 +300,18 @@ async def test_learning_engine_asia_hcm_tz_midnight_source_filter_and_crud_api(t
             r_upd = client.put(
                 "/learning/habits/habit:climate.ac_nguyen:evening",
                 json={"preferred_state": "27.5°C", "period": "evening"},
+                headers=auth_headers,
             )
             assert r_upd.status_code == 200
             assert "27.5°C" in r_upd.json()["habit"]["content"]
 
-            r_del = client.delete("/learning/habits/habit:climate.ac_nguyen:evening")
+            r_del = client.delete(
+                "/learning/habits/habit:climate.ac_nguyen:evening",
+                headers=auth_headers,
+            )
             assert r_del.status_code == 200 and r_del.json()["deleted"] is True
 
-            summary = client.get("/learning/summary").json()
+            summary = client.get("/learning/summary", headers=auth_headers).json()
             assert summary["timezone"] == "Asia/Ho_Chi_Minh"
             assert summary["learned_habits"] == []
         await ha.close()

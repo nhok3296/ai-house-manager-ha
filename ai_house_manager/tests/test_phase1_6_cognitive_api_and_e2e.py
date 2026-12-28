@@ -203,10 +203,16 @@ async def _build_app_and_supervisor(
     return app, sup, ha, calls, flags, mem
 
 
-def _client_for(app: Any, client_ip: str = "127.0.0.1") -> httpx.AsyncClient:
+def _client_for(
+    app: Any,
+    client_ip: str = "127.0.0.1",
+    bearer_token: str | None = None,
+) -> httpx.AsyncClient:
+    headers = {"Authorization": f"Bearer {bearer_token}"} if bearer_token else {}
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, client=(client_ip, 50000)),
         base_url="http://testserver",
+        headers=headers,
     )
 
 
@@ -367,10 +373,10 @@ async def test_phase1_6_per_endpoint_rate_limits(
         window_sec=60.0,
     )
     app, sup, ha, _, _, _ = await _build_app_and_supervisor(
-        tmp_path, monkeypatch, rate_limiter=limiter
+        tmp_path, monkeypatch, api_token="p16-owner-token", rate_limiter=limiter
     )
     try:
-        async with _client_for(app, "127.0.0.1") as client:
+        async with _client_for(app, "127.0.0.1", bearer_token="p16-owner-token") as client:
             # POST /cognitive/process -> bucket cognitive_process (limit 2)
             for _ in range(2):
                 r = await client.post("/cognitive/process", json={"mode": "chat", "message": "Mở khóa cửa chính"})
@@ -402,9 +408,9 @@ async def test_phase1_6_per_endpoint_rate_limits(
 async def test_phase1_6_assertion_and_process_anti_spoofing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app, sup, ha, calls, _, _ = await _build_app_and_supervisor(tmp_path, monkeypatch)
+    app, sup, ha, calls, _, _ = await _build_app_and_supervisor(tmp_path, monkeypatch, api_token="p16-owner-token")
     try:
-        async with _client_for(app, "127.0.0.1") as client:
+        async with _client_for(app, "127.0.0.1", bearer_token="p16-owner-token") as client:
             # 1) Valid assertion -> strictly source='user_api', fact_type='inferred_context', never mutates observed_facts!
             r_ok = await client.post(
                 "/cognitive/context/assertion",
@@ -459,7 +465,7 @@ async def test_phase1_6_assertion_and_process_anti_spoofing(
 async def test_phase1_6_lessons_api_confirmed_protection_pagination_and_redaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app, sup, ha, _, _, mem = await _build_app_and_supervisor(tmp_path, monkeypatch)
+    app, sup, ha, _, _, mem = await _build_app_and_supervisor(tmp_path, monkeypatch, api_token="p16-owner-token")
     try:
         # Seed lessons across all distinct statuses
         now = time.time()
@@ -484,7 +490,7 @@ async def test_phase1_6_lessons_api_confirmed_protection_pagination_and_redactio
             )
             ids[st] = r["lesson_id"]
 
-        async with _client_for(app, "127.0.0.1") as client:
+        async with _client_for(app, "127.0.0.1", bearer_token="p16-owner-token") as client:
             # Listing distinguishes all statuses + supports pagination & filtering
             r_all = await client.get("/cognitive/lessons?limit=2&offset=0")
             assert r_all.status_code == 200
@@ -551,7 +557,9 @@ async def test_phase1_6_direct_run_manager_cycle_trace_linkage(
 ) -> None:
     st_away = _default_states()
     st_away["person.nguyen"]["state"] = "not_home"
-    app, sup, ha, calls, _, mem = await _build_app_and_supervisor(tmp_path, monkeypatch, states=st_away)
+    app, sup, ha, calls, _, mem = await _build_app_and_supervisor(
+        tmp_path, monkeypatch, states=st_away, api_token="p16-owner-token"
+    )
     sup.set_mode("full_auto")
     try:
         async def _fake_eval_exec(brain: Any, snap: dict[str, Any], evs: list[Any]) -> AIPlan:
@@ -575,7 +583,7 @@ async def test_phase1_6_direct_run_manager_cycle_trace_linkage(
         monkeypatch.setattr(sup.managers["home_manager"], "evaluate", _fake_eval_exec)
 
         # Call via HTTP POST /managers/home_manager/evaluate (direct standalone run_manager_cycle!)
-        async with _client_for(app, "127.0.0.1") as client:
+        async with _client_for(app, "127.0.0.1", bearer_token="p16-owner-token") as client:
             r_eval = await client.post("/managers/home_manager/evaluate")
             assert r_eval.status_code == 200
             body = r_eval.json()
@@ -619,10 +627,10 @@ async def test_phase1_6_direct_run_manager_cycle_trace_linkage(
 async def test_phase1_6_full_e2e_all_pipelines_timeouts_and_0_llm_explain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app, sup, ha, calls, flags, mem = await _build_app_and_supervisor(tmp_path, monkeypatch)
+    app, sup, ha, calls, flags, mem = await _build_app_and_supervisor(tmp_path, monkeypatch, api_token="p16-owner-token")
     sup.set_mode("full_auto")
     try:
-        async with _client_for(app, "127.0.0.1") as client:
+        async with _client_for(app, "127.0.0.1", bearer_token="p16-owner-token") as client:
             # 1) Chat -> CognitiveRouter -> CognitiveOrchestrator -> Gate -> Verify -> Reflect
             async def _fake_chat_ok(msg: str, hctx: dict[str, Any], history: Any = None) -> dict[str, Any]:
                 return {

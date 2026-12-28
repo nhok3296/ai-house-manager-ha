@@ -9,11 +9,19 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from house_manager.api.cognitive_routes import cognitive_router
+from house_manager.api.cognitive_routes import (
+    SCOPE_PROCESS,
+    SCOPE_READ,
+    SCOPE_SERVICE_CHAT_UI,
+    _require_any_scope,
+    _require_human_admin,
+    _require_scope,
+    cognitive_router,
+)
 from house_manager.engines.butler_utilities import ALL_UTILITY_KEYS
 from house_manager.engines.butler_voice import PREVIEW_SCENARIOS, VOICE_STYLES
 from house_manager.engines.notifier import CAMERA_LABELS, FRIENDLY_OVERRIDES
@@ -598,7 +606,7 @@ async def get_anomalies(request: Request, limit: int = 30) -> dict[str, Any]:
     return {"anomalies": await sup.memory_engine.get_recent_anomalies(limit=max(1, min(limit, 500)))}
 
 
-@router.get("/overrides")
+@router.get("/overrides", dependencies=[Depends(_require_scope(SCOPE_READ))])
 async def get_overrides(request: Request, limit: int = 30) -> dict[str, Any]:
     sup = request.app.state.supervisor
     return {"overrides": await sup.memory_engine.get_recent_overrides(limit=max(1, min(limit, 500)))}
@@ -701,7 +709,7 @@ async def clear_chat_history(request: Request, session_id: str = "default") -> d
     return {"session_id": session_id, "deleted": deleted}
 
 
-@router.get("/memory/search")
+@router.get("/memory/search", dependencies=[Depends(_require_scope(SCOPE_READ))])
 async def search_memory(
     request: Request,
     q: str = "",
@@ -823,25 +831,27 @@ async def rollback_plan_endpoint(plan_id: str, request: Request) -> dict[str, An
 
 
 class HabitUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     content: str | None = None
     preferred_state: str | None = None
     period: str | None = None
 
 
-@router.get("/learning/summary")
+@router.get("/learning/summary", dependencies=[Depends(_require_scope(SCOPE_READ))])
 async def get_learning_summary(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     return await sup.learning_engine.get_summary()
 
 
-@router.post("/learning/distill")
+@router.post("/learning/distill", dependencies=[Depends(_require_human_admin())])
 async def run_learning_distill(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     promoted = await sup.learning_engine.distill_multi_day_habits()
     return {"promoted_count": len(promoted), "promoted": promoted}
 
 
-@router.put("/learning/habits/{mem_key:path}")
+@router.put("/learning/habits/{mem_key:path}", dependencies=[Depends(_require_human_admin())])
 async def update_learned_habit(mem_key: str, body: HabitUpdateRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     updated = await sup.learning_engine.update_habit(
@@ -855,7 +865,7 @@ async def update_learned_habit(mem_key: str, body: HabitUpdateRequest, request: 
     return {"habit": updated}
 
 
-@router.delete("/learning/habits/{mem_key:path}")
+@router.delete("/learning/habits/{mem_key:path}", dependencies=[Depends(_require_human_admin())])
 async def delete_learned_habit(mem_key: str, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     deleted = await sup.learning_engine.delete_habit(mem_key)
@@ -1003,7 +1013,7 @@ async def test_provider_connection(body: ProviderTestRequest, request: Request) 
     return await sup.ai_brain.test_provider_connection(body.provider)
 
 
-@router.post("/ai/chat")
+@router.post("/ai/chat", dependencies=[Depends(_require_any_scope(SCOPE_PROCESS, SCOPE_SERVICE_CHAT_UI))])
 async def butler_chat(body: ButlerChatRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
