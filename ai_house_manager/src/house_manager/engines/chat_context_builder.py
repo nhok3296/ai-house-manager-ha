@@ -16,6 +16,7 @@ from typing import Any, Mapping
 
 from house_manager.engines.context_model import DataQualityReport, unfreeze_for_json
 from house_manager.engines.home_state_model import HomeStateModel
+from house_manager.engines.memory_context_adapter import build_memory_context, derive_vn_context_dims
 
 
 class ChatContextBuilder:
@@ -54,6 +55,32 @@ class ChatContextBuilder:
             if hasattr(mem, "get_usable_lessons")
             else []
         )
+        season_name = (snap.get("season") or {}).get("name")
+        period_now, day_type_now = derive_vn_context_dims()
+        mem_conn = getattr(mem, "_conn", None)
+        if mem_conn is not None:
+            memory_ctx = await build_memory_context(
+                mem_conn,
+                query=msg_clean,
+                period=period_now,
+                day_type=day_type_now,
+                season=season_name,
+            )
+        else:
+            memory_ctx = {
+                "active_owner_assertions": [],
+                "verified_habits_and_lessons": [],
+                "behavioral_clean_evidence": [],
+                "legacy_memories": [],
+                "open_conflicts": [],
+                "counts": {
+                    "active_owner_assertions": 0,
+                    "verified_habits_and_lessons": 0,
+                    "behavioral_clean_evidence": 0,
+                    "legacy_memories": 0,
+                    "open_conflicts": 0,
+                },
+            }
 
         es = snap.get("energy_summary") or {}
         compact_energy = {
@@ -156,6 +183,7 @@ class ChatContextBuilder:
                 {"layer": r["layer"], "summary": r["summary"], "ts": r["ts"]}
                 for r in recalled_mems[:6]
             ],
+            "memory_context": memory_ctx,
         }
 
     @staticmethod

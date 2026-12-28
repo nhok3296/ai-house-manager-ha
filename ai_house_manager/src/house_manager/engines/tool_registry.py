@@ -275,19 +275,53 @@ class ToolRegistry:
         }
 
     async def _tool_search_memory(self, args: dict[str, Any]) -> dict[str, Any]:
+        from house_manager.engines.memory_context_adapter import build_memory_context, derive_vn_context_dims
+
         query = str(args.get("query") or "")
         layers = args.get("layers") if isinstance(args.get("layers"), list) else None
         entity_id = str(args.get("entity_id") or "").strip() or None
         days_back = float(args["days_back"]) if args.get("days_back") is not None else None
         limit = max(1, min(int(args.get("limit", 8)), 20))
-        hits = await self._sup.memory_engine.search_memories(
-            query,
-            layers=layers,
-            entity_id=entity_id,
-            days_back=days_back,
-            limit=limit,
-        )
-        return {"count": len(hits), "results": hits}
+
+        mem = self._sup.memory_engine
+        conn = getattr(mem, "_conn", None)
+        memory_ctx: dict[str, Any] | None = None
+        if conn is not None:
+            period_now, day_type_now = derive_vn_context_dims()
+            memory_ctx = await build_memory_context(
+                conn,
+                query=query,
+                entity_id=entity_id,
+                period=period_now,
+                day_type=day_type_now,
+                per_tier_limit=limit,
+                total_limit=limit,
+            )
+
+        if layers is not None or days_back is not None or conn is None:
+            hits = await mem.search_memories(
+                query,
+                layers=layers,
+                entity_id=entity_id,
+                days_back=days_back,
+                limit=limit,
+            )
+            out: dict[str, Any] = {"count": len(hits), "results": hits}
+            if memory_ctx is not None:
+                out["memory_context"] = memory_ctx
+            return out
+
+        ordered = [
+            *memory_ctx["active_owner_assertions"],
+            *memory_ctx["verified_habits_and_lessons"],
+            *memory_ctx["behavioral_clean_evidence"],
+            *memory_ctx["legacy_memories"],
+        ][:limit]
+        return {
+            "count": len(ordered),
+            "memory_context": memory_ctx,
+            "results": ordered,
+        }
 
     async def _tool_inspect_camera(self, args: dict[str, Any]) -> dict[str, Any]:
         cam_key = str(args.get("camera_key") or "").strip()
