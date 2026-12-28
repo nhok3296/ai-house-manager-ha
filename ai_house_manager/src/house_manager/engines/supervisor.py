@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from typing import Any
@@ -532,9 +533,7 @@ class Supervisor:
         self._ws_task = asyncio.create_task(self.ha_ws.run_forever(), name="ha_ws_listener")
         self._watchdog_task = asyncio.create_task(self._watchdog_loop(), name="supervisor_watchdog")
         self._utilities_task = asyncio.create_task(self._utilities_loop(), name="butler_utilities_loop")
-        _pf = self.get_memory_lifecycle_preflight()
-        if _pf["status"] == "warning_missing_owner_mapping":
-            logger.warning("Memory lifecycle preflight: %s", _pf["warning"])
+        self.log_memory_lifecycle_preflight()
         binfo = get_build_info(
             db_path=self.config.db_file,
             config_dir=self.config.config_dir,
@@ -849,6 +848,13 @@ class Supervisor:
             "owner_count": owner_count,
             "warning": None,
         }
+
+    def log_memory_lifecycle_preflight(self) -> dict[str, Any]:
+        """Log preflight warning if memory lifecycle is enabled without owner mapping."""
+        pf = self.get_memory_lifecycle_preflight()
+        if pf["status"] == "warning_missing_owner_mapping":
+            logger.warning("Memory lifecycle preflight: %s", pf["warning"])
+        return pf
 
     def get_production_readiness(self) -> dict[str, Any]:
         """Return read-only production readiness & blocker summary (never exposes IDs or secrets)."""

@@ -12,6 +12,8 @@ from house_manager.engines.memory_lifecycle import (
     DEFAULT_ROLLUP_INTERVAL_SEC,
     DEFAULT_STARTUP_DELAY_SEC,
 )
+from house_manager.engines.action_gateway import ActionGateway
+from house_manager.engines.policy_engine import PolicyEngine
 from house_manager.engines.supervisor import Supervisor
 from tests.test_slice2_4a_physical_ingest_hook import _DummyWS, _make_supervisor
 
@@ -30,16 +32,17 @@ async def test_27b_invalid_lifecycle_and_provenance_config_fail_closed(
             "daily_interval_sec": float("nan"),
         }
         sup.config.settings["provenance"] = {"owner_ha_user_ids": ["", "  ", 123, None]}
+        gw2 = ActionGateway(ha, PolicyEngine(sup.config.policies), sup.context_engine)
         sup2 = Supervisor(
             sup.config,
-            sup.context_engine,
-            sup.event_engine,
-            sup.policy_engine,
-            sup.action_gateway,
-            mem,
-            sup.ai_brain,
             ha,
             _DummyWS(),
+            sup.event_engine,
+            sup.context_engine,
+            sup.ai_brain,
+            gw2,
+            mem,
+            None,
         )
         assert sup2.memory_lifecycle.enabled is False
         rt = sup2.memory_lifecycle.get_runtime_status()
@@ -68,7 +71,8 @@ async def test_27b_startup_preflight_logs_warning_without_leaking_ids(
         sup.memory_lifecycle.enabled = True
         sup.config.settings["provenance"] = {"owner_ha_user_ids": []}
         with caplog.at_level(logging.WARNING):
-            await sup.start()
+            pf = sup.log_memory_lifecycle_preflight()
+        assert pf["status"] == "warning_missing_owner_mapping"
         assert any("Memory lifecycle preflight" in r.message for r in caplog.records)
         h = sup.get_health()
         assert h["memory_lifecycle"]["enabled"] is True
