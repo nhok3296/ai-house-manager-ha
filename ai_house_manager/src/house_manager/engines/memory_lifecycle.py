@@ -176,53 +176,133 @@ class MemoryLifecycleManager:
                     logger.warning("Lifecycle open-month rollup failed safely: %s", exc)
                     report["errors"].append(f"rollup:{exc}")
 
-            # 2. Daily Seal -> Consolidation -> Purge (every 24h, persisted in memory_consolidation_runs)
+            # 2. Daily Seal -> Consolidation -> Purge (every 24h, fail-fast & per-step resumable)
             last_daily_ep = await self._get_last_run_ts(conn, "lifecycle_daily")
             if (now_ep - last_daily_ep) >= self._daily_interval_sec:
                 # 2a. Seal completed past months (< current_ym)
+                seal_ok = True
                 sealed_list: list[str] = []
+                last_seal_ep = await self._get_last_run_ts(conn, "lifecycle_seal")
                 try:
                     past_months = await self._list_candidate_months_to_seal(conn, current_ym)
-                    for ym in past_months:
-                        try:
-                            s_res = await rollup_engine.seal_month(ym, now_ts=now_ep)
-                            if s_res.get("status") == "sealed":
-                                sealed_list.append(ym)
-                        except RollupSealError as exc:
-                            logger.warning("Lifecycle skipped sealing month %s: %s", ym, exc)
-                            report["errors"].append(f"seal_{ym}:{exc}")
-                        except Exception as exc:
-                            logger.warning("Lifecycle seal error for %s: %s", ym, exc)
-                            report["errors"].append(f"seal_{ym}:{exc}")
+                    if (now_ep - last_seal_ep) >= self._daily_interval_sec or past_months:
+                        for ym in past_months:
+                            try:
+                                s_res = await rollup_engine.seal_month(ym, now_ts=now_ep)
+                                st = s_res.get("status")
+                                if st in ("sealed", "already_sealed"):
+                                    if st == "sealed":
+                                        sealed_list.append(ym)
+                                else:
+                                    seal_ok = False
+                                    report["errors"].append(f"seal_{ym}:{s_res.get('error_code', st)}")
+                            except RollupSealError as exc:
+                                seal_ok = False
+                                logger.warning("Lifecycle seal blocked for month %s: %s", ym, exc)
+                                report["errors"].append(f"seal_{ym}:{exc}")
+                            except Exception as exc:
+                                seal_ok = False
+                                logger.warning("Lifecycle seal error for %s: %s", ym, exc)
+                                report["errors"].append(f"seal_{ym}:{exc}")
+                        if seal_ok:
+                            await self._record_lifecycle_run(
+                                conn,
+                                lock,
+                                trigger_source="lifecycle_seal",
+                                now_ep=now_ep,
+                                months_sealed=len(sealed_list),
+                                summary={"sealed_months": sealed_list},
+                            )
                     report["sealed_months"] = sealed_list
                 except Exception as exc:
+                    seal_ok = False
                     logger.warning("Lifecycle seal scan failed safely: %s", exc)
                     report["errors"].append(f"seal_scan:{exc}")
 
-                # 2b. Habit consolidation (runs after rollup/seal; persists lifecycle_daily timestamp)
-                try:
-                    c_res = await consolidation_engine.run_consolidation(
-                        now_ts=now_ep,
-                        trigger_source="lifecycle_daily",
-                    )
-                    report["consolidation_ran"] = c_res.get("status") == "consolidated"
-                except Exception as exc:
-                    logger.warning("Lifecycle consolidation failed safely: %s", exc)
-                    report["errors"].append(f"consolidation:{exc}")
+                if not seal_ok:
+                    report["status"] = "partial_failed"
+                    return report
+
+                # 2b. Habit consolidation (skipped if already completed in this daily window)
+                cons_ok = True
+                last_cons_ep = await self._get_last_run_ts(conn, "lifecycle_consolidation")
+                if (now_ep - last_cons_ep) >= self._daily_interval_sec:
+                    try:
+                        c_res = await consolidation_engine.run_consolidation(
+                            now_ts=now_ep,
+                            trigger_source="lifecycle_consolidation",
+                        )
+                        if c_res.get("status") == "consolidated":
+                            report["consolidation_ran"] = True
+                        else:
+                            cons_ok = False
+                            report["errors"].append(f"consolidation:{c_res.get('error_code', c_res.get('status'))}")
+                    except Exception as exc:
+                        cons_ok = False
+                        logger.warning("Lifecycle consolidation failed safely: %s", exc)
+                        report["errors"].append(f"consolidation:{exc}")
+                else:
+                    report["consolidation_ran"] = False
+
+                if not cons_ok:
+                    report["status"] = "partial_failed"
+                    return report
 
                 # 2c. Retention purge (16m sealed months + 90d quarantine)
+                purge_ok = True
                 try:
                     p_res = await rollup_engine.purge_expired_months(now_ts=now_ep)
-                    report["purge_months"] = list(p_res.get("purged_months") or [])
+                    if p_res.get("status") == "purged":
+                        report["purge_months"] = list(p_res.get("purged_months") or [])
+                    else:
+                        purge_ok = False
+                        report["errors"].append(f"purge_months:{p_res.get('error_code', p_res.get('status'))}")
                 except Exception as exc:
+                    purge_ok = False
                     logger.warning("Lifecycle month purge failed safely: %s", exc)
                     report["errors"].append(f"purge_months:{exc}")
 
-                try:
-                    q_res = await rollup_engine.purge_expired_quarantine(now_ts=now_ep)
-                    report["quarantine_purged"] = int(q_res.get("deleted_count") or 0)
-                except Exception as exc:
-                    logger.warning("Lifecycle quarantine purge failed safely: %s", exc)
-                    report["errors"].append(f"purge_quarantine:{exc}")
+                if purge_ok:
+                    try:
+                        q_res = await rollup_engine.purge_expired_quarantine(now_ts=now_ep)
+                        if q_res.get("status") == "quarantine_purged":
+                            report["quarantine_purged"] = int(q_res.get("deleted_count") or 0)
+                        else:
+                            purge_ok = False
+                            report["errors"].append(
+                                f"purge_quarantine:{q_res.get('error_code', q_res.get('status'))}"
+                            )
+                    except Exception as exc:
+                        purge_ok = False
+                        logger.warning("Lifecycle quarantine purge failed safely: %s", exc)
+                        report["errors"].append(f"purge_quarantine:{exc}")
+
+                if not purge_ok:
+                    report["status"] = "partial_failed"
+                    return report
+
+                await self._record_lifecycle_run(
+                    conn,
+                    lock,
+                    trigger_source="lifecycle_purge",
+                    now_ep=now_ep,
+                    summary={
+                        "purge_months": report["purge_months"],
+                        "quarantine_purged": report["quarantine_purged"],
+                    },
+                )
+                # Only mark lifecycle_daily complete after Seal + Consolidation + Purge ALL succeeded
+                await self._record_lifecycle_run(
+                    conn,
+                    lock,
+                    trigger_source="lifecycle_daily",
+                    now_ep=now_ep,
+                    months_sealed=len(sealed_list),
+                    summary={
+                        "sealed_months": sealed_list,
+                        "purge_months": report["purge_months"],
+                        "quarantine_purged": report["quarantine_purged"],
+                    },
+                )
 
             return report

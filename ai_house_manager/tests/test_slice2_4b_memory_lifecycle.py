@@ -117,10 +117,10 @@ async def test_24b_schedules_order_restart_recovery_lock_and_busy_resilience(tmp
         assert r_6h["rollup_ran"] is True
         assert r_6h["consolidation_ran"] is False
 
-        # At t0 + 24h + 10s with SQLITE_BUSY -> logs error cleanly without raising
+        # At t0 + 24h + 10s with SQLITE_BUSY -> fail-fast logs error cleanly without raising
         await c2.execute("BEGIN IMMEDIATE")
         r_busy = await mgr_restarted.tick(now_ts=t0 + 24 * 3600.0 + 10.0)
-        assert r_busy["status"] == "ok"
+        assert r_busy["status"] == "partial_failed" and len(r_busy["errors"]) >= 1
         await c2.execute("ROLLBACK")
     finally:
         await c2.close()
@@ -150,4 +150,127 @@ async def test_24b_shutdown_drain_timeout_and_reject_post_stop_enqueue(tmp_path:
         assert sup._behavioral_ingest_queue.empty()
     finally:
         await ha.close()
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_24b_fail_fast_step_failures_crash_recovery_and_shutdown_during_tick(
+    tmp_path: Path, monkeypatch
+) -> None:
+    mem = MemoryEngine(db_path=str(tmp_path / "lc_failfast.db"))
+    await mem.initialize()
+    try:
+        conn = mem._conn
+        assert conn is not None
+        ingest = BehavioralIngestEngine(conn, mem._write_lock)
+
+        # Seed 2024-01 (expired), 2026-05 (past), 2026-06 (past)
+        for yr, mo in ((2024, 1), (2026, 5), (2026, 6)):
+            ts = datetime.datetime(yr, mo, 5, 22, 0, 0, tzinfo=VN_TZ).timestamp()
+            await ingest.ingest_event(
+                BehavioralEvent(
+                    entity_id="climate.ac_master",
+                    domain="climate",
+                    ts=ts,
+                    from_state="off",
+                    to_state="26.0",
+                    channel="ha_physical",
+                    actor_id="wall_switch",
+                    ha_context_id=f"ff_{yr}_{mo}",
+                    season="summer_hot",
+                )
+            )
+
+        t0 = datetime.datetime(2026, 7, 10, 12, 0, 0, tzinfo=VN_TZ).timestamp()
+        mgr = MemoryLifecycleManager(mem, enabled=True, started_at_ts=t0 - 100.0)
+
+        async def _count_runs(src: str) -> int:
+            async with conn.execute("SELECT COUNT(*) FROM memory_consolidation_runs WHERE trigger_source = ?", (src,)) as cur:
+                return int((await cur.fetchone())[0])
+
+        # 1. Seal fails on 2026-06 (mid-seal crash simulation: 2024-01 & 2026-05 seal, 2026-06 fails)
+        from house_manager.engines.behavioral_rollup import BehavioralRollupEngine
+
+        orig_seal = BehavioralRollupEngine.seal_month
+        fail_state = {"seal_2026_06": True, "cons": True, "purge": True}
+
+        async def _flaky_seal(self_r, ym: str, *, now_ts, expected_source_checksum=None):
+            if fail_state["seal_2026_06"] and ym == "2026-06":
+                raise RuntimeError("simulated_mid_seal_crash")
+            return await orig_seal(self_r, ym, now_ts=now_ts, expected_source_checksum=expected_source_checksum)
+
+        monkeypatch.setattr(BehavioralRollupEngine, "seal_month", _flaky_seal)
+
+        r_seal_fail = await mgr.tick(now_ts=t0)
+        assert r_seal_fail["status"] == "partial_failed"
+        assert r_seal_fail["rollup_ran"] is True
+        assert r_seal_fail["consolidation_ran"] is False
+        assert r_seal_fail["purge_months"] == []
+        assert await _count_runs("lifecycle_seal") == 0
+        assert await _count_runs("lifecycle_daily") == 0
+
+        # 2. Recover seal on restart, but Consolidation fails -> purge MUST be skipped!
+        fail_state["seal_2026_06"] = False
+        from house_manager.engines.habit_consolidation import HabitConsolidationEngine
+
+        orig_cons = HabitConsolidationEngine.run_consolidation
+
+        async def _flaky_cons(self_c, *, now_ts, trigger_source="scheduled_consolidation"):
+            if fail_state["cons"]:
+                raise RuntimeError("simulated_consolidation_failure")
+            return await orig_cons(self_c, now_ts=now_ts, trigger_source=trigger_source)
+
+        monkeypatch.setattr(HabitConsolidationEngine, "run_consolidation", _flaky_cons)
+
+        mgr_r1 = MemoryLifecycleManager(mem, enabled=True, started_at_ts=t0)
+        r_cons_fail = await mgr_r1.tick(now_ts=t0 + 65.0)
+        assert r_cons_fail["status"] == "partial_failed"
+        assert r_cons_fail["sealed_months"] == ["2026-06"]
+        assert r_cons_fail["consolidation_ran"] is False
+        assert r_cons_fail["purge_months"] == []
+        assert await _count_runs("lifecycle_seal") == 1
+        assert await _count_runs("lifecycle_daily") == 0
+
+        # 3. Consolidation succeeds, but Purge fails -> lifecycle_daily still NOT written!
+        fail_state["cons"] = False
+        orig_purge = BehavioralRollupEngine.purge_expired_months
+
+        async def _flaky_purge(self_r, *, now_ts, retention_months=16):
+            if fail_state["purge"]:
+                raise RuntimeError("simulated_purge_failure")
+            return await orig_purge(self_r, now_ts=now_ts, retention_months=retention_months)
+
+        monkeypatch.setattr(BehavioralRollupEngine, "purge_expired_months", _flaky_purge)
+
+        mgr_r2 = MemoryLifecycleManager(mem, enabled=True, started_at_ts=t0)
+        r_purge_fail = await mgr_r2.tick(now_ts=t0 + 130.0)
+        assert r_purge_fail["status"] == "partial_failed"
+        assert r_purge_fail["consolidation_ran"] is True
+        assert await _count_runs("lifecycle_consolidation") == 1
+        assert await _count_runs("lifecycle_purge") == 0
+        assert await _count_runs("lifecycle_daily") == 0
+
+        # 4. Restart after consolidation before purge -> retries ONLY purge and completes lifecycle_daily!
+        fail_state["purge"] = False
+        mgr_r3 = MemoryLifecycleManager(mem, enabled=True, started_at_ts=t0)
+        r_recover_purge = await mgr_r3.tick(now_ts=t0 + 200.0)
+        assert r_recover_purge["status"] == "ok"
+        assert r_recover_purge["consolidation_ran"] is False  # already completed, not re-run!
+        assert r_recover_purge["purge_months"] == ["2024-01"]
+        assert await _count_runs("lifecycle_purge") == 1
+        assert await _count_runs("lifecycle_daily") == 1
+
+        # 5. Shutdown while tick() is running: stop() completes cleanly without hanging or orphan tasks
+        sd_dir = tmp_path / "sd"
+        sd_dir.mkdir()
+        sup, mem2, ha2 = await _make_supervisor(sd_dir, monkeypatch)
+        try:
+            tick_task = asyncio.create_task(sup.memory_lifecycle.tick(now_ts=t0 + 300.0))
+            await asyncio.sleep(0)
+            await sup.stop()
+            await tick_task
+        finally:
+            await ha2.close()
+            await mem2.close()
+    finally:
         await mem.close()
