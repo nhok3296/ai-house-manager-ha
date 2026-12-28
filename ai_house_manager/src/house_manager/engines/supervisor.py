@@ -108,6 +108,8 @@ class Supervisor:
         self._eval_lock = asyncio.Lock()
         self._vision_lock = asyncio.Lock()
         self._runtime_mode: str = config.mode
+        self._kill_switch_verified: bool = False
+        self._kill_switch_source: str = "unverified_init"
         if hasattr(self.ha_rest, "set_kill_switch_checker"):
             self.ha_rest.set_kill_switch_checker(lambda: self.action_gateway._policy.kill_switch_active)
         self.action_gateway.attach_memory(self.memory_engine)
@@ -300,12 +302,27 @@ class Supervisor:
         return bool(self.action_gateway._policy.kill_switch_active)
 
     def get_kill_switch_state(self) -> dict[str, Any]:
-        return self.action_gateway._policy.get_kill_switch_state()
+        return {
+            **self.action_gateway._policy.get_kill_switch_state(),
+            "verified": self._kill_switch_verified,
+            "source": self._kill_switch_source,
+        }
 
     async def set_kill_switch(self, enabled: bool, reason: str = "") -> dict[str, Any]:
         state = self.action_gateway._policy.set_kill_switch(enabled, reason=reason)
-        await self.persist_runtime_override("kill_switch", state)
-        return state
+        persisted = await self.persist_runtime_override("kill_switch", state)
+        if persisted:
+            self._kill_switch_verified = True
+            self._kill_switch_source = "sqlite_persisted"
+        else:
+            self._kill_switch_verified = False
+            self._kill_switch_source = "ram_unpersisted_error"
+            logger.error("Failed to persist Emergency Kill Switch state (enabled=%s)", enabled)
+            if not enabled:
+                state = self.action_gateway._policy.set_kill_switch(
+                    True, reason="fail_closed_persist_error"
+                )
+        return self.get_kill_switch_state()
 
     def _env_llm_baseline(self) -> str:
         prov = self.config.env.llm_provider.lower().strip()
@@ -326,38 +343,73 @@ class Supervisor:
             zalo_en = self.config.env.zalo_enabled.strip().lower() in ("1", "true", "yes", "on")
         return zalo_en
 
-    async def persist_runtime_override(self, key: str, payload: dict[str, Any]) -> None:
-        """Persist UI-switched runtime settings (mode, llm, zalo_enabled) in SQLite across Add-on restarts."""
+    async def persist_runtime_override(self, key: str, payload: dict[str, Any]) -> bool:
+        """Persist UI-switched runtime settings (mode, llm, zalo_enabled, kill_switch) in SQLite across restarts."""
         if not hasattr(self.memory_engine, "get_house_profile"):
-            return
+            return False
         try:
             saved = await self.memory_engine.get_house_profile("runtime_overrides") or {}
             if not isinstance(saved, dict):
                 saved = {}
             saved[key] = payload
             await self.memory_engine.save_house_profile("runtime_overrides", saved)
+            return True
         except Exception as exc:
-            logger.debug("Could not persist runtime_override '%s': %s", key, exc)
+            logger.error("Could not persist runtime_override '%s': %s", key, exc)
+            return False
 
     async def restore_runtime_overrides(self) -> None:
-        """Restore UI-switched mode/LLM/Zalo if Add-on options (.env/options.json) have not changed since."""
+        """Restore persisted Kill Switch (fail-closed on DB/parse failure) and UI-switched overrides."""
         if not hasattr(self.memory_engine, "get_house_profile"):
+            self.action_gateway._policy.set_kill_switch(True, reason="fail_closed_missing_memory_engine")
+            self._kill_switch_verified = False
+            self._kill_switch_source = "fail_closed_missing_memory"
+            logger.error("Emergency Kill Switch FAIL-CLOSED: memory_engine lacks persistence reader")
             return
         try:
             saved = await self.memory_engine.get_house_profile("runtime_overrides")
-        except Exception:
-            saved = None
-        if not isinstance(saved, dict):
+        except Exception as exc:
+            self.action_gateway._policy.set_kill_switch(True, reason="fail_closed_db_read_error")
+            self._kill_switch_verified = False
+            self._kill_switch_source = "fail_closed_db_error"
+            logger.error("Emergency Kill Switch FAIL-CLOSED due to persistence read error: %s", exc)
             return
 
-        ks_ov = saved.get("kill_switch")
-        if isinstance(ks_ov, dict) and isinstance(ks_ov.get("enabled"), bool):
-            self.action_gateway._policy.set_kill_switch(
-                ks_ov["enabled"],
-                reason=str(ks_ov.get("reason") or ""),
-            )
-            if ks_ov["enabled"]:
-                logger.warning("Restored persisted Emergency Kill Switch: ACTIVE")
+        if saved is None:
+            self._kill_switch_verified = True
+            self._kill_switch_source = "default_fresh_db"
+            logger.info("Emergency Kill Switch verified: DEACTIVATED (source=default_fresh_db)")
+            return
+
+        if not isinstance(saved, dict):
+            self.action_gateway._policy.set_kill_switch(True, reason="fail_closed_corrupted_overrides")
+            self._kill_switch_verified = False
+            self._kill_switch_source = "fail_closed_corrupted_overrides"
+            logger.error("Emergency Kill Switch FAIL-CLOSED: runtime_overrides payload corrupted (%s)", type(saved).__name__)
+            return
+
+        if "kill_switch" in saved:
+            ks_ov = saved.get("kill_switch")
+            if isinstance(ks_ov, dict) and isinstance(ks_ov.get("enabled"), bool):
+                self.action_gateway._policy.set_kill_switch(
+                    ks_ov["enabled"],
+                    reason=str(ks_ov.get("reason") or ""),
+                )
+                self._kill_switch_verified = True
+                self._kill_switch_source = "sqlite_persisted"
+                if ks_ov["enabled"]:
+                    logger.warning("Restored persisted Emergency Kill Switch: ACTIVE (source=sqlite_persisted, verified=True)")
+                else:
+                    logger.info("Restored persisted Emergency Kill Switch: DEACTIVATED (source=sqlite_persisted, verified=True)")
+            else:
+                self.action_gateway._policy.set_kill_switch(True, reason="fail_closed_invalid_kill_switch_record")
+                self._kill_switch_verified = False
+                self._kill_switch_source = "fail_closed_invalid_record"
+                logger.error("Emergency Kill Switch FAIL-CLOSED: invalid kill_switch record in persistence")
+        else:
+            self._kill_switch_verified = True
+            self._kill_switch_source = "default_no_override"
+            logger.info("Emergency Kill Switch verified: DEACTIVATED (source=default_no_override)")
 
         mode_ov = saved.get("mode")
         if isinstance(mode_ov, dict) and mode_ov.get("env_baseline") == self.config.mode:
@@ -2170,7 +2222,8 @@ class Supervisor:
             "ai_fallback_reason": self.ai_brain.fallback_reason,
             "ai_model": self.ai_brain.active_model,
             "ai_status": ai_status,
-            "ai_healthy": self._last_ai_ok,
+            "ai_llm_state": ai_status.get("llm_state", "UNAVAILABLE"),
+            "ai_healthy": bool(self._last_ai_ok and ai_status.get("llm_state") != "UNAVAILABLE"),
             "zalo_enabled": self.notifier.enabled if self.notifier is not None else False,
             "entity_count": self.context_engine.entity_count,
             "total_ha_entity_count": self.context_engine.total_ha_entity_count,

@@ -1,0 +1,229 @@
+"""v4.1.0 Regression Suite: LLM Quota/503/Cooldown/Failover/Degraded & Kill Switch Fail-Safe."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from house_manager.engines.ai_brain import AIBrain
+from house_manager.engines.policy_engine import ProposedAction
+from house_manager.engines.supervisor import Supervisor
+from tests.test_slice2_4a_physical_ingest_hook import _make_supervisor
+
+
+def _http_err(status_code: int, body_text: str, url: str = "http://127.0.0.1:20128/v1/chat/completions") -> httpx.HTTPStatusError:
+    req = httpx.Request("POST", url)
+    resp = httpx.Response(status_code=status_code, text=body_text, request=req)
+    return httpx.HTTPStatusError(f"HTTP {status_code}", request=req, response=resp)
+
+
+@pytest.mark.asyncio
+async def test_llm_429_402_503_normal_vs_503_quota_timeout_and_auth() -> None:
+    brain = AIBrain(
+        provider="9router",
+        fallback_provider="ollama",
+        ninerouter_api_key="bad-key",
+        ninerouter_pool_cfg={"quota_cooldown_sec": 900, "error_cooldown_sec": 300, "text_models": ["m1", "m2", "m3"]},
+    )
+
+    # 1. HTTP 429 -> quota cooldown
+    brain._mark_provider_failed("9router", _http_err(429, "rate_limit exceeded"))
+    assert brain._provider_cooldowns["9router"][1] == "quota"
+    assert brain._provider_cooldowns["9router"][0] > time.time() + 800
+
+    # 2. HTTP 402 -> quota cooldown
+    brain.reset_fallback()
+    brain._mark_provider_failed("9router", _http_err(402, "payment required"))
+    assert brain._provider_cooldowns["9router"][1] == "quota"
+
+    # 3. HTTP 503 normal upstream -> error cooldown (NOT quota)
+    brain.reset_fallback()
+    brain._mark_provider_failed("9router", _http_err(503, "upstream gateway temporarily unavailable"))
+    assert brain._provider_cooldowns["9router"][1] == "upstream_503"
+    assert brain._provider_cooldowns["9router"][0] <= time.time() + 310
+
+    # 4. HTTP 503 containing wrapped quota error -> quota cooldown
+    brain.reset_fallback()
+    brain._mark_provider_failed("9router", _http_err(503, '{"error": {"message": "RESOURCE_EXHAUSTED: quota exceeded"}}'))
+    assert brain._provider_cooldowns["9router"][1] == "quota"
+    assert brain._provider_cooldowns["9router"][0] > time.time() + 800
+
+    # 5. Timeout -> timeout cooldown
+    brain.reset_fallback()
+    brain._mark_provider_failed("9router", httpx.ReadTimeout("timed out"))
+    assert brain._provider_cooldowns["9router"][1] == "timeout"
+
+    # 6. Auth 401 on 9router stops rotating models immediately (only 1 call, not 3)
+    brain.reset_fallback()
+    calls: list[str] = []
+
+    async def _mock_catalog() -> set[str]:
+        return {"m1", "m2", "m3"}
+
+    async def _mock_compat(*, model: str, **kw: Any) -> str:
+        calls.append(model)
+        raise _http_err(401, "invalid api key")
+
+    brain._get_9r_catalog = _mock_catalog  # type: ignore[method-assign]
+    brain._call_openai_compat = _mock_compat  # type: ignore[method-assign]
+    with pytest.raises(httpx.HTTPStatusError):
+        await brain._call_provider("9router", "sys", "usr")
+    assert len(calls) == 1
+    await brain.close()
+
+
+@pytest.mark.asyncio
+async def test_llm_cooldown_prevents_retry_fallback_degraded_unavailable_and_recovery(tmp_path: Path, monkeypatch: Any) -> None:
+    brain = AIBrain(
+        provider="9router",
+        fallback_provider="ollama",
+        ninerouter_pool_cfg={"quota_cooldown_sec": 900, "error_cooldown_sec": 300, "text_models": ["m1"]},
+        fallback_cooldown_sec=300.0,
+    )
+    primary_calls = 0
+    backup_calls = 0
+    backup_should_fail = False
+
+    async def _mock_call(prov: str, sys_p: str, usr_p: str, **kw: Any) -> tuple[str, str]:
+        nonlocal primary_calls, backup_calls
+        if prov == "9router":
+            primary_calls += 1
+            raise _http_err(429, "quota exceeded")
+        backup_calls += 1
+        if backup_should_fail:
+            raise httpx.ConnectError("ollama down")
+        return json.dumps({"reply": "Dạ em đã kiểm tra ạ.", "actions": []}), "qwen2.5:7b"
+
+    brain._call_provider = _mock_call  # type: ignore[method-assign]
+
+    # Call 1: primary hits 429 -> fails over to ollama -> DEGRADED
+    r1 = await brain.chat_butler("Xin chào", {})
+    assert r1["error"] is None
+    assert r1["used_fallback"] is True
+    assert primary_calls == 1 and backup_calls == 1
+    assert brain.get_status()["llm_state"] == "DEGRADED"
+
+    # Call 2: primary is in cooldown -> goes straight to ollama (no repeated 429 retry!)
+    r2 = await brain.chat_butler("Kiểm tra tiếp", {})
+    assert r2["used_fallback"] is True
+    assert primary_calls == 1 and backup_calls == 2
+
+    # Call 3: backup also fails -> UNAVAILABLE
+    backup_should_fail = True
+    r3 = await brain.chat_butler("Thử lại", {})
+    assert r3["error"] is not None
+    assert brain.get_status()["llm_state"] == "UNAVAILABLE"
+
+    # Call 4: both cooling -> skips retries altogether
+    prev_p, prev_b = primary_calls, backup_calls
+    r4 = await brain.chat_butler("Thử nữa", {})
+    assert r4["error"] is not None
+    assert primary_calls == prev_p and backup_calls == prev_b
+
+    # Recovery after cooldown expires -> READY again
+    brain._provider_cooldowns.clear()
+    brain._fallback_until = 0.0
+
+    async def _mock_recovered(prov: str, sys_p: str, usr_p: str, **kw: Any) -> tuple[str, str]:
+        return json.dumps({"reply": "Dạ đã phục hồi ạ.", "actions": []}), "m1"
+
+    brain._call_provider = _mock_recovered  # type: ignore[method-assign]
+    r5 = await brain.chat_butler("Phục hồi chưa", {})
+    assert r5["error"] is None and r5["used_fallback"] is False
+    assert brain.get_status()["llm_state"] == "READY"
+    await brain.close()
+
+    # Non-LLM proactive automation still works when LLM is UNAVAILABLE
+    sup, mem, _ = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        hs = {
+            "local_hour": 23,
+            "anomalies": {"ac_in_empty_rooms": []},
+            "energy": {},
+            "presence": {"family_home": False, "people_away_count": 1},
+            "device_counts": {"locks": {"unlocked_entities": [{"entity_id": "lock.front", "name": "Khóa chính"}]}},
+            "data_freshness": {"ha_connected": True},
+        }
+        scan = await sup.proactive_engine.scan_and_act(home_state=hs, allow_llm_reasoning=False)
+        assert scan["detected_count"] >= 1
+    finally:
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_persistence_restart_and_fail_closed_on_errors(tmp_path: Path, monkeypatch: Any) -> None:
+    # 1. ACTIVE before restart -> remains ACTIVE after restart
+    sup1, mem1, _ = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        st = await sup1.set_kill_switch(True, reason="owner_emergency")
+        assert st["enabled"] is True and st["verified"] is True and st["source"] == "sqlite_persisted"
+    finally:
+        await mem1.close()
+
+    sup2, mem2, _ = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        await sup2.restore_runtime_overrides()
+        assert sup2.kill_switch_active is True
+        st2 = sup2.get_kill_switch_state()
+        assert st2["enabled"] is True and st2["verified"] is True and st2["source"] == "sqlite_persisted"
+
+        # ActionGateway MUST refuse device control when Kill Switch ACTIVE
+        sup2._runtime_mode = "full_auto"
+        sup2.autonomy_gate._is_ha_transport_connected = lambda **kw: True  # type: ignore[method-assign]
+        res = await sup2.autonomy_gate.dispatch(
+            [ProposedAction(domain="light", service="turn_off", entity_id="light.kitchen", manager="ai_proactive")],
+            server_origin="ai_proactive",
+            origin_grant=sup2._ai_origin_grant,
+            summary="blocked by kill switch",
+            trace_id="trc_ks_1",
+            mode="full_auto",
+        )
+        assert res["exec_results"][0].allowed is False
+
+        # 2. DEACTIVATED before restart -> remains DEACTIVATED after restart
+        await sup2.set_kill_switch(False, reason="cleared")
+    finally:
+        await mem2.close()
+
+    sup3, mem3, _ = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        await sup3.restore_runtime_overrides()
+        assert sup3.kill_switch_active is False
+        assert sup3.get_kill_switch_state()["verified"] is True
+
+        # 3. DB read error -> FAIL-CLOSED
+        async def _broken_get(_key: str) -> Any:
+            raise RuntimeError("sqlite disk I/O error")
+
+        sup3.memory_engine.get_house_profile = _broken_get  # type: ignore[method-assign]
+        await sup3.restore_runtime_overrides()
+        assert sup3.kill_switch_active is True
+        assert sup3.get_kill_switch_state()["verified"] is False
+        assert sup3.get_kill_switch_state()["source"] == "fail_closed_db_error"
+
+        # 4. Corrupted / invalid kill_switch record -> FAIL-CLOSED
+        sup3.action_gateway._policy.set_kill_switch(False)
+
+        async def _corrupt_get(_key: str) -> Any:
+            return {"kill_switch": {"enabled": "invalid_not_bool"}}
+
+        sup3.memory_engine.get_house_profile = _corrupt_get  # type: ignore[method-assign]
+        await sup3.restore_runtime_overrides()
+        assert sup3.kill_switch_active is True
+        assert sup3.get_kill_switch_state()["verified"] is False
+
+        # 5. Unreadable persistence (missing get_house_profile) -> FAIL-CLOSED
+        sup3.action_gateway._policy.set_kill_switch(False)
+        orig_mem = sup3.memory_engine
+        sup3.memory_engine = object()  # type: ignore[assignment]
+        await sup3.restore_runtime_overrides()
+        assert sup3.kill_switch_active is True
+        assert sup3.get_kill_switch_state()["verified"] is False
+        sup3.memory_engine = orig_mem
+    finally:
+        await mem3.close()

@@ -29,9 +29,14 @@ QUOTA_ERROR_KEYWORDS = (
     "credit",
     "billing",
     "exhausted",
+    "resource_exhausted",
+    "resource exhausted",
     "out of token",
     "token limit",
     "payment required",
+    "usage limit",
+    "overloaded",
+    "capacity",
 )
 
 
@@ -209,6 +214,8 @@ class AIBrain:
         self._fallback_healthy: bool = False
         # Per-model rotation cursors and cooldowns: model_id -> (until_ts, reason)
         self._model_cooldowns: dict[str, tuple[float, str]] = {}
+        # Per-provider cooldowns: provider -> (until_ts, category, reason)
+        self._provider_cooldowns: dict[str, tuple[float, str, str]] = {}
         self._text_rr_index: int = 0
         self._vision_rr_index: int = 0
         self._cached_9r_catalog: set[str] | None = None
@@ -269,10 +276,11 @@ class AIBrain:
         return bool(self._primary_healthy or self._fallback_healthy)
 
     def reset_fallback(self) -> None:
-        """Immediately allow retrying the primary provider and clear per-model cooldowns."""
+        """Immediately allow retrying the primary provider and clear per-model/provider cooldowns."""
         self._fallback_until = 0.0
         self._fallback_reason = None
         self._model_cooldowns.clear()
+        self._provider_cooldowns.clear()
 
     def reload_pool_config(self, pool_cfg: dict[str, Any] | None) -> None:
         """Hot-reload 9Router model pools and cooldown settings from settings.yaml."""
@@ -336,8 +344,70 @@ class AIBrain:
             stat["total_ms"] += max(0.0, latency_ms)
             stat["last_ms"] = int(round(latency_ms))
             self._last_success_ts = time.time()
+            self._provider_cooldowns.pop(p, None)
+            if p == self.provider.lower():
+                self._primary_healthy = True
+            elif p == self.fallback_provider.lower():
+                self._fallback_healthy = True
         else:
             stat["calls_err"] += 1
+            if p == self.provider.lower():
+                self._primary_healthy = False
+            elif p == self.fallback_provider.lower():
+                self._fallback_healthy = False
+
+    def _is_provider_cooling(self, provider: str) -> bool:
+        p = provider.lower().strip()
+        until = self._provider_cooldowns.get(p, (0.0, "", ""))[0]
+        if until > 0.0 and time.time() >= until:
+            self._provider_cooldowns.pop(p, None)
+            return False
+        return until > time.time()
+
+    def _mark_provider_failed(self, provider: str, exc: Exception) -> str:
+        p = provider.lower().strip()
+        reason = self._classify_failure_reason(p, exc)
+        now = time.time()
+        category = "error"
+        cd = self.error_cooldown_sec
+        if isinstance(exc, httpx.HTTPStatusError):
+            code = exc.response.status_code
+            body = (exc.response.text or "").lower()
+            if code in (402, 429) or (code == 503 and any(k in body for k in QUOTA_ERROR_KEYWORDS)) or any(k in body for k in QUOTA_ERROR_KEYWORDS):
+                category = "quota"
+                cd = self.quota_cooldown_sec
+            elif code in (401, 403):
+                category = "auth"
+                cd = self.error_cooldown_sec
+            elif code == 503:
+                category = "upstream_503"
+                cd = self.error_cooldown_sec
+        elif isinstance(exc, httpx.TimeoutException):
+            category = "timeout"
+            cd = self.error_cooldown_sec
+        elif any(k in str(exc).lower() for k in QUOTA_ERROR_KEYWORDS):
+            category = "quota"
+            cd = self.quota_cooldown_sec
+        self._provider_cooldowns[p] = (now + cd, category, reason)
+        if p == self.provider.lower():
+            self._primary_healthy = False
+        elif p == self.fallback_provider.lower():
+            self._fallback_healthy = False
+        logger.warning("Provider '%s' (%s) put on %.0fs cooldown: %s", p, category, cd, reason)
+        return reason
+
+    def get_llm_health_state(self) -> str:
+        """Return canonical LLM health state: READY | DEGRADED | UNAVAILABLE."""
+        primary_cool = self._is_provider_cooling(self.provider)
+        has_backup = bool(self.fallback_provider and self.fallback_provider != self.provider)
+        backup_cool = self._is_provider_cooling(self.fallback_provider) if has_backup else True
+        if not primary_cool and (self._primary_healthy or self.consecutive_failures == 0):
+            return "READY"
+        if has_backup and not backup_cool and (self._fallback_healthy or self.using_fallback):
+            return "DEGRADED"
+        if not primary_cool and self.consecutive_failures > 0:
+            return "DEGRADED"
+        return "UNAVAILABLE"
 
     def get_provider_configs(self) -> dict[str, dict[str, Any]]:
         """Return safe (masked-secret) connection configs for all 3 providers for the Web UI."""
@@ -526,7 +596,13 @@ class AIBrain:
                 "avg_latency_ms": int(round(st["total_ms"] / ok_cnt)) if ok_cnt > 0 else 0,
                 "last_latency_ms": int(st.get("last_ms", 0)),
             }
+        cooling_providers = {
+            p: {"retry_in_sec": max(0, int(until - now)), "category": cat, "reason": reason}
+            for p, (until, cat, reason) in self._provider_cooldowns.items()
+            if until > now
+        }
         return {
+            "llm_state": self.get_llm_health_state(),
             "primary_provider": self.provider,
             "primary_model": self.get_model_for(self.provider),
             "primary_healthy": self._primary_healthy,
@@ -543,6 +619,7 @@ class AIBrain:
             "text_pool_size": len(self.ninerouter_text_pool),
             "vision_pool_size": len(self.ninerouter_vision_pool),
             "cooling_down_models": cooling,
+            "cooling_down_providers": cooling_providers,
             "telemetry": telemetry_out,
             "provider_configs": self.get_provider_configs(),
         }
@@ -749,14 +826,28 @@ class AIBrain:
 
         has_backup = bool(self.fallback_provider and self.fallback_provider != self.provider)
 
-        # If currently in fallback cooldown, route straight to backup provider (Ollama)
-        if self.using_fallback and has_backup:
+        # If primary is on cooldown or currently in fallback cooldown, route straight to backup (if ready)
+        if (self.using_fallback or self._is_provider_cooling(self.provider)) and has_backup and not self._is_provider_cooling(self.fallback_provider):
             return await self._execute_on_provider(
                 self.fallback_provider,
                 manager_name,
                 system_prompt,
                 user_msg,
                 used_fallback=True,
+            )
+
+        if self._is_provider_cooling(self.provider) and (not has_backup or self._is_provider_cooling(self.fallback_provider)):
+            cd_reason = self._provider_cooldowns.get(self.provider.lower(), (0.0, "", "cooldown"))[2]
+            self.consecutive_failures += 1
+            self._last_error = cd_reason
+            return AIPlan(
+                manager=manager_name,
+                summary="AI đang tạm nghỉ cooldown sau lỗi quota/kết nối; tạm dừng quyết định tự động.",
+                risk_level="low",
+                no_action_needed=True,
+                actions=[],
+                provider_used=self.provider,
+                error=cd_reason,
             )
 
         # Try primary provider first (e.g. 9Router / AI Proxy Router)
@@ -777,10 +868,10 @@ class AIBrain:
             return plan
         except Exception as primary_exc:
             self._record_telemetry(self.provider, False, (time.perf_counter() - t0) * 1000.0)
-            reason_str = self._classify_failure_reason(self.provider, primary_exc)
+            reason_str = self._mark_provider_failed(self.provider, primary_exc)
             logger.warning("Primary LLM (%s) failed: %s", self.provider, reason_str)
 
-            if has_backup:
+            if has_backup and not self._is_provider_cooling(self.fallback_provider):
                 self._fallback_until = time.time() + self.fallback_cooldown_sec
                 self._fallback_reason = reason_str
                 logger.warning(
@@ -832,7 +923,7 @@ class AIBrain:
             return plan
         except Exception as exc:
             self._record_telemetry(provider, False, (time.perf_counter() - t0) * 1000.0)
-            err_msg = self._classify_failure_reason(provider, exc)
+            err_msg = self._mark_provider_failed(provider, exc)
             self.consecutive_failures += 1
             self._last_error = err_msg
             logger.error("Backup/active LLM (%s) error: %s", provider, err_msg)
@@ -955,6 +1046,13 @@ class AIBrain:
                 except (httpx.ConnectError, httpx.ConnectTimeout) as conn_exc:
                     # 9Router itself is unreachable -> immediately fail over to Ollama
                     raise conn_exc
+                except httpx.HTTPStatusError as http_exc:
+                    last_exc = http_exc
+                    self._mark_model_failed(model, http_exc)
+                    if http_exc.response.status_code in (401, 403):
+                        # Auth failure applies to the entire provider key — stop rotating models
+                        raise http_exc
+                    continue
                 except Exception as exc:
                     last_exc = exc
                     self._mark_model_failed(model, exc)
@@ -1659,20 +1757,29 @@ class AIBrain:
 
         has_backup = bool(self.fallback_provider and self.fallback_provider != self.provider)
         providers: list[str] = []
-        if self.using_fallback and has_backup:
-            providers.append(self.fallback_provider)
+        if (self.using_fallback or self._is_provider_cooling(self.provider)) and has_backup:
+            if not self._is_provider_cooling(self.fallback_provider):
+                providers.append(self.fallback_provider)
         else:
-            providers.append(self.provider)
-            if has_backup:
+            if not self._is_provider_cooling(self.provider):
+                providers.append(self.provider)
+            if has_backup and not self._is_provider_cooling(self.fallback_provider):
                 providers.append(self.fallback_provider)
 
-        last_err = ""
+        last_err = self._last_error or ""
+        if not providers and self._is_provider_cooling(self.provider):
+            last_err = self._provider_cooldowns.get(self.provider.lower(), (0.0, "", "cooldown"))[2]
         for prov in providers:
             t0 = time.perf_counter()
             try:
                 raw, model_used = await self._call_provider(prov, sys_prompt, user_payload)
                 lat_ms = int(round((time.perf_counter() - t0) * 1000.0))
                 self._record_telemetry(prov, True, lat_ms)
+                self.consecutive_failures = 0
+                self._last_error = None
+                if prov == self.provider:
+                    self._fallback_until = 0.0
+                    self._fallback_reason = None
                 parsed = self._try_parse_json_object(raw) or {}
                 reply = str(parsed.get("reply") or "").strip()
                 if not reply or _FOREIGN_SCRIPT_RE.search(reply):
@@ -1692,7 +1799,10 @@ class AIBrain:
                 }
             except Exception as exc:
                 self._record_telemetry(prov, False, (time.perf_counter() - t0) * 1000.0)
-                last_err = self._classify_failure_reason(prov, exc)
+                last_err = self._mark_provider_failed(prov, exc)
+                if prov == self.provider and has_backup:
+                    self._fallback_until = time.time() + self.fallback_cooldown_sec
+                    self._fallback_reason = last_err
                 logger.warning("chat_butler failed on %s: %s", prov, last_err)
                 continue
 

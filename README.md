@@ -33,7 +33,7 @@ Repository Add-on chính thức cho **Home Assistant OS / Supervised**, giúp ch
     3. **Episodic (`fact`)**: sự kiện thực tế đã xảy ra (`episodic_memories`).
     4. **Semantic (`mixed_fact_and_inference`)**: tri thức & thói quen (`user_edited_habit` được bảo vệ, không tự nâng quyền dữ liệu legacy `NULL`).
     5. **Procedural (`fact_and_governed_lesson`)**: playbook & bài học đã xác minh (`reusable_lessons`), tách bạch rõ **Fact** (dữ liệu đo/sự kiện), **Inference** (suy luận/xu hướng thời gian & nhân quả), và **Prediction** (dự báo `PredictiveEngine` kèm `insufficient_data` khi thiếu dữ liệu).
-  - **Chế độ mặc định `FULL_AUTO` & Phân quyền an toàn (`v4.0.0`)**:
+  - **Chế độ mặc định `FULL_AUTO` & Phân quyền an toàn (`v4.0.0`–`v4.1.0`)**:
     - Add-on mặc định khởi chạy ở chế độ **`full_auto`** (`mode: "full_auto"` trong `config.yaml` và `config/settings.yaml`).
     - **Được tự động thực thi** (qua `PolicyEngine` → `SingleAutonomyGate` → `ActionGateway` kèm xác minh trạng thái): Đèn (`light`), Quạt (`fan`), Rèm (`cover`), Điều hòa trong giới hạn `23–30°C` (`climate`), Hút bụi (`vacuum`), Thông báo/TTS (`notify`, `zalo_bot`, `tts`), và quản lý nhiệm vụ gia đình (`FamilyIntelligenceEngine`).
     - **Miền bị khóa tuyệt đối (`safety_invariants`)**: Cấm vĩnh viễn `modbus`, `lock`, `alarm_control_panel`, `automation`, `number`, `*inverter*`, `*soc*`, `*camera*`, `*frigate*`, `lock.*`; giữ `memory_lifecycle.enabled = false` và `owner_ha_user_ids = []` cho tới khi chủ nhà cấu hình xác thực; không có Device Monitoring.

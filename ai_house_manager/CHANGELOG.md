@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.1.0 — LLM Quota/503/Cooldown/Failover & Emergency Kill Switch Fail-Safe
+- **LLM Quota, Cooldown, Failover & Degraded State (`ai_brain.py`, `supervisor.py`)**:
+  - Phân tích cả response body của `HTTP 503` để nhận diện lỗi quota bị upstream bọc trong 503 (tách biệt với 503 upstream tạm thời), `402`/`429` quota cooldown, và dừng xoay vòng model ngay khi gặp `401`/`403` auth error.
+  - Bổ sung cooldown theo từng provider (`_provider_cooldowns`), ngăn retry liên tục provider hết quota/lỗi, phục hồi tự động sau cooldown, và phân tách rõ trạng thái `READY` / `DEGRADED` / `UNAVAILABLE` (`ai_llm_state`).
+  - Tự động hóa không phụ thuộc LLM (`ProactiveEngine`, an toàn điện/an ninh) tiếp tục hoạt động bình thường khi LLM ở trạng thái `DEGRADED`/`UNAVAILABLE`.
+- **Emergency Kill Switch Persistence & Fail-Safe (`supervisor.py`, `policy_engine.py`)**:
+  - Khôi phục trạng thái Kill Switch từ SQLite (`runtime_overrides`) kèm theo dõi `verified` và `source` (`sqlite_persisted`, `default_fresh_db`, `fail_closed_*`).
+  - Kích hoạt cơ chế **fail-closed** (tự động đóng băng điều khiển thiết bị) nếu đọc persistence lỗi, dữ liệu hỏng, hoặc không xác minh được trạng thái sau restart.
+
 ## 4.0.0 — Cognitive Architecture (Phase 2–6), Full Auto Production & Structured JSONL Logging
 - **Chế độ vận hành mặc định `full_auto`** (`config.yaml`, `config/settings.yaml`, `entrypoint.py`, `config.py`): Tự động thực thi các hành động gia đình an toàn trong allowlist qua `PolicyEngine` → `SingleAutonomyGate` → `ActionGateway` với xác minh trạng thái sau thực thi; giữ nguyên khóa cứng miền nguy hiểm (`modbus`, `lock`, `automation`, `number`, inverter/SOC/camera/Frigate) và Kill Switch.
 - **6-Layer Epistemic Memory & Self-Evaluation**: Phân tách rõ `fact` / `inference` / `prediction` (`GET /memory/6-layers`), bảo vệ `user_edited_habit` & `confirmed` lessons, không nâng quyền legacy `NULL`, và `SelfEvaluator` 0-LLM phân biệt `success`, `unverified`, `blocked_safe`, `failed`, `interrupted_unknown`.
