@@ -182,6 +182,9 @@ class Supervisor:
             router=self.cognitive_router,
             ctx_builder=self.chat_context_builder,
         )
+        self._behavioral_ingest_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=128)
+        self._behavioral_ingest_worker_task: asyncio.Task[None] | None = None
+        self._behavioral_ingest_dropped: int = 0
         self.apply_entity_filter()
 
     def collect_referenced_entities(self) -> set[str]:
@@ -570,6 +573,14 @@ class Supervisor:
         )
         if src_cls.source == PROVENANCE_AI_SELF:
             return
+        self._enqueue_behavioral_ingest(
+            entity_id=entity_id,
+            prev_obj=prev_obj,
+            state_obj=state_obj,
+            src_cls=src_cls,
+            ctx_meta=ctx_meta,
+            strictly_in_flight=strictly_in_flight,
+        )
 
         # Detect manual temperature or HVAC mode adjustment on climate.* entities
         if entity_id.startswith("climate."):
@@ -728,6 +739,7 @@ class Supervisor:
             self._ws_task,
             self._watchdog_task,
             self._utilities_task,
+            self._behavioral_ingest_worker_task,
             *self._security_auto_off_tasks.values(),
             *list(self._bg_tasks),
         ]
@@ -745,6 +757,140 @@ class Supervisor:
         await self.ha_rest.close()
         await self.memory_engine.close()
         logger.info("Supervisor stopped cleanly.")
+
+    def _enqueue_behavioral_ingest(
+        self,
+        *,
+        entity_id: str,
+        prev_obj: dict[str, Any] | None,
+        state_obj: dict[str, Any],
+        src_cls: Any,
+        ctx_meta: dict[str, Any],
+        strictly_in_flight: bool,
+    ) -> None:
+        """Bounded, fail-safe enqueue into BehavioralIngestEngine for verified user_manual_confirmed events."""
+        import datetime as _dt
+
+        from house_manager.engines.behavioral_ingest import ALLOWED_BEHAVIORAL_DOMAINS, BehavioralEvent
+        from house_manager.engines.memory_context_adapter import normalize_season_hint
+        from house_manager.engines.sqlite_conn import LOGICAL_DAY_TZ
+
+        domain = entity_id.split(".", 1)[0].strip().lower() if "." in entity_id else ""
+        if domain not in ALLOWED_BEHAVIORAL_DOMAINS:
+            return
+        if getattr(src_cls, "source", None) != "user_manual_confirmed":
+            return
+        if strictly_in_flight or self.action_gateway.is_ai_action_in_flight(entity_id, grace_sec=12.0):
+            return
+        if (ctx_meta.get("parent_id") or "").strip():
+            return
+
+        new_state = state_obj.get("state")
+        old_state = (prev_obj or {}).get("state") if prev_obj else None
+        if domain == "climate":
+            nt = (state_obj.get("attributes") or {}).get("temperature")
+            ot = ((prev_obj or {}).get("attributes") or {}).get("temperature") if prev_obj else None
+            if nt is not None and str(nt) != str(ot):
+                to_val = f"{nt}°C"
+                from_val = f"{ot}°C" if ot is not None else (str(old_state) if old_state is not None else None)
+            else:
+                to_val = str(new_state or "")
+                from_val = str(old_state) if old_state is not None else None
+        elif domain == "fan":
+            npct = (state_obj.get("attributes") or {}).get("percentage")
+            opct = ((prev_obj or {}).get("attributes") or {}).get("percentage") if prev_obj else None
+            if str(new_state or "").lower() == "on" and npct is not None and str(npct) != str(opct):
+                to_val = f"{npct}%"
+                from_val = f"{opct}%" if opct is not None else (str(old_state) if old_state is not None else None)
+            else:
+                to_val = str(new_state or "")
+                from_val = str(old_state) if old_state is not None else None
+        else:
+            to_val = str(new_state or "")
+            from_val = str(old_state) if old_state is not None else None
+
+        if not to_val.strip() or (from_val is not None and from_val == to_val):
+            return
+
+        ha_uid = (ctx_meta.get("user_id") or "").strip() or None
+        ha_cid = (ctx_meta.get("id") or "").strip() or None
+        channel = "ha_ui" if ha_uid else "ha_physical"
+        actor_id = ha_uid if ha_uid else f"ha_physical:{entity_id}"
+
+        raw_ts = state_obj.get("last_updated") or state_obj.get("last_changed")
+        ev_ts: Any = None
+        if isinstance(raw_ts, str) and raw_ts.strip():
+            try:
+                parsed_dt = _dt.datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                if parsed_dt.tzinfo is not None:
+                    ev_ts = parsed_dt
+            except ValueError:
+                ev_ts = None
+        if ev_ts is None:
+            ev_ts = _dt.datetime.now(tz=LOGICAL_DAY_TZ)
+
+        snap = self.context_engine.build_snapshot()
+        season = normalize_season_hint((snap.get("season") or {}).get("name")) or "unknown"
+        ev = BehavioralEvent(
+            entity_id=entity_id,
+            domain=domain,
+            ts=ev_ts,
+            from_state=from_val,
+            to_state=to_val,
+            channel=channel,
+            actor_id=actor_id,
+            ha_context_id=ha_cid,
+            ha_parent_id=None,
+            ha_user_id=ha_uid,
+            season=season,
+        )
+        try:
+            self._behavioral_ingest_queue.put_nowait(ev)
+        except asyncio.QueueFull:
+            self._behavioral_ingest_dropped += 1
+            logger.warning(
+                "Behavioral ingest queue full (maxsize=128, dropped=%d); dropping event for %s.",
+                self._behavioral_ingest_dropped,
+                entity_id,
+            )
+            return
+
+        if self._behavioral_ingest_worker_task is None or self._behavioral_ingest_worker_task.done():
+            self._behavioral_ingest_worker_task = asyncio.create_task(
+                self._behavioral_ingest_worker(),
+                name="behavioral_ingest_worker",
+            )
+
+    async def _behavioral_ingest_worker(self) -> None:
+        """Single bounded worker draining _behavioral_ingest_queue without crashing WS handlers."""
+        from house_manager.engines.behavioral_ingest import BehavioralIngestEngine
+
+        prov_cfg = self.config.settings.get("provenance") or {}
+        raw_owners = prov_cfg.get("owner_ha_user_ids") or prov_cfg.get("human_user_ids") or []
+        owner_ids = frozenset(str(x).strip() for x in raw_owners if str(x).strip())
+
+        while not self._stop_event.is_set():
+            try:
+                ev = await asyncio.wait_for(self._behavioral_ingest_queue.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                if self._behavioral_ingest_queue.empty():
+                    break
+                continue
+            try:
+                conn = getattr(self.memory_engine, "_conn", None)
+                lock = getattr(self.memory_engine, "_write_lock", None)
+                if conn is not None and lock is not None:
+                    eng = BehavioralIngestEngine(conn, lock, owner_ha_user_ids=owner_ids)
+                    await eng.ingest_event(ev)
+            except Exception as exc:
+                logger.warning("Behavioral ingest failed safely for %s: %s", ev.entity_id, exc)
+            finally:
+                self._behavioral_ingest_queue.task_done()
+
+    async def flush_behavioral_ingest_queue(self, timeout_sec: float = 5.0) -> None:
+        """Wait for queued behavioral ingest events to drain (used in tests/shutdown)."""
+        if not self._behavioral_ingest_queue.empty():
+            await asyncio.wait_for(self._behavioral_ingest_queue.join(), timeout=timeout_sec)
 
     async def sync_ha_states(self) -> bool:
         """Pull full state snapshot from HA REST API."""

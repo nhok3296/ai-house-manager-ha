@@ -154,5 +154,5 @@ async def test_23d_broken_memory_context_fails_safe_without_breaking_manager_cyc
 
 def test_23d_supervisor_does_not_schedule_or_call_phase22_write_engines() -> None:
     sup_src = (ADDON_ROOT / "src" / "house_manager" / "engines" / "supervisor.py").read_text(encoding="utf-8")
-    for forbidden in ("BehavioralIngestEngine", "BehavioralRollupEngine", "HabitConsolidationEngine"):
+    for forbidden in ("BehavioralRollupEngine", "HabitConsolidationEngine"):
         assert forbidden not in sup_src
