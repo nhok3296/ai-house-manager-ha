@@ -1,0 +1,191 @@
+"""Slice 2.6A Tests — Provenance Owner Mapping & Startup Preflight."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import yaml
+
+from house_manager.engines.behavioral_ingest import (
+    BehavioralEvent,
+    BehavioralIngestEngine,
+    ProvenanceRejectedError,
+)
+from house_manager.main import create_app
+from tests.test_slice2_4a_physical_ingest_hook import _make_supervisor
+
+ADDON_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.asyncio
+async def test_26a_default_config_and_provenance_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw_settings = yaml.safe_load((ADDON_ROOT / "config" / "settings.yaml").read_text(encoding="utf-8"))
+    assert raw_settings["memory_lifecycle"]["enabled"] is False
+    assert raw_settings["provenance"]["owner_ha_user_ids"] == []
+
+    sup, mem, ha = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        # 1. Missing provenance key -> safe empty frozenset
+        sup.config.settings["provenance"] = None
+        assert sup.get_owner_ha_user_ids() == frozenset()
+
+        # Non-list provenance -> safe empty frozenset (never treats bare string as char set)
+        sup.config.settings["provenance"] = {"owner_ha_user_ids": "user_abc"}
+        assert sup.get_owner_ha_user_ids() == frozenset()
+
+        # 2. Empty owner list rejects ha_ui both with and without ha_user_id (no ID leaked in error)
+        sup.config.settings["provenance"] = {"owner_ha_user_ids": []}
+        eng_empty = BehavioralIngestEngine(
+            mem._conn,
+            mem._write_lock,
+            owner_ha_user_ids=sup.get_owner_ha_user_ids(),
+        )
+        with pytest.raises(ProvenanceRejectedError) as exc_with_uid:
+            await eng_empty.ingest_event(
+                BehavioralEvent(
+                    entity_id="climate.ac_master",
+                    domain="climate",
+                    from_state="26°C",
+                    to_state="25°C",
+                    ts=1_780_000_000.0,
+                    channel="ha_ui",
+                    ha_context_id="ctx_0",
+                    ha_user_id="ha_user_any",
+                    season="summer_hot",
+                )
+            )
+        assert "ha_user_any" not in str(exc_with_uid.value)
+
+        with pytest.raises(ProvenanceRejectedError):
+            await eng_empty.ingest_event(
+                BehavioralEvent(
+                    entity_id="climate.ac_master",
+                    domain="climate",
+                    from_state="26°C",
+                    to_state="25°C",
+                    ts=1_780_000_005.0,
+                    channel="ha_ui",
+                    ha_context_id="ctx_0b",
+                    ha_user_id=None,
+                    season="summer_hot",
+                )
+            )
+
+        # 3 & 4. Configured owner ID accepted via ha_ui; non-owner rejected
+        sup.config.settings["provenance"] = {"owner_ha_user_ids": ["ha_owner_secret_id_1"]}
+        assert sup.get_owner_ha_user_ids() == frozenset({"ha_owner_secret_id_1"})
+        eng_ok = BehavioralIngestEngine(
+            mem._conn,
+            mem._write_lock,
+            owner_ha_user_ids=sup.get_owner_ha_user_ids(),
+        )
+        with pytest.raises(ProvenanceRejectedError) as exc_non_owner:
+            await eng_ok.ingest_event(
+                BehavioralEvent(
+                    entity_id="climate.ac_master",
+                    domain="climate",
+                    from_state="26°C",
+                    to_state="25°C",
+                    ts=1_780_000_010.0,
+                    channel="ha_ui",
+                    ha_context_id="ctx_1",
+                    ha_user_id="other_guest_id",
+                    season="summer_hot",
+                )
+            )
+        assert "other_guest_id" not in str(exc_non_owner.value)
+
+        res_owner = await eng_ok.ingest_event(
+            BehavioralEvent(
+                entity_id="climate.ac_master",
+                domain="climate",
+                from_state="26°C",
+                to_state="25°C",
+                ts=1_780_000_020.0,
+                channel="ha_ui",
+                ha_context_id="ctx_2",
+                ha_user_id="ha_owner_secret_id_1",
+                season="summer_hot",
+            )
+        )
+        assert res_owner["status"] == "ingested"
+
+        # 5. Other provenance channel (ha_physical) remains unchanged
+        res_phys = await eng_ok.ingest_event(
+            BehavioralEvent(
+                entity_id="light.living",
+                domain="light",
+                from_state="off",
+                to_state="on",
+                ts=1_780_000_030.0,
+                channel="ha_physical",
+                actor_id="wall_switch_1",
+                ha_context_id="ctx_3",
+                season="summer_hot",
+            )
+        )
+        assert res_phys["status"] == "ingested"
+    finally:
+        await sup.stop()
+        await ha.close()
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_26a_preflight_status_api_warnings_and_no_id_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sup, mem, ha = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        # 1. Disabled lifecycle preserves disabled status
+        sup.memory_lifecycle.enabled = False
+        sup.config.settings["provenance"] = {"owner_ha_user_ids": []}
+        assert sup.get_memory_lifecycle_preflight()["status"] == "disabled"
+
+        monkeypatch.setenv("API_SECRET_TOKEN", "owner-tok")
+        app = create_app()
+        app.state.supervisor = sup
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("172.30.32.2", 50000)),
+            base_url="http://testserver",
+        ) as client:
+            r_dis = await client.get("/memory/lifecycle/status")
+            assert r_dis.status_code == 200
+            assert r_dis.json()["preflight"]["status"] == "disabled"
+            assert r_dis.json()["runtime"]["enabled"] is False
+
+            # 2. Lifecycle enabled + empty owner list -> warning_missing_owner_mapping
+            sup.memory_lifecycle.enabled = True
+            sup.config.settings["provenance"] = {"owner_ha_user_ids": []}
+            r_warn = await client.get(
+                "/memory/lifecycle/status?owner_ha_user_ids=spoof_owner",
+                headers={"X-User-Id": "spoof_owner", "X-Owner-Ha-User-Id": "spoof_owner"},
+            )
+            assert r_warn.status_code == 200
+            pf_warn = r_warn.json()["preflight"]
+            assert pf_warn["status"] == "warning_missing_owner_mapping"
+            assert pf_warn["owner_mapping_configured"] is False
+            assert pf_warn["owner_count"] == 0
+            assert "user_manual_confirmed" in pf_warn["warning"]
+
+            # 3. Lifecycle enabled + valid owner ID -> ready, and actual ID NEVER leaked
+            secret_uid = "ha_owner_private_uuid_98765"
+            sup.config.settings["provenance"] = {"owner_ha_user_ids": [secret_uid]}
+            r_ready = await client.get("/memory/lifecycle/status")
+            assert r_ready.status_code == 200
+            assert secret_uid not in r_ready.text
+            pf_ready = r_ready.json()["preflight"]
+            assert pf_ready["status"] == "ready"
+            assert pf_ready["owner_mapping_configured"] is True
+            assert pf_ready["owner_count"] == 1
+            assert pf_ready["warning"] is None
+    finally:
+        await sup.stop()
+        await ha.close()
+        await mem.close()

@@ -138,8 +138,8 @@ def verify_behavioral_provenance(
         uid = (ev.ha_user_id or "").strip()
         if not uid:
             raise ProvenanceRejectedError("ha_ui_requires_ha_user_id")
-        if owner_ha_user_ids and uid not in owner_ha_user_ids:
-            raise ProvenanceRejectedError(f"ha_user_id_not_owner:{uid}")
+        if uid not in owner_ha_user_ids:
+            raise ProvenanceRejectedError("ha_user_id_not_owner")
         return "user_manual_confirmed"
 
     if channel == "human_api":

@@ -792,6 +792,50 @@ class Supervisor:
         await self.memory_engine.close()
         logger.info("Supervisor stopped cleanly.")
 
+    def get_owner_ha_user_ids(self) -> frozenset[str]:
+        """Return validated HA owner user IDs from config.settings['provenance'] (empty by default)."""
+        settings = getattr(self.config, "settings", None)
+        if not isinstance(settings, dict):
+            return frozenset()
+        prov_cfg = settings.get("provenance")
+        if not isinstance(prov_cfg, dict):
+            return frozenset()
+        raw_owners = prov_cfg.get("owner_ha_user_ids")
+        if raw_owners is None:
+            raw_owners = prov_cfg.get("human_user_ids")
+        if not isinstance(raw_owners, (list, tuple, set, frozenset)):
+            return frozenset()
+        return frozenset(str(x).strip() for x in raw_owners if isinstance(x, str) and x.strip())
+
+    def get_memory_lifecycle_preflight(self) -> dict[str, Any]:
+        """Read-only preflight status for memory lifecycle & owner provenance mapping (never leaks IDs)."""
+        owners = self.get_owner_ha_user_ids()
+        owner_count = len(owners)
+        ml_enabled = bool(getattr(self.memory_lifecycle, "enabled", False))
+        if not ml_enabled:
+            return {
+                "status": "disabled",
+                "owner_mapping_configured": owner_count > 0,
+                "owner_count": owner_count,
+                "warning": None,
+            }
+        if owner_count == 0:
+            return {
+                "status": "warning_missing_owner_mapping",
+                "owner_mapping_configured": False,
+                "owner_count": 0,
+                "warning": (
+                    "Chưa cấu hình provenance.owner_ha_user_ids; "
+                    "behavioral ingestion user_manual_confirmed sẽ không chấp nhận sự kiện từ chủ nhà."
+                ),
+            }
+        return {
+            "status": "ready",
+            "owner_mapping_configured": True,
+            "owner_count": owner_count,
+            "warning": None,
+        }
+
     def _enqueue_behavioral_ingest(
         self,
         *,
@@ -901,9 +945,7 @@ class Supervisor:
         """Single bounded worker draining _behavioral_ingest_queue without crashing WS handlers."""
         from house_manager.engines.behavioral_ingest import BehavioralIngestEngine
 
-        prov_cfg = self.config.settings.get("provenance") or {}
-        raw_owners = prov_cfg.get("owner_ha_user_ids") or prov_cfg.get("human_user_ids") or []
-        owner_ids = frozenset(str(x).strip() for x in raw_owners if str(x).strip())
+        owner_ids = self.get_owner_ha_user_ids()
 
         while not self._stop_event.is_set():
             try:

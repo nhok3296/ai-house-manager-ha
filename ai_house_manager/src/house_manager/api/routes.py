@@ -881,9 +881,26 @@ async def get_memory_lifecycle_status(request: Request) -> dict[str, Any]:
             row_c = await cur.fetchone()
             open_conflicts = int(row_c[0] or 0) if row_c is not None else 0
 
+    if hasattr(sup, "get_memory_lifecycle_preflight"):
+        preflight_info = sup.get_memory_lifecycle_preflight()
+    else:
+        ml_enabled = bool(ml_runtime.get("enabled", False))
+        preflight_info = {
+            "status": "warning_missing_owner_mapping" if ml_enabled else "disabled",
+            "owner_mapping_configured": False,
+            "owner_count": 0,
+            "warning": (
+                "Chưa cấu hình provenance.owner_ha_user_ids; "
+                "behavioral ingestion user_manual_confirmed sẽ không chấp nhận sự kiện từ chủ nhà."
+            )
+            if ml_enabled
+            else None,
+        }
+
     return redact_sensitive_payload(
         {
             "db_available": conn is not None,
+            "preflight": preflight_info,
             "runtime": runtime_section,
             "db_history": {
                 "last_runs": last_runs,
