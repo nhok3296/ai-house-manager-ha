@@ -413,19 +413,86 @@ class CognitiveStorageMixin:
         self,
         *,
         limit: int = 50,
+        offset: int = 0,
         trigger_source: str | None = None,
+        pipeline_profile: str | None = None,
+        outcome: str | None = None,
     ) -> list[dict[str, Any]]:
         if self._conn is None:
             return []
+        clauses: list[str] = []
+        params: list[Any] = []
         if trigger_source:
-            sql = "SELECT * FROM cognitive_traces WHERE trigger_source = ? ORDER BY ts DESC LIMIT ?"
-            params: tuple[Any, ...] = (trigger_source, max(1, limit))
-        else:
-            sql = "SELECT * FROM cognitive_traces ORDER BY ts DESC LIMIT ?"
-            params = (max(1, limit),)
-        async with self._conn.execute(sql, params) as cur:
+            clauses.append("trigger_source = ?")
+            params.append(trigger_source)
+        if pipeline_profile:
+            clauses.append("pipeline_profile = ?")
+            params.append(pipeline_profile)
+        if outcome:
+            clauses.append("outcome = ?")
+            params.append(outcome)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.extend([max(1, limit), max(0, int(offset))])
+        async with self._conn.execute(
+            f"SELECT * FROM cognitive_traces {where_sql} ORDER BY ts DESC LIMIT ? OFFSET ?",
+            tuple(params),
+        ) as cur:
             rows = await cur.fetchall()
         return [self._decode_trace_row(dict(r)) for r in rows]
+
+    async def count_cognitive_traces(
+        self,
+        *,
+        trigger_source: str | None = None,
+        pipeline_profile: str | None = None,
+        outcome: str | None = None,
+    ) -> int:
+        if self._conn is None:
+            return 0
+        clauses: list[str] = []
+        params: list[Any] = []
+        if trigger_source:
+            clauses.append("trigger_source = ?")
+            params.append(trigger_source)
+        if pipeline_profile:
+            clauses.append("pipeline_profile = ?")
+            params.append(pipeline_profile)
+        if outcome:
+            clauses.append("outcome = ?")
+            params.append(outcome)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self._conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM cognitive_traces {where_sql}", tuple(params)
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row["cnt"] or 0) if row is not None else 0
+
+    async def tag_trace_owner(self, trace_id: str, owner_id: str) -> None:
+        """Stamp server-verified principal `owner_id` onto linked decision_evaluations compact_explanation."""
+        clean_owner = str(owner_id or "").strip()
+        if self._conn is None or not trace_id or not clean_owner:
+            return
+        async with self._write_lock:
+            async with self._conn.execute(
+                "SELECT evaluation_id, compact_explanation_json FROM decision_evaluations WHERE trace_id = ?",
+                (trace_id,),
+            ) as cur:
+                rows = await cur.fetchall()
+            for r in rows:
+                try:
+                    compact = json.loads(r["compact_explanation_json"] or "{}")
+                    if not isinstance(compact, dict):
+                        compact = {}
+                except (TypeError, ValueError):
+                    compact = {}
+                if compact.get("owner_id") != clean_owner:
+                    compact["owner_id"] = clean_owner
+                    await self._conn.execute(
+                        "UPDATE decision_evaluations SET compact_explanation_json = ? WHERE evaluation_id = ?",
+                        (json.dumps(compact, ensure_ascii=False), r["evaluation_id"]),
+                    )
+            if rows:
+                await self._conn.commit()
 
     @staticmethod
     def _decode_trace_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -904,27 +971,67 @@ class CognitiveStorageMixin:
         self,
         *,
         limit: int = 50,
+        offset: int = 0,
+        trace_id: str | None = None,
         entity_id: str | None = None,
         verdict: str | None = None,
+        decision_type: str | None = None,
     ) -> list[dict[str, Any]]:
         if self._conn is None:
             return []
         clauses: list[str] = []
         params: list[Any] = []
+        if trace_id:
+            clauses.append("trace_id = ?")
+            params.append(trace_id)
         if entity_id:
             clauses.append("entity_id = ?")
             params.append(entity_id)
         if verdict:
             clauses.append("verdict = ?")
             params.append(verdict)
+        if decision_type:
+            clauses.append("decision_type = ?")
+            params.append(decision_type)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(max(1, limit))
+        params.extend([max(1, limit), max(0, int(offset))])
         async with self._conn.execute(
-            f"SELECT * FROM decision_evaluations {where_sql} ORDER BY ts DESC LIMIT ?",
+            f"SELECT * FROM decision_evaluations {where_sql} ORDER BY ts DESC LIMIT ? OFFSET ?",
             tuple(params),
         ) as cur:
             rows = await cur.fetchall()
         return [self._decode_eval_row(dict(r)) for r in rows]
+
+    async def count_decision_evaluations(
+        self,
+        *,
+        trace_id: str | None = None,
+        entity_id: str | None = None,
+        verdict: str | None = None,
+        decision_type: str | None = None,
+    ) -> int:
+        if self._conn is None:
+            return 0
+        clauses: list[str] = []
+        params: list[Any] = []
+        if trace_id:
+            clauses.append("trace_id = ?")
+            params.append(trace_id)
+        if entity_id:
+            clauses.append("entity_id = ?")
+            params.append(entity_id)
+        if verdict:
+            clauses.append("verdict = ?")
+            params.append(verdict)
+        if decision_type:
+            clauses.append("decision_type = ?")
+            params.append(decision_type)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self._conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM decision_evaluations {where_sql}", tuple(params)
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row["cnt"] or 0) if row is not None else 0
 
     @staticmethod
     def _decode_eval_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -1699,6 +1806,55 @@ class CognitiveStorageMixin:
             if cnt > 0:
                 await self._conn.commit()
             return cnt
+
+    async def list_reusable_lessons(
+        self,
+        *,
+        status: str | None = None,
+        domain: str | None = None,
+        entity_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Paginated reusable lessons listing distinguishing candidate/confirmed/stale_review/deactivated/superseded/archived."""
+        if self._conn is None:
+            return [], 0
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if domain:
+            clauses.append("domain = ?")
+            params.append(domain)
+        if entity_id:
+            clauses.append("entity_id = ?")
+            params.append(entity_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self._conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM reusable_lessons {where_sql}", tuple(params)
+        ) as ccur:
+            total = int((await ccur.fetchone())["cnt"] or 0)
+        q_params = [*params, max(1, limit), max(0, int(offset))]
+        async with self._conn.execute(
+            f"SELECT * FROM reusable_lessons {where_sql} ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+            tuple(q_params),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [self._decode_lesson_row(dict(r)) for r in rows], total
+
+    async def get_lesson_status_counts(self) -> dict[str, int]:
+        counts = {s: 0 for s in ("candidate", "confirmed", "stale_review", "deactivated", "superseded", "archived")}
+        if self._conn is None:
+            return counts
+        async with self._conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM reusable_lessons GROUP BY status"
+        ) as cur:
+            for r in await cur.fetchall():
+                st = str(r["status"] or "")
+                if st in counts:
+                    counts[st] = int(r["cnt"] or 0)
+        return counts
 
     async def export_reusable_lessons(self, *, status: str | None = None) -> list[dict[str, Any]]:
         """Export reusable lessons in clean, token-free structured JSON format."""

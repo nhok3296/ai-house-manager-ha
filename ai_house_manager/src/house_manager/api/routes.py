@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
+from house_manager.api.cognitive_routes import cognitive_router
 from house_manager.engines.butler_utilities import ALL_UTILITY_KEYS
 from house_manager.engines.butler_voice import PREVIEW_SCENARIOS, VOICE_STYLES
 from house_manager.engines.notifier import CAMERA_LABELS, FRIENDLY_OVERRIDES
@@ -26,6 +27,7 @@ from house_manager.gui.windows_startup import (
 )
 
 router = APIRouter()
+router.include_router(cognitive_router)
 
 
 def _resolve_web_index() -> Path:
@@ -875,7 +877,9 @@ async def evaluate_manager(manager_name: str, request: Request) -> dict[str, Any
     if manager_name not in sup.managers:
         raise HTTPException(status_code=404, detail=f"Manager '{manager_name}' không tồn tại")
     async with sup._eval_lock:
-        return await sup.run_manager_cycle(manager_name)
+        out = await sup.run_manager_cycle(manager_name)
+    out.pop("_raw_exec_results", None)
+    return out
 
 
 @router.post("/security/verify-camera/{camera_key}")

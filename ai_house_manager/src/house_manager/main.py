@@ -13,6 +13,10 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from house_manager.api.cognitive_routes import (
+    TRUSTED_LOCAL_PEERS as _TRUSTED_LOCAL_PEERS,
+    resolve_request_auth as _resolve_request_auth,
+)
 from house_manager.api.routes import router
 from house_manager.config import AppConfig
 from house_manager.engines.action_gateway import ActionGateway
@@ -124,8 +128,6 @@ def build_supervisor(config: AppConfig) -> Supervisor:
     )
 
 
-_TRUSTED_LOCAL_PEERS: frozenset[str] = frozenset({"127.0.0.1", "::1", "172.30.32.2"})
-
 _EXPENSIVE_API_PREFIXES: tuple[str, ...] = (
     "/ai/",
     "/approvals/",
@@ -137,31 +139,46 @@ _EXPENSIVE_API_PREFIXES: tuple[str, ...] = (
     "/proactive/",
     "/security/",
     "/managers/",
+    "/cognitive/",
 )
 
 
 class _APIRateLimiter:
-    """Bounded per-IP sliding-window HTTP rate limiter protecting API & LLM endpoints from bursts."""
+    """Bounded per-IP sliding-window HTTP rate limiter protecting API, Cognitive & LLM endpoints from bursts."""
 
     def __init__(
         self,
         *,
         general_per_min: int = 240,
         mutation_per_min: int = 60,
+        cognitive_process_per_min: int = 20,
+        cognitive_assert_per_min: int = 30,
         window_sec: float = 60.0,
     ) -> None:
         self.general_per_min = max(0, int(general_per_min))
         self.mutation_per_min = max(0, int(mutation_per_min))
+        self.cognitive_process_per_min = max(0, int(cognitive_process_per_min))
+        self.cognitive_assert_per_min = max(0, int(cognitive_assert_per_min))
         self.window_sec = max(0.05, float(window_sec))
         self._lock = threading.Lock()
         self._hits: dict[tuple[str, str], deque[float]] = {}
 
     def check(self, peer_ip: str, method: str, path: str, now_ts: float | None = None) -> tuple[bool, int]:
         """Return (allowed, retry_after_sec)."""
-        is_mutating = method.upper() in ("POST", "PUT", "PATCH", "DELETE")
-        is_expensive = is_mutating and any(path.startswith(p) for p in _EXPENSIVE_API_PREFIXES)
-        bucket = "mutation" if is_expensive else "general"
-        limit = self.mutation_per_min if is_expensive else self.general_per_min
+        m_up = method.upper()
+        is_mutating = m_up in ("POST", "PUT", "PATCH", "DELETE")
+        if is_mutating and path == "/cognitive/process":
+            bucket = "cognitive_process"
+            limit = self.cognitive_process_per_min
+        elif is_mutating and path == "/cognitive/context/assertion":
+            bucket = "cognitive_assert"
+            limit = self.cognitive_assert_per_min
+        elif is_mutating and any(path.startswith(p) for p in _EXPENSIVE_API_PREFIXES):
+            bucket = "mutation"
+            limit = self.mutation_per_min
+        else:
+            bucket = "general"
+            limit = self.general_per_min
         if limit <= 0:
             return True, 0
         now = float(now_ts) if now_ts is not None else time.time()
@@ -186,29 +203,11 @@ class _APIRateLimiter:
 
 
 def _check_request_auth(request: Request, configured_token: str) -> JSONResponse | None:
-    """Fail-closed API auth middleware trusting ONLY real TCP peer IP (loopback or HA Ingress 172.30.32.2).
-    Never trusts X-Ingress-Path or X-Forwarded-For headers."""
-    peer_ip = (request.client.host if request.client else "").strip()
-    if peer_ip in _TRUSTED_LOCAL_PEERS:
-        return None
-    token = (configured_token or "").strip()
-    if not token:
-        return JSONResponse(
-            status_code=403,
-            content={
-                "detail": (
-                    "Truy cập trực tiếp từ mạng ngoài bị từ chối (fail-closed) khi chưa cấu hình "
-                    "api_secret_token. Hãy truy cập qua Home Assistant Ingress."
-                )
-            },
-        )
-    auth_hdr = (request.headers.get("authorization") or "").strip()
-    if not auth_hdr.lower().startswith("bearer "):
-        return JSONResponse(status_code=401, content={"detail": "Thiếu Bearer Token xác thực."})
-    provided = auth_hdr[7:].strip()
-    if not provided or not hmac.compare_digest(provided, token):
-        return JSONResponse(status_code=401, content={"detail": "API Token không hợp lệ."})
-    return None
+    """Fail-closed API auth wrapper preserving exact backward compatibility."""
+    denied, principal = _resolve_request_auth(request, configured_token)
+    if principal is not None:
+        request.state.auth_principal = principal
+    return denied
 
 
 def create_app() -> FastAPI:
@@ -233,14 +232,24 @@ def create_app() -> FastAPI:
     app.state.api_rate_limiter = _APIRateLimiter(
         general_per_min=int(os.getenv("API_RATE_LIMIT_PER_MIN", "240")),
         mutation_per_min=int(os.getenv("API_MUTATION_RATE_LIMIT_PER_MIN", "60")),
+        cognitive_process_per_min=int(os.getenv("API_COGNITIVE_PROCESS_PER_MIN", "20")),
+        cognitive_assert_per_min=int(os.getenv("API_COGNITIVE_ASSERT_PER_MIN", "30")),
     )
 
     @app.middleware("http")
     async def api_auth_middleware(request: Request, call_next):
         env_token = os.getenv("API_SECRET_TOKEN", "").strip() or config.env.api_secret_token
-        denied = _check_request_auth(request, env_token)
+        scoped_tokens = getattr(app.state, "cognitive_api_tokens", None)
+        if scoped_tokens is None:
+            sup_ref = getattr(app.state, "supervisor", None)
+            sup_cfg = getattr(sup_ref, "config", None) if sup_ref is not None else None
+            if sup_cfg is not None and isinstance(getattr(sup_cfg, "settings", None), dict):
+                scoped_tokens = sup_cfg.settings.get("cognitive_api_tokens")
+        denied, principal = _resolve_request_auth(request, env_token, scoped_tokens=scoped_tokens)
         if denied is not None:
             return denied
+        if principal is not None:
+            request.state.auth_principal = principal
         limiter: _APIRateLimiter | None = getattr(app.state, "api_rate_limiter", None)
         if limiter is not None and request.url.path != "/":
             peer_ip = (request.client.host if request.client else "").strip()

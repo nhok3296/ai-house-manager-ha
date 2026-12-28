@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from typing import Any
 
 from house_manager.config import AppConfig
@@ -1237,10 +1238,12 @@ class Supervisor:
         return False
 
     async def run_manager_cycle(self, manager_name: str, *, trace_id: str | None = None) -> dict[str, Any]:
-        """Run one analyze -> policy -> action cycle for a specific manager."""
+        """Run one analyze -> policy -> action cycle for a specific manager with guaranteed cognitive trace linkage."""
         manager = self.managers.get(manager_name)
         if not manager:
             raise ValueError(f"Unknown manager: {manager_name}")
+        is_standalone = trace_id is None
+        eff_trace_id = trace_id or f"trc_{uuid.uuid4().hex[:12]}"
 
         snapshot = self.context_engine.build_snapshot()
         respect_sec = float(self.config.settings.get("supervisor", {}).get("climate_user_override_respect_sec", 1800))
@@ -1292,7 +1295,16 @@ class Supervisor:
             )
             if self.notifier is not None and self.ai_brain.consecutive_failures >= 2 and not is_quota_err:
                 await self.notifier.report_anomaly("ai_brain", "medium", err_msg)
-            return {"plan": plan_dict, "execution": []}
+            if is_standalone and hasattr(self, "cognitive_orchestrator"):
+                await self.cognitive_orchestrator.record_manager_cycle_trace(
+                    trace_id=eff_trace_id,
+                    manager_name=manager_name,
+                    summary=plan.summary or err_msg,
+                    outcome="error",
+                    exec_results=[],
+                    error=str(plan.error),
+                )
+            return {"plan": plan_dict, "execution": [], "trace_id": eff_trace_id}
 
         if plan.risk_level in ("high", "critical") and self.notifier is not None:
             sum_l = str(plan.summary or "").lower()
@@ -1316,7 +1328,15 @@ class Supervisor:
 
         if plan.no_action_needed or not plan.actions:
             await self.memory_engine.log_decision(plan_dict)
-            return {"plan": plan_dict, "execution": []}
+            if is_standalone and hasattr(self, "cognitive_orchestrator"):
+                await self.cognitive_orchestrator.record_manager_cycle_trace(
+                    trace_id=eff_trace_id,
+                    manager_name=manager_name,
+                    summary=plan.summary or "Không cần hành động",
+                    outcome="no_action_needed",
+                    exec_results=[],
+                )
+            return {"plan": plan_dict, "execution": [], "trace_id": eff_trace_id}
 
         # Always route manager actions through Single Autonomy Gate (3x4x4 matrix + ApprovalQueue + PolicyEngine)
         dispatch_out = await self.dispatch_governed_actions(
@@ -1325,7 +1345,7 @@ class Supervisor:
             origin_grant=self._ai_origin_grant,
             summary=plan.summary or f"Đề xuất từ {manager_name}",
             reason=plan.summary or f"Đề xuất tự động từ {manager_name}",
-            trace_id=trace_id,
+            trace_id=eff_trace_id,
             context_overrides={
                 "climate_user_override_protected": snapshot["climate_user_override_protected"],
                 "fan_user_override_protected": snapshot["fan_user_override_protected"],
@@ -1343,6 +1363,19 @@ class Supervisor:
         if pending_approval is not None:
             plan_dict["pending_approval"] = pending_approval
         await self.memory_engine.log_decision(plan_dict)
+        if is_standalone and hasattr(self, "cognitive_orchestrator"):
+            cyc_outcome = (
+                "pending_approval"
+                if pending_approval is not None and not results
+                else ("executed" if any(r.allowed and r.executed for r in results) else "blocked_safe")
+            )
+            await self.cognitive_orchestrator.record_manager_cycle_trace(
+                trace_id=eff_trace_id,
+                manager_name=manager_name,
+                summary=plan.summary or f"Đề xuất từ {manager_name}",
+                outcome=cyc_outcome,
+                exec_results=results,
+            )
         # Schedule auto-off for deterrent lights turned ON from off -> on by security_manager
         if manager_name == "security_manager":
             auto_off_sec = float(
