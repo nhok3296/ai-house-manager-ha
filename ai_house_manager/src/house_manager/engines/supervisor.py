@@ -186,6 +186,7 @@ class Supervisor:
         self._behavioral_ingest_worker_task: asyncio.Task[None] | None = None
         self._behavioral_ingest_dropped: int = 0
         self._behavioral_ingest_stopping: bool = False
+        self._memory_lifecycle_task: asyncio.Task[None] | None = None
         from house_manager.engines.memory_lifecycle import MemoryLifecycleManager
 
         _ml_cfg = config.settings.get("memory_lifecycle") or {}
@@ -750,6 +751,19 @@ class Supervisor:
                 rem = self._behavioral_ingest_queue.qsize()
                 self._behavioral_ingest_dropped += rem
                 logger.warning("Shutdown behavioral ingest drain timed out; %d queued event(s) dropped.", rem)
+        lc_task = self._memory_lifecycle_task
+        if lc_task is not None and not lc_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(lc_task), timeout=2.0)
+            except asyncio.TimeoutError:
+                logger.warning("Shutdown memory lifecycle wait timed out; cancelling active lifecycle task.")
+                lc_task.cancel()
+                try:
+                    await lc_task
+                except asyncio.CancelledError:
+                    pass
+            except asyncio.CancelledError:
+                pass
         self._stop_event.set()
         self.ha_ws.stop()
         if hasattr(self.event_engine, "stop"):
@@ -759,6 +773,7 @@ class Supervisor:
             self._watchdog_task,
             self._utilities_task,
             self._behavioral_ingest_worker_task,
+            self._memory_lifecycle_task,
             *self._security_auto_off_tasks.values(),
             *list(self._bg_tasks),
         ]
@@ -912,6 +927,28 @@ class Supervisor:
         """Wait for queued behavioral ingest events to drain (used in tests/shutdown)."""
         if not self._behavioral_ingest_queue.empty():
             await asyncio.wait_for(self._behavioral_ingest_queue.join(), timeout=timeout_sec)
+
+    def _trigger_memory_lifecycle_task(self) -> bool:
+        """Trigger at most one non-blocking memory_lifecycle.tick() task when enabled and not stopping."""
+        if not self.memory_lifecycle.enabled:
+            return False
+        if self._stop_event.is_set() or self._behavioral_ingest_stopping:
+            return False
+        if self._memory_lifecycle_task is not None and not self._memory_lifecycle_task.done():
+            return False
+        self._memory_lifecycle_task = asyncio.create_task(
+            self._run_memory_lifecycle_once(),
+            name="memory_lifecycle_tick",
+        )
+        return True
+
+    async def _run_memory_lifecycle_once(self) -> None:
+        try:
+            await self.memory_lifecycle.tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error in background MemoryLifecycleManager tick")
 
     async def sync_ha_states(self) -> bool:
         """Pull full state snapshot from HA REST API."""
@@ -1939,12 +1976,9 @@ class Supervisor:
                 except Exception:
                     logger.exception("Error distilling multi-day habits")
 
-            # 2b-bis. Memory Lifecycle Coordinator (only when memory_lifecycle.enabled is True)
+            # 2b-bis. Memory Lifecycle Coordinator (non-blocking background task when enabled)
             if self.memory_lifecycle.enabled:
-                try:
-                    await self.memory_lifecycle.tick()
-                except Exception:
-                    logger.exception("Error in MemoryLifecycleManager tick")
+                self._trigger_memory_lifecycle_task()
 
             # 2c. Periodic 0-LLM Proactive Intelligence scan (escalates complex faults to Reasoning/Planning/Zalo)
             if (time.time() - last_proactive_scan) >= proactive_interval and self._last_ha_sync_ok:
