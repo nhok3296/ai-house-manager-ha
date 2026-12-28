@@ -79,10 +79,12 @@ async def test_25a_rbac_empty_db_and_no_mutating_methods(
                 h_res = await ing_client.get("/memory/assertions/k1/history", headers=hdrs)
                 assert h_res.status_code == 200 and h_res.json()["items"] == [] and h_res.json()["count"] == 0
 
-            # No POST/PUT/PATCH/DELETE allowed
-            for ep in ("/memory/conflicts", "/memory/drift-events", "/memory/assertions"):
+            # No PUT/PATCH/DELETE allowed; POST on read-only collections -> 405
+            for ep in ("/memory/conflicts", "/memory/drift-events"):
                 for method in ("post", "put", "patch", "delete"):
                     assert (await getattr(ing_client, method)(ep)).status_code == 405
+            for method in ("put", "patch", "delete"):
+                assert (await getattr(ing_client, method)("/memory/assertions")).status_code == 405
     finally:
         await mem.close()
 

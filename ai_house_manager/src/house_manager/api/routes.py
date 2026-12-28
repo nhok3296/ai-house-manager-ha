@@ -6,7 +6,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from house_manager.api.cognitive_routes import (
+    AuthPrincipal,
     SCOPE_PROCESS,
     SCOPE_READ,
     SCOPE_SERVICE_CHAT_UI,
@@ -1408,6 +1409,244 @@ async def get_owner_assertion_history(
             "items": items,
         }
     )
+
+
+class ConflictResolveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resolution: Literal["resolved_keep_left", "resolved_keep_right", "resolved_merged", "dismissed"]
+    resolution_note: str = Field(default="", max_length=500)
+    merged_value: str | None = Field(default=None, max_length=512)
+
+
+class DriftResolveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["accept", "dismiss"]
+    reason: str = Field(default="", max_length=500)
+
+
+class OwnerAssertionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    assertion_key: str = Field(..., min_length=1, max_length=256)
+    assertion_kind: Literal[
+        "temporary_preference",
+        "durable_preference",
+        "manual_lesson_confirmation",
+        "habit_edit",
+        "baseline_protection",
+    ]
+    desired_value: str = Field(..., min_length=1, max_length=512)
+    entity_id: str | None = Field(default=None, max_length=128)
+    room_id: str | None = Field(default=None, max_length=128)
+    period: str | None = Field(default=None, max_length=64)
+    day_type: str | None = Field(default=None, max_length=64)
+    season: str | None = Field(default=None, max_length=64)
+    reason: str = Field(default="", max_length=500)
+    ttl_sec: float | None = None
+    target_ref_type: str | None = Field(default=None, max_length=64)
+    target_ref_id: str | None = Field(default=None, max_length=128)
+
+
+class OwnerAssertionRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="", max_length=500)
+
+
+def _get_governed_memory_conn_lock(request: Request) -> tuple[Any, Any]:
+    sup = request.app.state.supervisor
+    mem = getattr(sup, "memory_engine", None)
+    conn = getattr(mem, "_conn", None) if mem is not None else None
+    lock = getattr(mem, "_write_lock", None) if mem is not None else None
+    if conn is None or lock is None:
+        raise HTTPException(status_code=503, detail="MemoryEngine chưa sẵn sàng.")
+    return conn, lock
+
+
+@router.post("/memory/conflicts/{conflict_id}/resolve")
+async def resolve_memory_conflict(
+    conflict_id: str,
+    body: ConflictResolveRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(_require_human_admin()),
+) -> dict[str, Any]:
+    """Human-verified conflict resolution without mutating the other side's assertions."""
+    import time as _time
+    from house_manager.engines.owner_assertions import (
+        InvalidOwnerAssertionError,
+        OwnerAssertionAuthError,
+        OwnerAssertionEngine,
+    )
+
+    conn, lock = _get_governed_memory_conn_lock(request)
+    eng = OwnerAssertionEngine(conn, lock)
+    try:
+        res = await eng.resolve_conflict(
+            conflict_id,
+            resolution=body.resolution,
+            caller_principal=principal,
+            now_ts=_time.time(),
+            resolution_note=body.resolution_note,
+            merged_value=body.merged_value,
+        )
+    except OwnerAssertionAuthError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except InvalidOwnerAssertionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Lỗi nội bộ khi giải quyết conflict.") from exc
+
+    st = res.get("status")
+    if st == "not_found":
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy conflict '{conflict_id}'.")
+    if st == "already_resolved":
+        raise HTTPException(status_code=409, detail=f"Conflict '{conflict_id}' đã được giải quyết trước đó.")
+    if not res.get("resolved"):
+        raise HTTPException(status_code=500, detail="Không thể lưu quyết định conflict (transaction chưa commit).")
+    return redact_sensitive_payload(res)
+
+
+@router.post("/memory/drift-events/{drift_id}/resolve")
+async def resolve_habit_drift_event(
+    drift_id: str,
+    body: DriftResolveRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(_require_human_admin()),
+) -> dict[str, Any]:
+    """Human-verified habit drift resolution delegating to HabitConsolidationEngine."""
+    import time as _time
+    from house_manager.engines.habit_consolidation import HabitConsolidationEngine
+    from house_manager.engines.owner_assertions import OwnerAssertionAuthError
+
+    conn, lock = _get_governed_memory_conn_lock(request)
+    eng = HabitConsolidationEngine(conn, lock)
+    try:
+        res = await eng.resolve_drift_event(
+            drift_id,
+            action=body.action,
+            caller_principal=principal,
+            now_ts=_time.time(),
+            reason=body.reason,
+        )
+    except OwnerAssertionAuthError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Lỗi nội bộ khi xử lý drift event.") from exc
+
+    st = res.get("status")
+    if st == "not_found":
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy drift event '{drift_id}'.")
+    if st == "already_resolved":
+        raise HTTPException(status_code=409, detail=f"Drift event '{drift_id}' đã được xử lý trước đó.")
+    if not res.get("resolved"):
+        raise HTTPException(status_code=500, detail="Không thể lưu quyết định drift event (transaction chưa commit).")
+    return redact_sensitive_payload(res)
+
+
+@router.post("/memory/assertions", status_code=201)
+async def create_owner_assertion_api(
+    body: OwnerAssertionCreateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(_require_human_admin()),
+) -> dict[str, Any]:
+    """Human-verified manual creation of an owner assertion with server-stamped provenance."""
+    import time as _time
+    from house_manager.engines.owner_assertions import (
+        InvalidOwnerAssertionError,
+        OwnerAssertionAuthError,
+        OwnerAssertionEngine,
+        OwnerAssertionInput,
+    )
+
+    conn, lock = _get_governed_memory_conn_lock(request)
+    eng = OwnerAssertionEngine(conn, lock)
+    try:
+        res = await eng.create_assertion(
+            OwnerAssertionInput(
+                assertion_key=body.assertion_key,
+                assertion_kind=body.assertion_kind,
+                desired_value=body.desired_value,
+                entity_id=body.entity_id,
+                room_id=body.room_id,
+                period=body.period,
+                day_type=body.day_type,
+                season=body.season,
+                reason=body.reason,
+                ttl_sec=body.ttl_sec,
+                target_ref_type=body.target_ref_type,
+                target_ref_id=body.target_ref_id,
+            ),
+            caller_principal=principal,
+            provenance_source="manual_owner_api",
+            now_ts=_time.time(),
+        )
+    except OwnerAssertionAuthError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except InvalidOwnerAssertionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Lỗi nội bộ khi tạo owner assertion.") from exc
+
+    st = res.get("status")
+    if st == "baseline_protection_active":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Assertion key '{body.assertion_key}' đang được bảo vệ bởi baseline_protection.",
+        )
+    if st != "created":
+        raise HTTPException(status_code=500, detail="Không thể tạo owner assertion (transaction chưa commit).")
+    return redact_sensitive_payload(
+        {
+            **res,
+            "provenance_source": "manual_owner_api",
+            "asserted_by": principal.human_id,
+        }
+    )
+
+
+@router.post("/memory/assertions/{assertion_key}/revoke")
+async def revoke_owner_assertion_api(
+    assertion_key: str,
+    request: Request,
+    body: OwnerAssertionRevokeRequest | None = None,
+    principal: AuthPrincipal = Depends(_require_human_admin()),
+) -> dict[str, Any]:
+    """Human-verified revocation of an active owner assertion without deleting history."""
+    import time as _time
+    from house_manager.engines.owner_assertions import (
+        InvalidOwnerAssertionError,
+        OwnerAssertionAuthError,
+        OwnerAssertionEngine,
+    )
+
+    conn, lock = _get_governed_memory_conn_lock(request)
+    eng = OwnerAssertionEngine(conn, lock)
+    try:
+        res = await eng.revoke_assertion_by_key(
+            assertion_key,
+            caller_principal=principal,
+            now_ts=_time.time(),
+            reason=body.reason if body is not None else "",
+        )
+    except OwnerAssertionAuthError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except InvalidOwnerAssertionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Lỗi nội bộ khi thu hồi owner assertion.") from exc
+
+    st = res.get("status")
+    if st == "not_found":
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy assertion '{assertion_key}'.")
+    if st == "already_inactive":
+        raise HTTPException(status_code=409, detail=f"Assertion '{assertion_key}' không còn trạng thái active.")
+    if not res.get("revoked"):
+        raise HTTPException(status_code=500, detail="Không thể thu hồi owner assertion (transaction chưa commit).")
+    return redact_sensitive_payload(res)
 
 
 class ReasonRequest(BaseModel):

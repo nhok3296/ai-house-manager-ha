@@ -145,7 +145,7 @@ class OwnerAssertionEngine:
             # 2. Supersede any active assertions sharing assertion_key and record conflict history
             async with tx_conn.execute(
                 """
-                SELECT assertion_id, desired_value, provenance_source
+                SELECT assertion_id, assertion_kind, desired_value, provenance_source
                 FROM owner_assertions
                 WHERE assertion_key = ? AND status = 'active'
                 ORDER BY asserted_at ASC
@@ -153,6 +153,15 @@ class OwnerAssertionEngine:
                 (key,),
             ) as cur:
                 prior_rows = [dict(r) for r in await cur.fetchall()]
+
+            if kind != "baseline_protection" and any(
+                str(old["assertion_kind"]) == "baseline_protection" for old in prior_rows
+            ):
+                return "commit", {
+                    "status": "baseline_protection_active",
+                    "assertion_key": key,
+                    "created": False,
+                }
 
             superseded_ids: list[str] = []
             conflicts_logged: list[str] = []
@@ -337,6 +346,157 @@ class OwnerAssertionEngine:
         if res["outcome"] == "committed":
             return dict(res.get("payload") or {})
         return {"status": "revoke_failed", "revoked": False, "error_code": str(res.get("error_code") or res["outcome"])}
+
+    async def revoke_assertion_by_key(
+        self,
+        assertion_key: str,
+        *,
+        caller_principal: AuthPrincipal | None,
+        now_ts: Any,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Revoke the active owner assertion matching assertion_key without deleting history."""
+        key = (assertion_key or "").strip()
+        if not key:
+            raise InvalidOwnerAssertionError("assertion_key_required")
+        revoked_by, _ = verify_owner_assertion_principal(caller_principal, assertion_kind="habit_edit")
+        now_ep, _ = validate_and_normalize_ts(now_ts, label="now_ts")
+
+        async def _tx(tx_conn: aiosqlite.Connection) -> tuple[str, dict[str, Any]]:
+            require_active_tx(tx_conn)
+            async with tx_conn.execute(
+                """
+                SELECT assertion_id, status
+                FROM owner_assertions
+                WHERE assertion_key = ?
+                ORDER BY asserted_at DESC, assertion_id DESC
+                """,
+                (key,),
+            ) as cur:
+                rows = [dict(r) for r in await cur.fetchall()]
+            if not rows:
+                return "commit", {"status": "not_found", "assertion_key": key, "revoked": False}
+
+            active_row = next((r for r in rows if str(r["status"]) == "active"), None)
+            if active_row is None:
+                return "commit", {
+                    "status": "already_inactive",
+                    "assertion_key": key,
+                    "current_status": str(rows[0]["status"]),
+                    "revoked": False,
+                }
+
+            aid = str(active_row["assertion_id"])
+            cur = await tx_conn.execute(
+                """
+                UPDATE owner_assertions
+                SET status = 'revoked',
+                    reason = CASE WHEN length(trim(?)) > 0 THEN ? ELSE reason END,
+                    updated_at = ?
+                WHERE assertion_id = ? AND status = 'active'
+                """,
+                (reason, reason, now_ep, aid),
+            )
+            if int(cur.rowcount or 0) == 0:
+                return "commit", {"status": "already_inactive", "assertion_key": key, "revoked": False}
+            return "commit", {
+                "status": "revoked",
+                "assertion_id": aid,
+                "assertion_key": key,
+                "revoked_by": revoked_by,
+                "revoked_at": now_ep,
+                "revoked": True,
+            }
+
+        res = await run_tx_retry(self._conn, self._lock, _tx)
+        if res["outcome"] == "committed":
+            return dict(res.get("payload") or {})
+        return {"status": "revoke_failed", "revoked": False, "error_code": str(res.get("error_code") or res["outcome"])}
+
+    async def resolve_conflict(
+        self,
+        conflict_id: str,
+        *,
+        resolution: str,
+        caller_principal: AuthPrincipal | None,
+        now_ts: Any,
+        resolution_note: str = "",
+        merged_value: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve an open memory_conflicts row with Human Principal verification inside a transaction."""
+        res_choice = (resolution or "").strip()
+        allowed_resolutions = {"resolved_keep_left", "resolved_keep_right", "resolved_merged", "dismissed"}
+        if res_choice not in allowed_resolutions:
+            raise InvalidOwnerAssertionError(f"invalid_conflict_resolution:{resolution!r}")
+
+        mv_clean: str | None = None
+        if res_choice == "resolved_merged":
+            mv_clean = (merged_value or "").strip()
+            if not mv_clean or len(mv_clean) > 512:
+                raise InvalidOwnerAssertionError("merged_value_required_for_resolved_merged")
+        elif merged_value is not None:
+            raise InvalidOwnerAssertionError("merged_value_only_allowed_for_resolved_merged")
+
+        resolved_by, _ = verify_owner_assertion_principal(caller_principal, assertion_kind="habit_edit")
+        now_ep, _ = validate_and_normalize_ts(now_ts, label="now_ts")
+
+        note_clean = (resolution_note or "").strip()[:500]
+        if res_choice == "resolved_merged" and mv_clean is not None:
+            persisted_note = f"merged_value={mv_clean}" + (f"; {note_clean}" if note_clean else "")
+        else:
+            persisted_note = note_clean
+
+        async def _tx(tx_conn: aiosqlite.Connection) -> tuple[str, dict[str, Any]]:
+            require_active_tx(tx_conn)
+            async with tx_conn.execute(
+                "SELECT conflict_id, status FROM memory_conflicts WHERE conflict_id = ?",
+                (conflict_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return "commit", {"status": "not_found", "conflict_id": conflict_id, "resolved": False}
+            if str(row["status"]) != "open":
+                return "commit", {
+                    "status": "already_resolved",
+                    "conflict_id": conflict_id,
+                    "current_status": str(row["status"]),
+                    "resolved": False,
+                }
+
+            cur = await tx_conn.execute(
+                """
+                UPDATE memory_conflicts
+                SET status = ?,
+                    resolution_note = ?,
+                    resolved_by = ?,
+                    resolved_at = ?,
+                    updated_at = ?
+                WHERE conflict_id = ? AND status = 'open'
+                """,
+                (res_choice, persisted_note, resolved_by, now_ep, now_ep, conflict_id),
+            )
+            if int(cur.rowcount or 0) == 0:
+                return "commit", {
+                    "status": "already_resolved",
+                    "conflict_id": conflict_id,
+                    "resolved": False,
+                }
+            payload: dict[str, Any] = {
+                "status": res_choice,
+                "conflict_id": conflict_id,
+                "resolved": True,
+                "resolved_by": resolved_by,
+                "resolved_at": now_ep,
+                "resolution_note": persisted_note,
+            }
+            if mv_clean is not None:
+                payload["merged_value"] = mv_clean
+            return "commit", payload
+
+        res = await run_tx_retry(self._conn, self._lock, _tx)
+        if res["outcome"] == "committed":
+            return dict(res.get("payload") or {})
+        return {"status": "resolve_failed", "resolved": False, "error_code": str(res.get("error_code") or res["outcome"])}
 
     async def expire_stale_temporary_assertions(self, *, now_ts: Any) -> dict[str, Any]:
         """Mark expired temporary_preference assertions as status='expired'."""
