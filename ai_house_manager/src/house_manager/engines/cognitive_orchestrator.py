@@ -104,6 +104,8 @@ class CognitiveOrchestrator:
 
         if routing.profile in (PROFILE_FAST_CLARIFY, PROFILE_FAST_REFUSE_OR_DEFER):
             reply, is_ref = str(routing.refusal_or_clarify_text or routing.reason), routing.profile == PROFILE_FAST_REFUSE_OR_DEFER
+            if hasattr(sup, "task_tracker"):
+                sup.task_tracker.start_or_update_task(session_id, intent=routing.profile, missing_slots=[] if is_ref else ["clarification"])
             await self._save_trace(trace_id=trace_id, t0=t0, routing=routing, input_summary=msg_clean, outcome="blocked_safe" if is_ref else "needs_clarification", confidence=0.95, sit_ctx=sit_ctx, dq=dq, stages_run=[*stages, "DECIDE", "REFLECT"], non_exec_verdict=("blocked_safe" if is_ref else "needs_clarification", "safety_refusal" if is_ref else "clarify", routing.reason), owner_id=owner_id)
             if hasattr(sup.memory_engine, "log_chat_message"):
                 await sup.memory_engine.log_chat_message("assistant", reply, session_id=session_id, metadata={"trace_id": trace_id, "pipeline_profile": routing.profile})
@@ -160,6 +162,8 @@ class CognitiveOrchestrator:
         stages.append("REFLECT")
         refs = self._reflect_exec(exec_res, trace_id, msg_clean)
         outcome = "error" if res.get("error") else ("pending_approval" if pending_approval else (refs[0]["verdict"] if refs else "advisory"))
+        if hasattr(sup, "task_tracker"):
+            sup.task_tracker.record_step_outcome(session_id, step_ok=not bool(res.get("error")), verified=bool(exec_res and all(getattr(r, "verified", False) for r in exec_res)), failure_reason=str(res.get("error")) if res.get("error") else None)
         await self._save_trace(trace_id=trace_id, t0=t0, routing=routing, input_summary=msg_clean, outcome=outcome, confidence=0.85 if not res.get("error") else 0.25, sit_ctx=sit_ctx, dq=dq, stages_run=stages, exec_results=exec_res, extra_unknowns=[str(res["error"])] if res.get("error") else None, non_exec_verdict=("advisory", "advisory", reply[:200]) if not exec_res and pending_approval is None else None, owner_id=owner_id)
         return self._chat_resp(reply, trace_id=trace_id, profile=routing.profile, t0=t0, pref=pref, actions=exec_dicts, pending=pending_approval, vision=vision_out, provider=str(res.get("provider_used") or ""), model=str(res.get("model_used") or ""), error=res.get("error"))
 

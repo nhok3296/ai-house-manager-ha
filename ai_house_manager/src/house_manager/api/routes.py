@@ -929,6 +929,55 @@ async def get_proactive_decisions_api(request: Request) -> dict[str, Any]:
     return redact_sensitive_payload(sup.proactive_engine.get_proactive_stats())
 
 
+class FamilyItemCreateRequest(BaseModel):
+    visibility: str = "shared_family"
+    category: str = "note"
+    title: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+@router.get("/family/items")
+async def list_family_items_api(
+    request: Request,
+    category: str | None = None,
+    visibility: str | None = None,
+    limit: int = 50,
+    principal: AuthPrincipal = Depends(_require_scope(SCOPE_READ)),
+) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        res = await sup.family_intelligence.list_items(
+            principal, category=category, visibility=visibility, limit=limit
+        )
+        return redact_sensitive_payload(res)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/family/items")
+async def create_family_item_api(
+    body: FamilyItemCreateRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(_require_scope(SCOPE_READ)),
+) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    try:
+        res = await sup.family_intelligence.create_item(
+            principal,
+            visibility=body.visibility,
+            category=body.category,
+            title=body.title,
+            payload=body.payload,
+        )
+        return redact_sensitive_payload(res)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 _LIFECYCLE_TRIGGER_SOURCES: tuple[str, ...] = (
     "lifecycle_rollup",
     "lifecycle_seal",
