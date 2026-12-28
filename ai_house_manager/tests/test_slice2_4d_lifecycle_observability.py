@@ -81,6 +81,11 @@ async def test_24da_rbac_service_principal_empty_db_and_no_mutating_methods(
             assert st["db_available"] is True
             assert st["runtime"]["enabled"] is False
             assert st["runtime"]["last_tick_status"] == "never_run"
+            assert st["runtime"]["last_tick_at"] is None
+            assert st["runtime"]["last_success_at"] is None
+            assert st["runtime"]["startup_delay_sec"] == 60.0
+            assert st["runtime"]["rollup_interval_sec"] == 21600.0
+            assert st["runtime"]["daily_interval_sec"] == 86400.0
             assert st["db_history"]["months"] == {"open": 0, "sealed": 0}
             assert st["db_history"]["quarantine_count"] == 0
             assert st["db_history"]["open_conflicts"] == 0
@@ -115,19 +120,37 @@ async def test_24da_runtime_states_disabled_running_success_failure_and_readonly
     mem = MemoryEngine(db_path=str(tmp_path / "obs_states.db"))
     await mem.initialize()
     try:
-        # 1. Disabled state after tick()
-        ml = MemoryLifecycleManager(mem, enabled=False, started_at_ts=0.0)
+        # 1. Disabled / startup_delay skip states must NOT update last_success_at
+        ml = MemoryLifecycleManager(
+            mem,
+            enabled=False,
+            started_at_ts=1_780_000_000.0,
+            startup_delay_sec=30.0,
+            rollup_interval_sec=7200.0,
+            daily_interval_sec=43200.0,
+        )
+        assert ml.get_runtime_status()["last_tick_status"] == "never_run"
+        assert ml.get_runtime_status()["last_success_at"] is None
+
         await ml.tick(now_ts=1_780_000_000.0)
         assert ml.get_runtime_status()["last_tick_status"] == "disabled"
+        assert ml.get_runtime_status()["last_success_at"] is None
 
-        # 2. Enabled -> success
         ml.enabled = True
-        now_ep = 1_780_000_000.0
+        await ml.tick(now_ts=1_780_000_010.0)
+        assert ml.get_runtime_status()["last_tick_status"] == "startup_delay"
+        assert ml.get_runtime_status()["last_success_at"] is None
+
+        # 2. Enabled -> success updates BOTH last_tick_at and last_success_at
+        now_ep = 1_780_000_100.0
         res_ok = await ml.tick(now_ts=now_ep)
         assert res_ok["status"] == "ok"
-        assert ml.get_runtime_status()["last_tick_status"] == "ok"
+        rt_ok = ml.get_runtime_status()
+        assert rt_ok["last_tick_status"] == "success"
+        assert rt_ok["last_tick_at"] == now_ep
+        assert rt_ok["last_success_at"] == now_ep
 
-        # 3. Failure (partial_failed) with sensitive token in error -> runtime != DB history & redacted
+        # 3. Failure (partial_failed & failed) with sensitive token -> does NOT update last_success_at
         with patch.object(
             BehavioralRollupEngine,
             "purge_expired_months",
@@ -135,6 +158,29 @@ async def test_24da_runtime_states_disabled_running_success_failure_and_readonly
         ):
             res_fail = await ml.tick(now_ts=now_ep + 90_000.0)
         assert res_fail["status"] == "partial_failed"
+        rt_pf = ml.get_runtime_status()
+        assert rt_pf["last_tick_status"] == "partial_failed"
+        assert rt_pf["last_tick_at"] == now_ep + 90_000.0
+        assert rt_pf["last_success_at"] == now_ep
+
+        with patch(
+            "house_manager.engines.memory_lifecycle.BehavioralRollupEngine",
+            side_effect=RuntimeError("hard crash"),
+        ):
+            with pytest.raises(RuntimeError, match="hard crash"):
+                await ml.tick(now_ts=now_ep + 95_000.0)
+        rt_hard = ml.get_runtime_status()
+        assert rt_hard["last_tick_status"] == "failed"
+        assert rt_hard["last_tick_at"] == now_ep + 95_000.0
+        assert rt_hard["last_success_at"] == now_ep
+
+        # Re-trigger partial_failed so status API asserts redacted error + preserved last_success_at
+        with patch.object(
+            BehavioralRollupEngine,
+            "purge_expired_months",
+            side_effect=RuntimeError("boom api_key=sk-secret-999999"),
+        ):
+            await ml.tick(now_ts=now_ep + 100_000.0)
 
         # 4. Simulated running task + held lock
         gate = asyncio.Event()
@@ -165,6 +211,10 @@ async def test_24da_runtime_states_disabled_running_success_failure_and_readonly
                 assert data["runtime"]["task_running"] is True
                 assert data["runtime"]["lock_held"] is True
                 assert data["runtime"]["last_tick_status"] == "partial_failed"
+                assert data["runtime"]["last_success_at"] == now_ep
+                assert data["runtime"]["startup_delay_sec"] == 30.0
+                assert data["runtime"]["rollup_interval_sec"] == 7200.0
+                assert data["runtime"]["daily_interval_sec"] == 43200.0
                 assert data["runtime"]["ingest_queue"]["dropped_count"] == 2
                 # Secret in error must be redacted, not leaked verbatim
                 err_text = " ".join(data["runtime"]["last_tick_errors"])

@@ -53,17 +53,21 @@ class MemoryLifecycleManager:
         )
         self._lifecycle_lock: asyncio.Lock = asyncio.Lock()
         self._last_tick_at: float | None = None
+        self._last_success_at: float | None = None
         self._last_tick_status: str = "never_run"
         self._last_tick_errors: list[str] = []
 
     def _record_runtime_state(self, status: str, *, at_ep: float | None = None, errors: list[str] | None = None) -> None:
-        self._last_tick_at = (
+        ts_val = (
             float(at_ep)
             if at_ep is not None
             else datetime.datetime.now(tz=LOGICAL_DAY_TZ).timestamp()
         )
+        self._last_tick_at = ts_val
         self._last_tick_status = str(status)
         self._last_tick_errors = [str(e)[:256] for e in (errors or [])[:10]]
+        if self._last_tick_status == "success":
+            self._last_success_at = ts_val
 
     def get_runtime_status(self) -> dict[str, Any]:
         """Return process-local runtime state of MemoryLifecycleManager (read-only)."""
@@ -75,6 +79,7 @@ class MemoryLifecycleManager:
             "started_at_ep": self._started_at_ep,
             "lock_held": self._lifecycle_lock.locked(),
             "last_tick_at": self._last_tick_at,
+            "last_success_at": self._last_success_at,
             "last_tick_status": self._last_tick_status,
             "last_tick_errors": list(self._last_tick_errors),
         }
@@ -172,8 +177,12 @@ class MemoryLifecycleManager:
             current_ld, _ = compute_cutoff_ym_py(now_ep, retention_months=0)
             current_ym = current_ld[:7]
 
-            rollup_engine = BehavioralRollupEngine(conn, lock)
-            consolidation_engine = HabitConsolidationEngine(conn, lock)
+            try:
+                rollup_engine = BehavioralRollupEngine(conn, lock)
+                consolidation_engine = HabitConsolidationEngine(conn, lock)
+            except Exception as exc:
+                self._record_runtime_state("failed", at_ep=now_ep, errors=[str(exc)])
+                raise
 
             report: dict[str, Any] = {
                 "status": "ok",
@@ -340,8 +349,9 @@ class MemoryLifecycleManager:
 
             if report["errors"] and report["status"] == "ok":
                 report["status"] = "partial_failed"
+            runtime_status = "success" if report["status"] == "ok" else str(report["status"])
             self._record_runtime_state(
-                str(report["status"]),
+                runtime_status,
                 at_ep=now_ep,
                 errors=report["errors"],
             )

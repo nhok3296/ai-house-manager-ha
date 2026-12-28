@@ -826,6 +826,7 @@ async def get_memory_lifecycle_status(request: Request) -> dict[str, Any]:
             "started_at_ep": None,
             "lock_held": False,
             "last_tick_at": None,
+            "last_success_at": None,
             "last_tick_status": "unavailable",
             "last_tick_errors": [],
         }
