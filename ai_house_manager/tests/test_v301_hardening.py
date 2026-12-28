@@ -435,7 +435,7 @@ async def test_security_api_rate_limit_no_retry_remote_protocol_and_autonomy_gat
     gate_empty = bind_test_gate(gw_empty)
     r_unsynced = await gate_execute(
         gate_empty,
-        [ProposedAction(domain="light", service="turn_off", entity_id="light.pk")],
+        [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="api_gateway")],
         mode="full_auto",
         server_origin="user_direct_ui",
     )
@@ -447,7 +447,7 @@ async def test_security_api_rate_limit_no_retry_remote_protocol_and_autonomy_gat
     gate = bind_test_gate(gw)
     r_unavail = await gate_execute(
         gate,
-        [ProposedAction(domain="switch", service="turn_off", entity_id="switch.ct_nuocnong")],
+        [ProposedAction(domain="switch", service="turn_off", entity_id="switch.ct_nuocnong", manager="api_gateway")],
         mode="full_auto",
         server_origin="user_direct_ui",
     )

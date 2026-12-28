@@ -502,6 +502,7 @@ async def test_integration_chat_multi_action_auth_killswitch_ha_disconnect_and_w
     ha_online = True
     template_online = True
     ha_states = {
+        "person.nguyen": {"entity_id": "person.nguyen", "state": "not_home", "attributes": {"friendly_name": "Nguyễn"}},
         "light.ai_1": {"entity_id": "light.ai_1", "state": "on", "attributes": {"friendly_name": "Đèn AI 1"}},
         "light.ai_2": {"entity_id": "light.ai_2", "state": "on", "attributes": {"friendly_name": "Đèn AI 2"}},
         "light.sec_llm": {"entity_id": "light.sec_llm", "state": "off", "attributes": {"friendly_name": "Đèn LLM"}},
@@ -609,14 +610,14 @@ async def test_integration_chat_multi_action_auth_killswitch_ha_disconnect_and_w
                 ProposedAction(domain="light", service="turn_off", entity_id="light.ai_2", manager="home_manager"),
             ],
             mode="full_auto",
-            server_origin="user_direct_ui",
+            server_origin="ai_proactive",
         )
         assert all(r.allowed and r.executed for r in r_fill)
         r_sec_llm = await gate_execute(
             sup.autonomy_gate,
             [ProposedAction(domain="light", service="turn_on", entity_id="light.sec_llm", manager="security_manager")],
             mode="full_auto",
-            server_origin="user_direct_ui",
+            server_origin="ai_proactive",
         )
         assert r_sec_llm[0].allowed is False and "ai" in r_sec_llm[0].policy_reason.lower()
         r_det_on = await gate_execute(

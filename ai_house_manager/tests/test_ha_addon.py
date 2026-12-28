@@ -247,7 +247,7 @@ async def test_action_gateway_handles_silent_read_timeout_and_formats_error() ->
     gate_ok = bind_test_gate(gw_ok)
     res_ok = await gate_execute(
         gate_ok,
-        [ProposedAction(domain="fan", service="turn_off", entity_id="fan.bedroom_fan")],
+        [ProposedAction(domain="fan", service="turn_off", entity_id="fan.bedroom_fan", manager="api_gateway")],
         mode="full_auto",
         server_origin="user_direct_ui",
     )
@@ -269,7 +269,7 @@ async def test_action_gateway_handles_silent_read_timeout_and_formats_error() ->
     gate_fail = bind_test_gate(gw_fail)
     res_fail = await gate_execute(
         gate_fail,
-        [ProposedAction(domain="fan", service="turn_off", entity_id="fan.bedroom_fan")],
+        [ProposedAction(domain="fan", service="turn_off", entity_id="fan.bedroom_fan", manager="api_gateway")],
         mode="full_auto",
         server_origin="user_direct_ui",
     )
@@ -647,7 +647,7 @@ async def test_v203_sqlite_prune_policy_hvac_notifier_dedup_kw_and_nonblocking_w
     gate = bind_test_gate(gw)
     res_slow = await gate_execute(
         gate,
-        [ProposedAction(domain="climate", service="set_temperature", entity_id="climate.bed_ac", data={"temperature": 27.0})],
+        [ProposedAction(domain="climate", service="set_temperature", entity_id="climate.bed_ac", data={"temperature": 27.0}, manager="api_gateway")],
         mode="full_auto",
         server_origin="user_direct_ui",
     )
@@ -745,7 +745,7 @@ async def test_v204_cover_position_verify_and_vision_only_security_no_text_repea
     cov_gate = bind_test_gate(cov_gw)
     cov_res = await gate_execute(
         cov_gate,
-        [ProposedAction(domain="cover", service="open_cover", entity_id="cover.rem_nguyen", expected_state="open")],
+        [ProposedAction(domain="cover", service="open_cover", entity_id="cover.rem_nguyen", expected_state="open", manager="api_gateway")],
         mode="full_auto",
         server_origin="user_direct_ui",
     )
@@ -2596,6 +2596,11 @@ async def test_v261_ai_primary_vs_backup_source_in_decisions_and_actions(tmp_pat
     ctx = ContextEngine(house_profile=cfg.house_profile)
     ctx.load_all_states(
         [
+            {"entity_id": "person.nguyen", "state": "home", "attributes": {"friendly_name": "Nguyễn"}},
+            {"entity_id": "sensor.inverter_battery", "state": "80", "attributes": {"unit_of_measurement": "%"}},
+            {"entity_id": "sensor.inverter_battery_power", "state": "0.5", "attributes": {"unit_of_measurement": "kW"}},
+            {"entity_id": "sensor.inverter_pv_total_power", "state": "1200", "attributes": {"unit_of_measurement": "W"}},
+            {"entity_id": "sensor.inverter_load_power", "state": "1000", "attributes": {"unit_of_measurement": "W"}},
             {"entity_id": "light.den_downlight", "state": "on", "attributes": {"friendly_name": "Đèn trần phòng khách"}},
             {"entity_id": "fan.livingroom_fan", "state": "on", "attributes": {"friendly_name": "Quạt phòng khách"}},
         ]
@@ -2615,7 +2620,7 @@ async def test_v261_ai_primary_vs_backup_source_in_decisions_and_actions(tmp_pat
             sup.autonomy_gate,
             [ProposedAction(domain="light", service="turn_off", entity_id="light.den_downlight", reason="Tắt thử primary", manager="home_manager")],
             mode="full_auto",
-            server_origin="user_direct_ui",
+            server_origin="ai_proactive",
             ai_meta={"provider": "ai_proxy_router", "model": "auto-ai", "used_fallback": False},
         )
         await mem.log_decision(
@@ -2636,7 +2641,7 @@ async def test_v261_ai_primary_vs_backup_source_in_decisions_and_actions(tmp_pat
             sup.autonomy_gate,
             [ProposedAction(domain="fan", service="turn_off", entity_id="fan.livingroom_fan", reason="Tắt thử backup", manager="energy_manager")],
             mode="full_auto",
-            server_origin="user_direct_ui",
+            server_origin="ai_proactive",
             ai_meta={"provider": "ollama", "model": "qwen2.5:7b", "used_fallback": True},
         )
         await mem.log_decision(
@@ -3001,7 +3006,7 @@ async def test_v263_isolated_buckets_atomic_reservation_detached_utilities_and_n
             gate,
             [ProposedAction(domain="light", service="turn_off", entity_id="light.ai_7", manager="energy_manager")],
             mode="full_auto",
-            server_origin="user_direct_ui",
+            server_origin="ai_proactive",
         )
         assert ai_extra[0].allowed is False  # AI bucket still full
 

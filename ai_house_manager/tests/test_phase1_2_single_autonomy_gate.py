@@ -51,7 +51,12 @@ from house_manager.engines.action_gateway import (
 )
 from house_manager.engines.ai_brain import AIBrain, VisionVerificationResult
 from house_manager.engines.approval_queue import ApprovalQueue
-from house_manager.engines.autonomy_gate import SingleAutonomyGate
+from house_manager.engines.autonomy_gate import (
+    OriginGrant,
+    OriginSpoofingError,
+    SingleAutonomyGate,
+)
+from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.event_engine import EventEngine
 from house_manager.engines.memory_engine import MemoryEngine
@@ -305,6 +310,8 @@ def test_ast_no_unauthorized_action_gateway_calls_or_phase1_3_leaks() -> None:
                 violations.append(f"{rel}:{node.lineno} unauthorized call to bind_single_gate")
             if attr_name == "bind_to_gateway" and rel != "engines/supervisor.py":
                 violations.append(f"{rel}:{node.lineno} unauthorized call to bind_to_gateway")
+            if attr_name == "issue_origin_grants" and rel != "engines/supervisor.py":
+                violations.append(f"{rel}:{node.lineno} unauthorized call to issue_origin_grants")
             if attr_name in protected_methods:
                 # PlanningEngine.rollback_plan is an orchestration facade delegating to autonomy_gate.execute_rollback
                 if attr_name == "rollback_plan" and rel == "api/routes.py" and "planning_engine" in target_hint:
@@ -313,6 +320,20 @@ def test_ast_no_unauthorized_action_gateway_calls_or_phase1_3_leaks() -> None:
                     violations.append(f"{rel}:{node.lineno} unauthorized call to {target_hint}.{attr_name}()")
 
     assert violations == [], f"Unauthorized ActionGateway/bind calls detected:\n" + "\n".join(violations)
+
+    # Extra anti-spoofing AST/source checks: untrusted/AI modules must NEVER reference elevated origins/grants
+    for rel_mod in (
+        "engines/proactive_engine.py",
+        "engines/planning_engine.py",
+        "api/routes.py",
+        "managers/home_manager.py",
+        "managers/energy_manager.py",
+        "managers/security_manager.py",
+        "managers/environment_manager.py",
+    ):
+        src_text = (SRC_ROOT / rel_mod).read_text(encoding="utf-8")
+        for forbidden_tok in ("user_preset_rule", "_preset_origin_grant", "_ui_origin_grant", "issue_origin_grants"):
+            assert forbidden_tok not in src_text, f"{rel_mod} must not reference '{forbidden_tok}'"
 
     # Extra boundary checks on approval_queue.py & butler_utilities.py
     aq_src = (SRC_ROOT / "engines" / "approval_queue.py").read_text(encoding="utf-8")
@@ -878,10 +899,9 @@ async def test_governed_rollback_checks_kill_switch_observe_live_state_and_expir
     sup.set_mode("full_auto")
 
     try:
-        # Execute an initial action via SingleAutonomyGate: light.pk on -> off
-        out = await sup.dispatch_governed_actions(
-            [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="api_gateway")],
-            server_origin="user_direct_ui",
+        # Execute an initial action via SingleAutonomyGate (authenticated UI path): light.pk on -> off
+        out = await sup.dispatch_user_ui_action(
+            ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="api_gateway"),
             summary="Tắt đèn khách",
         )
         assert out["exec_results"][0].verified is True
@@ -926,6 +946,376 @@ async def test_governed_rollback_checks_kill_switch_observe_live_state_and_expir
         assert rb_ok.allowed is True and rb_ok.executed is True and rb_ok.verified is True
         assert states["light.pk"]["state"] == "on"
         assert sup.autonomy_gate.get_stats()["counts"]["rollback_calls"] == 5
+    finally:
+        await sup.stop()
+        await mem.close()
+        await ha.close()
+
+
+# =====================================================================
+# 7. Point A — Rollback Strictly Requires verified_ok Execution Record
+# =====================================================================
+@pytest.mark.asyncio
+async def test_rollback_requires_verified_ok_execution_record_all_4_cases_and_manual_override_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicitly tests all 4 required execution-record rollback cases + newer manual override guard:
+    1. No execution record -> returns None (0 HA calls).
+    2. verified=NULL (in-flight RAM AND persisted SQLite NULL row) -> BLOCKED (0 HA calls).
+    3. verified=0 (real unverified execution, both RAM & SQLite after restart) -> BLOCKED (0 HA calls).
+    4. verified=1 but > 60 minutes old (both RAM & persisted SQLite) -> BLOCKED (0 HA calls).
+    5. verified=1 <= 60 min BUT newer user manual override recorded -> BLOCKED (0 HA calls).
+    6. ONLY verified=1 <= 60 min + live state unchanged + no newer manual override succeeds!
+    """
+    states: dict[str, dict[str, Any]] = {
+        "light.never_run": {"entity_id": "light.never_run", "state": "off", "attributes": {}},
+        "light.null_ram": {"entity_id": "light.null_ram", "state": "off", "attributes": {}},
+        "light.null_db": {"entity_id": "light.null_db", "state": "off", "attributes": {}},
+        "light.unverified": {"entity_id": "light.unverified", "state": "on", "attributes": {}},
+        "light.expired_db": {"entity_id": "light.expired_db", "state": "off", "attributes": {}},
+        "light.manual_ov": {"entity_id": "light.manual_ov", "state": "off", "attributes": {}},
+        "light.valid_ok": {"entity_id": "light.valid_ok", "state": "on", "attributes": {}},
+    }
+
+    # Custom mock HA where `light.unverified` ignores turn_off (stays 'on' so verify_entity_state -> verified=False)
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path.startswith("/api/services/"):
+            dom, srv = path[len("/api/services/") :].split("/", 1)
+            body = json.loads(request.content.decode("utf-8") or "{}")
+            calls.append((dom, srv, dict(body)))
+            eid = body.get("entity_id")
+            if eid and eid in states and eid != "light.unverified":
+                states[eid] = {**states[eid], "state": "on" if srv == "turn_on" else "off"}
+            return httpx.Response(200, json=[])
+        if request.method == "GET" and path.startswith("/api/states/"):
+            eid = path[len("/api/states/") :]
+            return httpx.Response(200, json=states.get(eid, {"entity_id": eid, "state": "off", "attributes": {}}))
+        return httpx.Response(404, json={})
+
+    ha = HARestClient("http://ha.local:8123", "tok")
+    ha._client = httpx.AsyncClient(base_url="http://ha.local:8123", transport=httpx.MockTransport(_handler))
+
+    cfg_dir = tmp_path / "cfg_rb_ver"
+    cfg_dir.mkdir()
+    for fname in ("settings.yaml", "policies.yaml", "house_profile.yaml"):
+        (cfg_dir / fname).write_text((ADDON_ROOT / "config" / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_DIR", str(cfg_dir))
+    cfg = AppConfig(base_dir=tmp_path)
+    cfg.policies.setdefault("limits", {})["action_cooldown_sec"] = 0
+
+    ctx = ContextEngine(house_profile={})
+    ctx.load_all_states(list(states.values()))
+    gw = ActionGateway(ha, PolicyEngine(cfg.policies), ctx, verify_timeout_sec=0.12, verify_poll_interval_sec=0.02)
+    db_path = tmp_path / "rb_verify.db"
+    mem = MemoryEngine(db_path)
+    await mem.initialize()
+    sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem)  # type: ignore[arg-type]
+    sup._last_ha_sync_ok = True
+    sup.set_mode("full_auto")
+
+    try:
+        # Case 1: No execution record at all -> None, 0 HA calls
+        rb_none = await sup.autonomy_gate.execute_rollback(entity_id="light.never_run", mode="full_auto")
+        assert rb_none is None
+        assert len(calls) == 0
+
+        # Case 2a: verified=NULL in RAM (in-flight / interrupted_unknown) -> BLOCKED, 0 HA calls
+        sup.action_gateway._recent_ai_targets["light.null_ram"] = {
+            "before": "on",
+            "after": "off",
+            "domain": "light",
+            "ts": time.time(),
+            "in_flight": False,
+            "executed": None,
+            "verified": None,
+        }
+        rb_null_ram = await sup.autonomy_gate.execute_rollback(entity_id="light.null_ram", mode="full_auto")
+        assert rb_null_ram is not None and not isinstance(rb_null_ram, list)
+        assert rb_null_ram.allowed is False and rb_null_ram.executed is False
+        assert "verified=null" in rb_null_ram.policy_reason.lower()
+        assert len(calls) == 0
+
+        # Case 2b: verified=NULL persisted in SQLite (e.g., legacy v3.5.0 snapshot row) -> BLOCKED, 0 HA calls
+        await mem.save_rollback_snapshot(
+            entity_id="light.null_db",
+            domain="light",
+            service="light.turn_off",
+            before_state="on",
+            after_state="off",
+            executed=None,
+            verified=None,
+        )
+        rb_null_db = await sup.autonomy_gate.execute_rollback(entity_id="light.null_db", mode="full_auto")
+        assert rb_null_db is not None and not isinstance(rb_null_db, list)
+        assert rb_null_db.allowed is False and rb_null_db.executed is False
+        assert "verified=null" in rb_null_db.policy_reason.lower()
+        assert len(calls) == 0
+
+        # Case 3: Real unverified execution (verified=0) -> BLOCKED in RAM AND after restart from SQLite!
+        unver_out = await sup.dispatch_user_ui_action(
+            ProposedAction(domain="light", service="turn_off", entity_id="light.unverified", manager="api_gateway"),
+            summary="Tắt đèn không phản hồi",
+        )
+        assert unver_out["exec_results"][0].executed is True
+        assert unver_out["exec_results"][0].verified is False
+        calls_before = len(calls)
+
+        rb_unver_ram = await sup.autonomy_gate.execute_rollback(entity_id="light.unverified", mode="full_auto")
+        assert rb_unver_ram is not None and not isinstance(rb_unver_ram, list)
+        assert rb_unver_ram.allowed is False and rb_unver_ram.executed is False
+        assert "verified=0" in rb_unver_ram.policy_reason.lower() or "chưa được xác minh" in rb_unver_ram.policy_reason.lower()
+        assert len(calls) == calls_before
+
+        # Clear RAM target to simulate restart -> SQLite persisted verified=0 MUST still block rollback!
+        sup.action_gateway._recent_ai_targets.pop("light.unverified", None)
+        rb_unver_db = await sup.autonomy_gate.execute_rollback(entity_id="light.unverified", mode="full_auto")
+        assert rb_unver_db is not None and not isinstance(rb_unver_db, list)
+        assert rb_unver_db.allowed is False and rb_unver_db.executed is False
+        assert "chưa được xác minh" in rb_unver_db.policy_reason.lower()
+        assert len(calls) == calls_before
+
+        # Case 4: verified=1 in SQLite BUT older than 60 minutes -> BLOCKED with explicit expiry reason!
+        await mem.save_rollback_snapshot(
+            entity_id="light.expired_db",
+            domain="light",
+            service="light.turn_off",
+            before_state="on",
+            after_state="off",
+            ts=time.time() - 3700.0,  # > 60 minutes ago
+            executed=True,
+            verified=True,
+        )
+        rb_exp_db = await sup.autonomy_gate.execute_rollback(entity_id="light.expired_db", mode="full_auto")
+        assert rb_exp_db is not None and not isinstance(rb_exp_db, list)
+        assert rb_exp_db.allowed is False and rb_exp_db.executed is False
+        assert "quá hạn" in rb_exp_db.policy_reason.lower()
+        assert len(calls) == calls_before
+
+        # Case 5: verified=1 within 60 min BUT newer manual user override recorded -> BLOCKED!
+        exec_ts = time.time() - 120.0
+        await mem.save_rollback_snapshot(
+            entity_id="light.manual_ov",
+            domain="light",
+            service="light.turn_off",
+            before_state="on",
+            after_state="off",
+            ts=exec_ts,
+            executed=True,
+            verified=True,
+        )
+        await mem.log_user_override("light.manual_ov", "off", "on", "user flipped", ts=exec_ts + 30.0)
+        rb_manual_ov = await sup.autonomy_gate.execute_rollback(entity_id="light.manual_ov", mode="full_auto")
+        assert rb_manual_ov is not None and not isinstance(rb_manual_ov, list)
+        assert rb_manual_ov.allowed is False and rb_manual_ov.executed is False
+        assert "thủ công mới hơn" in rb_manual_ov.policy_reason.lower()
+        assert len(calls) == calls_before
+
+        # Case 6: ONLY valid verified_ok record (<=60m, live state matches, no newer manual override) succeeds!
+        ok_out = await sup.dispatch_user_ui_action(
+            ProposedAction(domain="light", service="turn_off", entity_id="light.valid_ok", manager="api_gateway"),
+            summary="Tắt đèn hợp lệ",
+        )
+        assert ok_out["exec_results"][0].verified is True
+        assert states["light.valid_ok"]["state"] == "off"
+
+        rb_ok = await sup.autonomy_gate.execute_rollback(entity_id="light.valid_ok", mode="full_auto")
+        assert rb_ok is not None and not isinstance(rb_ok, list)
+        assert rb_ok.allowed is True and rb_ok.executed is True and rb_ok.verified is True
+        assert states["light.valid_ok"]["state"] == "on"
+    finally:
+        await sup.stop()
+        await mem.close()
+        await ha.close()
+
+
+# =====================================================================
+# 8. Point B — Anti-Spoofing server_origin Enforcement
+# =====================================================================
+@pytest.mark.asyncio
+async def test_server_origin_anti_spoofing_blocks_unauthorized_privilege_escalation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Proves NO unauthorized caller, AI engine, rogue module, forged grant, or external API
+    can spoof `server_origin='user_preset_rule'`, `'user_direct_ui'`, or `'chat_ai_extracted'`
+    to bypass autonomy/approval permissions."""
+    from house_manager.main import create_app
+
+    states = {
+        "person.nguyen": {"entity_id": "person.nguyen", "state": "home", "attributes": {}},
+        "light.pk": {"entity_id": "light.pk", "state": "on", "attributes": {"friendly_name": "Đèn khách"}},
+        "switch.bom_nuoc": {"entity_id": "switch.bom_nuoc", "state": "on", "attributes": {}},
+    }
+    sup, ha, calls, mem = _build_supervisor(tmp_path, monkeypatch, states)
+    await mem.initialize()
+    sup.set_mode("SUGGEST")  # In SUGGEST: ai_proactive -> ApprovalQueue; user_preset_rule SAFE_AUTO -> immediate!
+
+    try:
+        # 8a. Plain string spoofing without OriginGrant -> ALWAYS OriginSpoofingError (0 HA calls!)
+        for spoofed_origin in ("user_preset_rule", "user_direct_ui", "chat_ai_extracted", "root_admin"):
+            with pytest.raises(OriginSpoofingError):
+                await sup.dispatch_governed_actions(
+                    [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="butler_away")],
+                    server_origin=spoofed_origin,
+                    summary="Caller giả mạo server_origin",
+                )
+            with pytest.raises(OriginSpoofingError):
+                await sup.autonomy_gate.dispatch(
+                    [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="api_gateway")],
+                    server_origin=spoofed_origin,
+                    summary="Direct gate spoof",
+                )
+        assert len(calls) == 0
+
+        # 8b. PlanningEngine attempting to escalate via server_origin="user_preset_rule" -> BLOCKED!
+        with pytest.raises(OriginSpoofingError):
+            await sup.planning_engine.execute_multi_step_plan(
+                goal="Kế hoạch giả mạo quyền preset",
+                steps=[{"step": 1, "name": "Spoof", "status": "pending"}],
+                actions=[ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="butler_away")],
+                server_origin="user_preset_rule",
+            )
+        assert len(calls) == 0
+
+        # 8c. Forged OriginGrant, copy/pickle attempts, second issue_origin_grants(), spoofed class, foreign Gate grant -> BLOCKED!
+        with pytest.raises(TypeError):
+            OriginGrant()
+        with pytest.raises(TypeError):
+            OriginGrant(object(), gate=sup.autonomy_gate, origin="user_preset_rule")
+        with pytest.raises(RuntimeError):
+            sup.autonomy_gate.issue_origin_grants()
+
+        assert "[REDACTED]" in repr(sup._preset_origin_grant)
+        assert "[REDACTED]" in str(sup._preset_origin_grant)
+        with pytest.raises(TypeError):
+            copy.copy(sup._preset_origin_grant)
+        with pytest.raises(TypeError):
+            copy.deepcopy(sup._preset_origin_grant)
+        with pytest.raises(TypeError):
+            pickle.dumps(sup._preset_origin_grant)
+
+        SpoofedGrant = type(
+            "OriginGrant",
+            (),
+            {
+                "__module__": "house_manager.engines.autonomy_gate",
+                "_gate_ref": sup.autonomy_gate,
+                "_origin": "user_preset_rule",
+                "_allowed_managers": frozenset({"butler_away"}),
+            },
+        )
+        with pytest.raises(OriginSpoofingError):
+            await sup.autonomy_gate.dispatch(
+                [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="butler_away")],
+                server_origin="user_preset_rule",
+                origin_grant=SpoofedGrant(),  # type: ignore[arg-type]
+                summary="Spoofed OriginGrant class",
+            )
+
+        gw_other = ActionGateway(ha, PolicyEngine(sup.config.policies), sup.context_engine)
+        other_gate = SingleAutonomyGate.bind_to_gateway(None, gw_other)
+        foreign_grants = other_gate.issue_origin_grants()
+        with pytest.raises(OriginSpoofingError):
+            await sup.autonomy_gate.dispatch(
+                [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="butler_away")],
+                server_origin="user_preset_rule",
+                origin_grant=foreign_grants["user_preset_rule"],
+                summary="Foreign Gate OriginGrant",
+            )
+        assert len(calls) == 0
+
+        # 8d. Privilege escalation using lower grant (chat_grant claiming user_preset_rule / user_direct_ui) -> BLOCKED!
+        with pytest.raises(OriginSpoofingError):
+            await sup.autonomy_gate.dispatch(
+                [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="butler_chat")],
+                server_origin="user_preset_rule",
+                origin_grant=sup._chat_origin_grant,
+                summary="Escalating chat grant to preset",
+            )
+        with pytest.raises(OriginSpoofingError):
+            await sup.autonomy_gate.dispatch(
+                [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="api_gateway")],
+                server_origin="user_direct_ui",
+                origin_grant=sup._preset_origin_grant,
+                summary="Escalating preset grant to UI",
+            )
+        assert len(calls) == 0
+
+        # 8e. Manager smuggling: passing AI manager under real preset_grant or ui_grant -> BLOCKED!
+        for bad_mgr in ("home_manager", "energy_manager", "security_manager", "ai_proactive", "unknown", "butler_chat"):
+            with pytest.raises(OriginSpoofingError):
+                await sup.autonomy_gate.dispatch(
+                    [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager=bad_mgr)],
+                    server_origin="user_preset_rule",
+                    origin_grant=sup._preset_origin_grant,
+                    summary=f"Smuggling {bad_mgr} via preset_grant",
+                )
+            with pytest.raises(OriginSpoofingError):
+                await sup.autonomy_gate.dispatch(
+                    [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager=bad_mgr)],
+                    server_origin="user_direct_ui",
+                    origin_grant=sup._ui_origin_grant,
+                    summary=f"Smuggling {bad_mgr} via ui_grant",
+                )
+        assert len(calls) == 0
+
+        # 8f. Rogue ButlerUtilitiesEngine instance (not bound as sup.utilities) rejected by identity check!
+        rogue_utils = ButlerUtilitiesEngine(sup, cfg={})
+        with pytest.raises(OriginSpoofingError):
+            await sup._dispatch_preset_from_utilities(
+                rogue_utils,
+                [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="butler_away")],
+                summary="Rogue utilities instance",
+            )
+        assert len(calls) == 0
+
+        # 8g. Unprivileged caller using default ai_proactive in SUGGEST mode CANNOT bypass ApprovalQueue!
+        ai_out = await sup.dispatch_governed_actions(
+            [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="home_manager")],
+            server_origin="ai_proactive",
+            summary="AI đề xuất tắt đèn",
+        )
+        assert ai_out["pending_approval"] is not None
+        assert ai_out["exec_results"] == []
+        assert len(calls) == 0
+
+        # 8h. HTTP POST /actions/execute: LAN unauthenticated -> 403; authenticated Ingress cannot spoof auto_confirm
+        #     on SENSITIVE_CONFIRM switch (must still enter ApprovalQueue!)
+        monkeypatch.delenv("API_SECRET_TOKEN", raising=False)
+        app = create_app()
+        app.state.supervisor = sup
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("192.168.1.99", 50000)),
+            base_url="http://testserver",
+        ) as lan_client:
+            r_lan = await lan_client.post(
+                "/actions/execute",
+                json={"domain": "light", "service": "turn_off", "entity_id": "light.pk"},
+            )
+            assert r_lan.status_code == 403
+            assert len(calls) == 0
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("172.30.32.2", 50000)),
+            base_url="http://testserver",
+        ) as ingress_client:
+            r_sens = await ingress_client.post(
+                "/actions/execute",
+                json={
+                    "domain": "switch",
+                    "service": "turn_off",
+                    "entity_id": "switch.bom_nuoc",
+                    "data": {"_auto_confirm": True, "_origin": "user_preset_rule"},
+                },
+            )
+            assert r_sens.status_code == 200
+            body = r_sens.json()
+            assert body["pending_approval"] is not None  # SENSITIVE_CONFIRM still requires approval in SUGGEST!
+            assert len(calls) == 0
+
+        assert sup.autonomy_gate.get_stats()["counts"]["blocked_origin_spoofing"] >= 15
     finally:
         await sup.stop()
         await mem.close()

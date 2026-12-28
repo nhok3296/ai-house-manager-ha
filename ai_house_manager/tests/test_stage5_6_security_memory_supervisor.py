@@ -163,7 +163,7 @@ async def test_action_gateway_rollback_and_override_memory(tmp_path: Path) -> No
 
         res = await gate_execute(
             gate,
-            [ProposedAction(domain="light", service="turn_on", entity_id="light.den_downlight_phong_ngu_nguyen")],
+            [ProposedAction(domain="light", service="turn_on", entity_id="light.den_downlight_phong_ngu_nguyen", manager="api_gateway")],
             mode="stage2_basic",
             server_origin="user_direct_ui",
         )
@@ -340,6 +340,7 @@ async def test_smart_climate_policy_and_setpoint_verification() -> None:
                 entity_id="climate.gssmartac_cdb4",
                 data={"temperature": 27.5},
                 reason="Phòng đã mát ban đêm, tăng nhẹ +0.5°C",
+                manager="api_gateway",
             )
         ],
         mode="full_auto",
@@ -491,6 +492,7 @@ async def test_smart_fan_small_vs_large_profile_policy_and_verification() -> Non
                 entity_id="fan.guest_room_fan",
                 data={"percentage": 50},
                 reason="Quạt nhỏ phòng dự phòng tăng lên mức 3",
+                manager="api_gateway",
             )
         ],
         mode="full_auto",

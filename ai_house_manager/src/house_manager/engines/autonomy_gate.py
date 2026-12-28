@@ -46,6 +46,79 @@ _RISK_RANK: dict[str, int] = {
     "FORBIDDEN": 4,
 }
 
+# Private module-internal sentinel: prevents callers from forging OriginGrant capabilities.
+_ORIGIN_GRANT_MINT_KEY = object()
+
+# Strict allowlists binding each elevated origin to ONLY its authorized internal manager tags.
+DIRECT_UI_ALLOWED_MANAGERS: frozenset[str] = frozenset({"api_gateway", "user_direct_ui", "rollback"})
+PRESET_RULE_ALLOWED_MANAGERS: frozenset[str] = frozenset(
+    {
+        "security_vision_deterrent",
+        "security_deterrent_auto_off",
+        "butler_room_away",
+        "butler_camera_occupancy",
+        "butler_away",
+        "butler_curtain",
+        "butler_morning_ac",
+        "butler_robot",
+        "butler_custom",
+    }
+)
+CHAT_ALLOWED_MANAGERS: frozenset[str] = frozenset({"butler_chat"})
+ELEVATED_ORIGINS: frozenset[str] = frozenset({"user_direct_ui", "user_preset_rule", "chat_ai_extracted"})
+
+
+class OriginSpoofingError(PermissionError):
+    """Raised when a caller attempts to forge or escalate server_origin without a valid OriginGrant."""
+
+
+class OriginGrant:
+    """Non-forgeable, non-serializable capability token binding a trusted subsystem to ONE exact
+    server_origin and its allowlisted manager tags on a specific SingleAutonomyGate instance."""
+
+    __slots__ = ("_gate_ref", "_origin", "_allowed_managers", "_label")
+
+    def __init__(
+        self,
+        _mint_key: object = None,
+        *,
+        gate: Any = None,
+        origin: str = "",
+        allowed_managers: frozenset[str] | None = None,
+        label: str = "",
+    ) -> None:
+        if _mint_key is not _ORIGIN_GRANT_MINT_KEY:
+            raise TypeError("OriginGrant chỉ được cấp phát nội bộ bởi SingleAutonomyGate.")
+        if origin not in VALID_COMMAND_ORIGINS:
+            raise ValueError(f"OriginGrant origin không hợp lệ: {origin!r}")
+        self._gate_ref = gate
+        self._origin = origin
+        self._allowed_managers = allowed_managers
+        self._label = label or origin
+
+    @property
+    def origin(self) -> str:
+        return self._origin
+
+    @property
+    def allowed_managers(self) -> frozenset[str] | None:
+        return self._allowed_managers
+
+    def __repr__(self) -> str:
+        return f"<OriginGrant origin={self._origin!r} [REDACTED]>"
+
+    def __str__(self) -> str:
+        return f"<OriginGrant origin={self._origin!r} [REDACTED]>"
+
+    def __reduce__(self) -> Any:
+        raise TypeError("OriginGrant không được phép serialize")
+
+    def __copy__(self) -> Any:
+        raise TypeError("OriginGrant không được phép sao chép")
+
+    def __deepcopy__(self, memo: Any) -> Any:
+        raise TypeError("OriginGrant không được phép sao chép")
+
 
 class SingleAutonomyGate:
     """Sole authorized capability-bound gate controlling all ActionGateway executions."""
@@ -64,6 +137,7 @@ class SingleAutonomyGate:
         self._sup = supervisor
         self._gateway = action_gateway
         self._token = _token  # Private capability; NEVER log, serialize, or return!
+        self._origin_grants_issued: bool = False
         self._stats: dict[str, int] = {
             "dispatch_calls": 0,
             "approved_calls": 0,
@@ -74,10 +148,91 @@ class SingleAutonomyGate:
             "blocked_by_data_quality": 0,
             "blocked_by_context": 0,
             "blocked_by_hash_mismatch": 0,
+            "blocked_origin_spoofing": 0,
             "rollback_blocked": 0,
         }
         self._origin_counts: dict[str, int] = {}
         self._manager_counts: dict[str, int] = {}
+
+    def issue_origin_grants(self) -> dict[str, OriginGrant]:
+        """One-shot issuance of capability-bound OriginGrant tokens for trusted wiring (Supervisor.__init__)."""
+        if self._origin_grants_issued:
+            raise RuntimeError(
+                "OriginGrant đã được cấp phát trước đó cho SingleAutonomyGate này — từ chối cấp lần hai."
+            )
+        self._origin_grants_issued = True
+        return {
+            "user_direct_ui": OriginGrant(
+                _ORIGIN_GRANT_MINT_KEY,
+                gate=self,
+                origin="user_direct_ui",
+                allowed_managers=DIRECT_UI_ALLOWED_MANAGERS,
+                label="trusted_ui_direct",
+            ),
+            "user_preset_rule": OriginGrant(
+                _ORIGIN_GRANT_MINT_KEY,
+                gate=self,
+                origin="user_preset_rule",
+                allowed_managers=PRESET_RULE_ALLOWED_MANAGERS,
+                label="trusted_preset_rule",
+            ),
+            "chat_ai_extracted": OriginGrant(
+                _ORIGIN_GRANT_MINT_KEY,
+                gate=self,
+                origin="chat_ai_extracted",
+                allowed_managers=CHAT_ALLOWED_MANAGERS,
+                label="trusted_chat_ai",
+            ),
+            "ai_proactive": OriginGrant(
+                _ORIGIN_GRANT_MINT_KEY,
+                gate=self,
+                origin="ai_proactive",
+                allowed_managers=None,
+                label="ai_proactive_floor",
+            ),
+        }
+
+    def _validate_origin_authority(
+        self,
+        server_origin: str,
+        origin_grant: OriginGrant | None,
+        actions: list[ProposedAction],
+    ) -> str:
+        """Strictly prevent callers from spoofing elevated server_origin strings or smuggling unauthorized managers."""
+        if server_origin not in VALID_COMMAND_ORIGINS:
+            self._stats["blocked_origin_spoofing"] += 1
+            raise OriginSpoofingError(f"server_origin không hợp lệ: {server_origin!r}")
+
+        if origin_grant is not None:
+            if not isinstance(origin_grant, OriginGrant) or origin_grant._gate_ref is not self:
+                self._stats["blocked_origin_spoofing"] += 1
+                raise OriginSpoofingError(
+                    "Bị chặn: OriginGrant giả mạo hoặc không thuộc SingleAutonomyGate này."
+                )
+            if origin_grant._origin != server_origin:
+                self._stats["blocked_origin_spoofing"] += 1
+                raise OriginSpoofingError(
+                    f"Bị chặn nâng quyền: OriginGrant '{origin_grant._origin}' không khớp server_origin='{server_origin}'."
+                )
+
+        if server_origin in ELEVATED_ORIGINS:
+            if origin_grant is None:
+                self._stats["blocked_origin_spoofing"] += 1
+                raise OriginSpoofingError(
+                    f"Bị chặn giả mạo quyền: server_origin='{server_origin}' bắt buộc có OriginGrant hợp lệ từ hệ thống tin cậy."
+                )
+            allowed_mgrs = origin_grant._allowed_managers
+            if allowed_mgrs is not None:
+                for act in actions:
+                    mgr = (act.manager or "").strip().lower()
+                    if mgr not in allowed_mgrs:
+                        self._stats["blocked_origin_spoofing"] += 1
+                        raise OriginSpoofingError(
+                            f"Bị chặn giả mạo quyền: manager='{act.manager}' không được phép sử dụng "
+                            f"server_origin='{server_origin}'."
+                        )
+
+        return server_origin
 
     @classmethod
     def bind_to_gateway(
@@ -260,7 +415,8 @@ class SingleAutonomyGate:
         self,
         actions: list[ProposedAction],
         *,
-        server_origin: str,
+        server_origin: str = "ai_proactive",
+        origin_grant: OriginGrant | None = None,
         summary: str,
         reason: str = "",
         plan_id: str | None = None,
@@ -272,14 +428,14 @@ class SingleAutonomyGate:
         mode: str | None = None,
         skip_context_guard: bool = False,
     ) -> dict[str, Any]:
-        """Single Autonomy Gate dispatch: stamps server_origin, checks Policy + Action-Demand DataQuality + Context."""
-        if server_origin not in VALID_COMMAND_ORIGINS:
-            raise ValueError(f"server_origin không hợp lệ: {server_origin!r}")
+        """Single Autonomy Gate dispatch: verifies OriginGrant anti-spoofing, stamps server_origin,
+        and checks Policy + Action-Demand DataQuality + Context."""
+        eff_origin = self._validate_origin_authority(server_origin, origin_grant, actions)
 
         eff_trace_id = trace_id or f"trc_{uuid.uuid4().hex[:12]}"
         eff_mode = mode if mode is not None else (self._sup.current_mode if self._sup is not None else "readonly")
         self._stats["dispatch_calls"] += 1
-        self._origin_counts[server_origin] = self._origin_counts.get(server_origin, 0) + 1
+        self._origin_counts[eff_origin] = self._origin_counts.get(eff_origin, 0) + 1
 
         hs = self._live_home_state(home_state, context_overrides=context_overrides)
         sit_ctx = self._live_situational_context(hs)

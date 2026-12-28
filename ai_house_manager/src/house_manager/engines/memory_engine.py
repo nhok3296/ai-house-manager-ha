@@ -184,7 +184,9 @@ class MemoryEngine:
                 before_state TEXT,
                 after_state TEXT,
                 plan_id TEXT,
-                ts REAL NOT NULL
+                ts REAL NOT NULL,
+                executed INTEGER,
+                verified INTEGER
             );
             """
         )
@@ -213,6 +215,17 @@ class MemoryEngine:
             await self._conn.execute(
                 "ALTER TABLE user_overrides ADD COLUMN source TEXT NOT NULL DEFAULT 'user_manual'"
             )
+            await self._conn.commit()
+
+        # Phase 1.2: Safe nullable migration for rollback_snapshots execution verification status
+        async with self._conn.execute("PRAGMA table_info(rollback_snapshots)") as cur:
+            rb_cols = {row["name"] for row in await cur.fetchall()}
+        rb_migrated = False
+        for col_name, col_type in (("executed", "INTEGER"), ("verified", "INTEGER")):
+            if col_name not in rb_cols:
+                await self._conn.execute(f"ALTER TABLE rollback_snapshots ADD COLUMN {col_name} {col_type}")
+                rb_migrated = True
+        if rb_migrated:
             await self._conn.commit()
 
         # Remove legacy Device Monitoring tables/config completely (v3.3.0) without touching any other history
@@ -749,26 +762,49 @@ class MemoryEngine:
         *,
         plan_id: str | None = None,
         ts: float | None = None,
+        executed: bool | None = True,
+        verified: bool | None = True,
     ) -> None:
         snap_ts = float(ts) if ts is not None else time.time()
+        exec_int = None if executed is None else (1 if executed else 0)
+        ver_int = None if verified is None else (1 if verified else 0)
         async with self._write_lock:
             if self._conn is None:
                 return
             await self._conn.execute(
                 """
-                INSERT INTO rollback_snapshots (entity_id, domain, service, before_state, after_state, plan_id, ts)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO rollback_snapshots (
+                    entity_id, domain, service, before_state, after_state, plan_id, ts, executed, verified
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(entity_id) DO UPDATE SET
                     domain=excluded.domain,
                     service=excluded.service,
                     before_state=excluded.before_state,
                     after_state=excluded.after_state,
                     plan_id=excluded.plan_id,
-                    ts=excluded.ts
+                    ts=excluded.ts,
+                    executed=excluded.executed,
+                    verified=excluded.verified
                 """,
-                (entity_id, domain, service, before_state, after_state, plan_id, snap_ts),
+                (entity_id, domain, service, before_state, after_state, plan_id, snap_ts, exec_int, ver_int),
             )
             await self._conn.commit()
+
+    async def has_newer_manual_override(self, entity_id: str, since_ts: float) -> bool:
+        """Return True if the user manually overrode `entity_id` strictly after `since_ts`."""
+        if self._conn is None:
+            return False
+        async with self._conn.execute(
+            """
+            SELECT 1 FROM user_overrides
+            WHERE entity_id = ? AND ts > ? AND COALESCE(source, 'user_manual') = 'user_manual'
+            LIMIT 1
+            """,
+            (entity_id, float(since_ts)),
+        ) as cur:
+            row = await cur.fetchone()
+        return row is not None
 
     async def get_rollback_snapshot(
         self,

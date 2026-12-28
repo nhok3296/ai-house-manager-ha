@@ -11,7 +11,11 @@ from house_manager.config import AppConfig
 from house_manager.engines.action_gateway import ActionGateway
 from house_manager.engines.ai_brain import AIBrain
 from house_manager.engines.approval_queue import ApprovalQueue
-from house_manager.engines.autonomy_gate import SingleAutonomyGate
+from house_manager.engines.autonomy_gate import (
+    OriginGrant,
+    OriginSpoofingError,
+    SingleAutonomyGate,
+)
 from house_manager.engines.butler_utilities import ButlerUtilitiesEngine
 from house_manager.engines.butler_voice import ButlerVoiceEngine
 from house_manager.engines.context_engine import ContextEngine
@@ -128,8 +132,13 @@ class Supervisor:
         self.reasoning_engine = ReasoningEngine(self.tool_registry, self.model_router, max_steps=3)
         # Phase 1.1: Read-only Situational Context Model & Action-Demand DataQuality
         self.context_model = SituationalContextModel(self)
-        # Phase 1.2: Sole capability-bound SingleAutonomyGate (fail-closed if binding fails)
+        # Phase 1.2: Sole capability-bound SingleAutonomyGate + one-shot OriginGrants (fail-closed)
         self.autonomy_gate = SingleAutonomyGate.bind_to_gateway(self, self.action_gateway)
+        _origin_grants = self.autonomy_gate.issue_origin_grants()
+        self._ui_origin_grant: OriginGrant = _origin_grants["user_direct_ui"]
+        self._preset_origin_grant: OriginGrant = _origin_grants["user_preset_rule"]
+        self._chat_origin_grant: OriginGrant = _origin_grants["chat_ai_extracted"]
+        self._ai_origin_grant: OriginGrant = _origin_grants["ai_proactive"]
         self.approval_queue = ApprovalQueue(
             self.memory_engine,
             self.action_gateway,
@@ -872,6 +881,7 @@ class Supervisor:
                         )
                     ],
                     server_origin="user_preset_rule",
+                    origin_grant=self._preset_origin_grant,
                     summary=det_reason,
                     reason=det_reason,
                     ai_meta={
@@ -1189,6 +1199,7 @@ class Supervisor:
         dispatch_out = await self.dispatch_governed_actions(
             plan.actions,
             server_origin="ai_proactive",
+            origin_grant=self._ai_origin_grant,
             summary=plan.summary or f"Đề xuất từ {manager_name}",
             reason=plan.summary or f"Đề xuất tự động từ {manager_name}",
             context_overrides={
@@ -1286,7 +1297,8 @@ class Supervisor:
         self,
         actions: list[ProposedAction],
         *,
-        server_origin: str,
+        server_origin: str = "ai_proactive",
+        origin_grant: OriginGrant | None = None,
         summary: str,
         reason: str = "",
         plan_id: str | None = None,
@@ -1297,10 +1309,12 @@ class Supervisor:
         decision_type: str = "",
         skip_context_guard: bool = False,
     ) -> dict[str, Any]:
-        """Single Autonomy Gate facade: delegates 100% of execution governance to SingleAutonomyGate."""
+        """Single Autonomy Gate facade: delegates 100% of execution governance to SingleAutonomyGate.
+        NEVER mints or auto-injects elevated OriginGrants for arbitrary callers."""
         return await self.autonomy_gate.dispatch(
             actions,
             server_origin=server_origin,
+            origin_grant=origin_grant,
             summary=summary,
             reason=reason,
             plan_id=plan_id,
@@ -1311,6 +1325,62 @@ class Supervisor:
             decision_type=decision_type,
             mode=self._runtime_mode,
             skip_context_guard=skip_context_guard,
+        )
+
+    async def dispatch_user_ui_action(
+        self,
+        action: ProposedAction,
+        *,
+        summary: str,
+        reason: str = "",
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Authenticated direct-UI action entry point: enforces manager='api_gateway', strips internal flags,
+        and authenticates with Supervisor's private _ui_origin_grant."""
+        sanitized = ProposedAction(
+            domain=action.domain,
+            service=action.service,
+            entity_id=action.entity_id,
+            data={k: v for k, v in dict(action.data or {}).items() if not str(k).startswith("_")},
+            reason=action.reason or reason,
+            manager="api_gateway",
+            expected_state=action.expected_state,
+            command_origin="user_direct_ui",
+            auto_confirm=False,
+        )
+        return await self.autonomy_gate.dispatch(
+            [sanitized],
+            server_origin="user_direct_ui",
+            origin_grant=self._ui_origin_grant,
+            summary=summary,
+            reason=reason or sanitized.reason,
+            mode=mode if mode is not None else self._runtime_mode,
+        )
+
+    async def _dispatch_preset_from_utilities(
+        self,
+        caller: Any,
+        actions: list[ProposedAction],
+        *,
+        summary: str,
+        reason: str = "",
+        ai_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Authorized preset-rule dispatch channel strictly bound to `self.utilities` by object identity."""
+        if caller is not self.utilities:
+            self.autonomy_gate._stats["blocked_origin_spoofing"] += 1
+            raise OriginSpoofingError(
+                "Bị chặn giả mạo quyền: chỉ instance ButlerUtilitiesEngine đang gắn với Supervisor "
+                "mới được phép dùng quyền user_preset_rule."
+            )
+        return await self.autonomy_gate.dispatch(
+            actions,
+            server_origin="user_preset_rule",
+            origin_grant=self._preset_origin_grant,
+            summary=summary,
+            reason=reason,
+            ai_meta=ai_meta,
+            mode=self._runtime_mode,
         )
 
     async def chat_with_butler(
@@ -1449,14 +1519,30 @@ class Supervisor:
         pending_approval: dict[str, Any] | None = None
         actions = res.get("actions") or []
         if actions:
+            # Force server-trusted chat manager & strip any internal flags from LLM-extracted actions
+            sanitized_chat_actions = [
+                ProposedAction(
+                    domain=a.domain,
+                    service=a.service,
+                    entity_id=a.entity_id,
+                    data={k: v for k, v in dict(a.data or {}).items() if not str(k).startswith("_")},
+                    reason=a.reason,
+                    manager="butler_chat",
+                    expected_state=a.expected_state,
+                    command_origin="chat_ai_extracted",
+                    auto_confirm=False,
+                )
+                for a in actions
+            ]
             chat_ai_meta = {
                 "provider": str(res.get("provider_used") or ""),
                 "model": str(res.get("model_used") or ""),
                 "used_fallback": bool(res.get("used_fallback", False)),
             }
             dispatch_out = await self.dispatch_governed_actions(
-                actions,
+                sanitized_chat_actions,
                 server_origin="chat_ai_extracted",
+                origin_grant=self._chat_origin_grant,
                 summary=f"Lệnh từ Chat: {msg_clean[:100]}",
                 reason="Lệnh được AI trích xuất từ cuộc hội thoại Chat",
                 ai_meta=chat_ai_meta,
@@ -1587,6 +1673,7 @@ class Supervisor:
                     )
                 ],
                 server_origin="user_preset_rule",
+                origin_grant=self._preset_origin_grant,
                 summary=f"Tự tắt đèn răn đe ({entity_id})",
                 reason="Khu vực bên ngoài đã yên tĩnh và an toàn sau 5 phút.",
             )

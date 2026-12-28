@@ -257,19 +257,63 @@ class ActionGateway:
         self._assert_valid_gate(_gate_token, _caller_gate)
         info = self._recent_ai_targets.get(entity_id)
         if (not info or not info.get("before")) and self._memory is not None and hasattr(self._memory, "get_rollback_snapshot"):
-            persisted = await self._memory.get_rollback_snapshot(entity_id)
+            persisted = await self._memory.get_rollback_snapshot(entity_id, max_age_sec=0)
             if persisted and persisted.get("before_state"):
                 info = {
                     "before": persisted.get("before_state"),
                     "after": persisted.get("after_state"),
                     "domain": persisted.get("domain"),
                     "ts": persisted.get("ts"),
+                    "executed": persisted.get("executed"),
+                    "verified": persisted.get("verified"),
+                    "in_flight": False,
                 }
         if not info or not info.get("before"):
             return None
-        domain = info["domain"]
+        domain = str(info.get("domain") or "")
         before = str(info["before"])
         expected_after = info.get("after")
+
+        # Strict V3.1.2 verification check: rollback ONLY permitted for a verified_ok execution record!
+        in_flight = bool(info.get("in_flight", False))
+        executed_raw = info.get("executed", True)
+        verified_raw = info.get("verified")
+        if in_flight or verified_raw is None or executed_raw is None:
+            return ActionExecutionResult(
+                allowed=False,
+                executed=False,
+                verified=False,
+                policy_reason=(
+                    f"Từ chối rollback: bản ghi thực thi của {entity_id} chưa xác định kết quả xác minh "
+                    f"(verified=NULL / in_flight={in_flight})."
+                ),
+                error=None,
+                entity_id=entity_id,
+                service=f"{domain}.rollback" if domain else "rollback",
+                before_state=None,
+                after_state=None,
+                timestamp=time.time(),
+                reason="Rollback bị chặn vì execution record chưa xác minh (verified=NULL)",
+                trace_id=trace_id,
+            )
+        if executed_raw not in (True, 1) or verified_raw not in (True, 1):
+            return ActionExecutionResult(
+                allowed=False,
+                executed=False,
+                verified=False,
+                policy_reason=(
+                    f"Từ chối rollback: bản ghi thực thi của {entity_id} chưa được xác minh thành công "
+                    f"(executed={executed_raw}, verified={verified_raw})."
+                ),
+                error=None,
+                entity_id=entity_id,
+                service=f"{domain}.rollback" if domain else "rollback",
+                before_state=None,
+                after_state=None,
+                timestamp=time.time(),
+                reason="Rollback bị chặn vì execution record không đạt verified_ok (verified=0)",
+                trace_id=trace_id,
+            )
 
         # Reject stale rollback records beyond max_age_sec (default 60 min)
         if max_age_sec is not None and info.get("ts") is not None:
@@ -296,6 +340,35 @@ class ActionGateway:
                     trace_id=trace_id,
                 )
                 return res_exp
+
+        # Reject rollback if a newer manual user override was recorded after the AI action
+        if (
+            info.get("ts") is not None
+            and self._memory is not None
+            and hasattr(self._memory, "has_newer_manual_override")
+        ):
+            try:
+                exec_ts = float(info["ts"])
+            except (TypeError, ValueError):
+                exec_ts = 0.0
+            if exec_ts > 0.0 and await self._memory.has_newer_manual_override(entity_id, exec_ts):
+                return ActionExecutionResult(
+                    allowed=False,
+                    executed=False,
+                    verified=False,
+                    policy_reason=(
+                        f"Từ chối rollback: chủ nhà đã thao tác thủ công mới hơn trên {entity_id} "
+                        f"sau thời điểm AI thực thi."
+                    ),
+                    error=None,
+                    entity_id=entity_id,
+                    service=f"{domain}.rollback" if domain else "rollback",
+                    before_state=None,
+                    after_state=None,
+                    timestamp=time.time(),
+                    reason="Rollback bị chặn do có thay đổi thủ công mới hơn của chủ nhà",
+                    trace_id=trace_id,
+                )
 
         service: str | None = None
         data: dict[str, Any] = {}
@@ -639,6 +712,8 @@ class ActionGateway:
                 "domain": action.domain,
                 "ts": time.time(),
                 "in_flight": True,
+                "executed": None,
+                "verified": None,
             }
 
         timed_out_but_sent = False
@@ -665,7 +740,25 @@ class ActionGateway:
                         "domain": action.domain,
                         "ts": time.time(),
                         "in_flight": False,
+                        "executed": True,
+                        "verified": True,
                     }
+                    if (
+                        before_state
+                        and action.manager != "rollback"
+                        and self._memory is not None
+                        and hasattr(self._memory, "save_rollback_snapshot")
+                    ):
+                        await self._memory.save_rollback_snapshot(
+                            entity_id=action.entity_id,
+                            domain=action.domain,
+                            service=action.full_service,
+                            before_state=before_state,
+                            after_state=after_after_to,
+                            plan_id=plan_id,
+                            executed=True,
+                            verified=True,
+                        )
                     logger.info(
                         "Action [%s -> %s] succeeded despite slow HA response | before=%s after=%s",
                         action.full_service,
@@ -727,7 +820,8 @@ class ActionGateway:
                 "domain": action.domain,
                 "ts": time.time(),
                 "in_flight": False,
-                "verified": verified,
+                "executed": True,
+                "verified": bool(verified),
             }
             if (
                 before_state
@@ -742,6 +836,8 @@ class ActionGateway:
                     before_state=before_state,
                     after_state=after_state if verified else (action.expected_state or after_state),
                     plan_id=plan_id,
+                    executed=True,
+                    verified=bool(verified),
                 )
 
         logger.info(

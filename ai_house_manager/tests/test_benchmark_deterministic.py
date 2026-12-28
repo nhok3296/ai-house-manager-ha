@@ -223,9 +223,8 @@ async def test_deterministic_benchmark_12_edge_scenarios(tmp_path: Path, monkeyp
         rr3 = await sup3.reasoning_engine.analyze("Kiểm tra ngôi nhà")
         assert "mất kết nối" in rr3.root_cause.lower()
         assert rr3.proposed_actions == []
-        disp3 = await sup3.dispatch_governed_actions(
-            [ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="api_gateway")],
-            server_origin="user_direct_ui",
+        disp3 = await sup3.dispatch_user_ui_action(
+            ProposedAction(domain="light", service="turn_off", entity_id="light.pk", manager="api_gateway"),
             summary="Tắt đèn khi mất kết nối HA",
         )
         assert disp3["exec_results"][0].allowed is False

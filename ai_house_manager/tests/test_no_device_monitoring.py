@@ -618,17 +618,14 @@ async def test_checks_10_11_12_13_security_electrical_automation_and_action_gate
 
         # Check 13: SingleAutonomyGate -> ActionGateway executes action & sends Zalo result notification
         zalo_msgs.clear()
-        gate_out = await sup.autonomy_gate.dispatch(
-            [
-                ProposedAction(
-                    domain="light",
-                    service="turn_off",
-                    entity_id="light.pk",
-                    reason="Kiểm thử thông báo kết quả ActionGateway",
-                    manager="api_gateway",
-                )
-            ],
-            server_origin="user_direct_ui",
+        gate_out = await sup.dispatch_user_ui_action(
+            ProposedAction(
+                domain="light",
+                service="turn_off",
+                entity_id="light.pk",
+                reason="Kiểm thử thông báo kết quả ActionGateway",
+                manager="api_gateway",
+            ),
             summary="Kiểm thử thông báo kết quả ActionGateway",
             mode="AUTO",
         )

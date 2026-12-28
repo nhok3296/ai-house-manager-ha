@@ -114,8 +114,8 @@ async def test_action_gateway_executes_and_verifies_light_in_stage2() -> None:
     results = await gate_execute(
         gate,
         [
-            ProposedAction(domain="light", service="turn_on", entity_id="light.phong_khach", reason="Test"),
-            ProposedAction(domain="modbus", service="write_register", data={"address": 8474, "value": 0}),
+            ProposedAction(domain="light", service="turn_on", entity_id="light.phong_khach", reason="Test", manager="api_gateway"),
+            ProposedAction(domain="modbus", service="write_register", data={"address": 8474, "value": 0}, manager="api_gateway"),
         ],
         mode="stage2_basic",
         server_origin="user_direct_ui",

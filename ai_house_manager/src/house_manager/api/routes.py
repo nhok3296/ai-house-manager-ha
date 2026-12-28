@@ -657,9 +657,8 @@ async def execute_action(body: ActionRequest, request: Request) -> dict[str, Any
         command_origin="user_direct_ui",
         auto_confirm=False,
     )
-    out = await sup.dispatch_governed_actions(
-        [action],
-        server_origin="user_direct_ui",
+    out = await sup.dispatch_user_ui_action(
+        action,
         summary=f"Thao tác trực tiếp: {body.domain}.{body.service} ({body.entity_id})",
         reason=body.reason,
     )

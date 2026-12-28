@@ -2063,9 +2063,9 @@ class ButlerUtilitiesEngine:
 
             turned_off: list[str] = []
             if actions and auto_off and self._sup.current_mode in ("stage2_basic", "full_auto"):
-                gate_out = await self._sup.dispatch_governed_actions(
+                gate_out = await self._sup._dispatch_preset_from_utilities(
+                    self,
                     actions,
-                    server_origin="user_preset_rule",
                     summary=f"Tắt điện phòng vắng chủ: {room['name']}",
                     reason=f"Chủ {room['name']} đã đi vắng hơn {int(round(delay_sec / 60))} phút",
                 )
@@ -2429,9 +2429,9 @@ class ButlerUtilitiesEngine:
         turned_off: list[str] = []
         exec_dicts: list[dict[str, Any]] = []
         if self._sup.current_mode in ("stage2_basic", "full_auto"):
-            gate_out = await self._sup.dispatch_governed_actions(
+            gate_out = await self._sup._dispatch_preset_from_utilities(
+                self,
                 actions,
-                server_origin="user_preset_rule",
                 summary=f"[{zone['name']}] Tắt điện khu vực trống theo camera",
                 reason=reason_txt,
                 ai_meta=ai_meta,
@@ -2693,9 +2693,9 @@ class ButlerUtilitiesEngine:
 
         turned_off: list[str] = []
         if actions and bool(cfg.get("auto_turn_off_indoor", True)) and self._sup.current_mode in ("stage2_basic", "full_auto"):
-            gate_out = await self._sup.dispatch_governed_actions(
+            gate_out = await self._sup._dispatch_preset_from_utilities(
+                self,
                 actions,
-                server_origin="user_preset_rule",
                 summary="Chế độ cả nhà đi vắng — tắt thiết bị trong nhà",
                 reason="Cả nhà đã đi vắng hơn 15 phút",
             )
@@ -3044,9 +3044,9 @@ class ButlerUtilitiesEngine:
                     manager="butler_curtain",
                     expected_state="open" if service == "open_cover" else "closed",
                 )
-                gate_out = await self._sup.dispatch_governed_actions(
+                gate_out = await self._sup._dispatch_preset_from_utilities(
+                    self,
                     [action],
-                    server_origin="user_preset_rule",
                     summary=f"Rèm tự động ({slot_name})",
                     reason=reason_map[slot_name],
                 )
@@ -3104,9 +3104,9 @@ class ButlerUtilitiesEngine:
                 )
         if not actions:
             return []
-        gate_out = await self._sup.dispatch_governed_actions(
+        gate_out = await self._sup._dispatch_preset_from_utilities(
+            self,
             actions[:5],
-            server_origin="user_preset_rule",
             summary="Tắt điều hòa buổi sáng theo lịch",
             reason=f"Đến {cfg.get('time', '06:00')} sáng, tắt điều hòa đang chạy cool/dry",
         )
@@ -3340,9 +3340,9 @@ class ButlerUtilitiesEngine:
                     manager="butler_robot",
                     expected_state="cleaning",
                 )
-                gate_out = await self._sup.dispatch_governed_actions(
+                gate_out = await self._sup._dispatch_preset_from_utilities(
+                    self,
                     [act],
-                    server_origin="user_preset_rule",
                     summary="Khởi động robot hút bụi theo lịch",
                     reason=act.reason,
                 )
@@ -3410,9 +3410,9 @@ class ButlerUtilitiesEngine:
                     manager="butler_robot",
                     expected_state="returning",
                 )
-                gate_out = await self._sup.dispatch_governed_actions(
+                gate_out = await self._sup._dispatch_preset_from_utilities(
+                    self,
                     [act],
-                    server_origin="user_preset_rule",
                     summary="Đưa robot hút bụi về dock sạc",
                     reason=act.reason,
                 )
@@ -3731,7 +3731,8 @@ class ButlerUtilitiesEngine:
             domain = eid.split(".", 1)[0]
             service = str(item["service"])
             if self._sup.current_mode in ("stage2_basic", "full_auto") or force:
-                dispatch_out = await self._sup.dispatch_governed_actions(
+                dispatch_out = await self._sup._dispatch_preset_from_utilities(
+                    self,
                     [
                         ProposedAction(
                             domain=domain,
@@ -3743,7 +3744,6 @@ class ButlerUtilitiesEngine:
                             auto_confirm=bool(item.get("auto_confirm", False)),
                         )
                     ],
-                    server_origin="user_preset_rule",
                     summary=f"Tiện ích theo lịch: {item['name']}",
                     reason=item.get("message") or f"Thực hiện lịch tiện ích: {item['name']}",
                 )
@@ -3776,7 +3776,8 @@ class ButlerUtilitiesEngine:
             act_srv = str(item.get("action_service") or "").strip()
             if act_eid and "." in act_eid and act_srv and (self._sup.current_mode in ("stage2_basic", "full_auto") or force):
                 act_domain = act_eid.split(".", 1)[0]
-                dispatch_out = await self._sup.dispatch_governed_actions(
+                dispatch_out = await self._sup._dispatch_preset_from_utilities(
+                    self,
                     [
                         ProposedAction(
                             domain=act_domain,
@@ -3788,7 +3789,6 @@ class ButlerUtilitiesEngine:
                             auto_confirm=bool(item.get("auto_confirm", False)),
                         )
                     ],
-                    server_origin="user_preset_rule",
                     summary=f"Tiện ích theo dõi trạng thái: {item['name']}",
                     reason=f"Tự động theo tiện ích '{item['name']}' ({dev_name} = {cur_state})",
                 )
