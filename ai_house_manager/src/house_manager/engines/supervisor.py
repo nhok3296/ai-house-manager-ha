@@ -836,6 +836,31 @@ class Supervisor:
             "warning": None,
         }
 
+    def get_production_readiness(self) -> dict[str, Any]:
+        """Return read-only production readiness & blocker summary (never exposes IDs or secrets)."""
+        owners = self.get_owner_ha_user_ids()
+        owner_count = len(owners)
+        ml_enabled = bool(getattr(self.memory_lifecycle, "enabled", False))
+        integrity_ok = bool(self._sqlite_integrity.get("ok", True))
+        blockers: list[str] = []
+        if owner_count == 0:
+            blockers.append("missing_owner_ha_user_ids")
+        if not integrity_ok:
+            blockers.append("sqlite_integrity_failed")
+        if not ml_enabled:
+            blockers.append("memory_lifecycle_disabled")
+        return {
+            "trusted_ha_user_source": "ha_websocket_context.user_id",
+            "owner_mapping_configured": owner_count > 0,
+            "owner_count": owner_count,
+            "memory_lifecycle_enabled": ml_enabled,
+            "ingest_queue_maxsize": int(getattr(self._behavioral_ingest_queue, "maxsize", 0)),
+            "ingest_queue_dropped": int(self._behavioral_ingest_dropped),
+            "sqlite_integrity_ok": integrity_ok,
+            "blockers": blockers,
+            "ready_for_activation": bool(owner_count > 0 and integrity_ok),
+        }
+
     def _enqueue_behavioral_ingest(
         self,
         *,
