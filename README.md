@@ -27,7 +27,16 @@ Repository Add-on chính thức cho **Home Assistant OS / Supervised**, giúp ch
 - **Kiến trúc Quản gia AI Thế hệ mới (`v3.0.0`–`v3.4.0`)**:
   - **Lọc & Xóa bớt Entity tiết kiệm Token AI (`EntityFilter` + `/entities/filter`)**: hỗ trợ 1 chạm **Chỉ giữ entity nhà đang dùng (`profile_only`)**, tự loại domain rác & cảm biến `diagnostic/config`, lọc theo domain/wildcard hoặc xóa trực tiếp từng `entity_id` ngay trên Web UI — chặn luôn sự kiện nhiễu ngay tại cửa `EventEngine` và cắt giảm mạnh token gửi AI.
   - **Nhận thức tất định (`HomeStateModel` + `GET /home-state`)**: đếm chính xác thiết bị theo phạm vi quản lý (loại group/diagnostic), tách biệt thành viên ở nhà với hiện diện cấp phòng (hỗ trợ sẵn ESP32/BLE room tracking), chuẩn hóa năng lượng + trung bình công suất xả + kiểm tra hợp lệ dữ liệu điện trước khi lập kế hoạch (không quét/spam cảnh báo thiết bị offline/unknown/stale).
-  - **Bộ nhớ 5 tầng (`MemoryEngine` + SQLite FTS5 có fallback `LIKE`)**: Short-term, Conversation (lưu bền lịch sử Chat qua F5/restart, `GET/DELETE /ai/chat/history`), Episodic, Semantic (chống trùng & hết hạn), Procedural, cùng `rollback_snapshots` bền qua restart.
+  - **Bộ nhớ bền vững 5 tầng (`MemoryEngine` + SQLite FTS5 có fallback `LIKE`) & Phân loại tri thức (Epistemic)**:
+    1. **Short-term / Working**: ngữ cảnh phiên & tác vụ đa bước (`ConversationTaskTracker` lưu SQLite qua restart).
+    2. **Conversation**: lịch sử hội thoại Chat bền vững (`GET/DELETE /ai/chat/history`).
+    3. **Episodic (`fact`)**: sự kiện thực tế đã xảy ra (`episodic_memories`).
+    4. **Semantic (`mixed_fact_and_inference`)**: tri thức & thói quen (`user_edited_habit` được bảo vệ, không tự nâng quyền dữ liệu legacy `NULL`).
+    5. **Procedural (`fact_and_governed_lesson`)**: playbook & bài học đã xác minh (`reusable_lessons`), tách bạch rõ **Fact** (dữ liệu đo/sự kiện), **Inference** (suy luận/xu hướng thời gian & nhân quả), và **Prediction** (dự báo `PredictiveEngine` kèm `insufficient_data` khi thiếu dữ liệu).
+  - **Chế độ mặc định `FULL_AUTO` & Phân quyền an toàn (`v4.0.0`)**:
+    - Add-on mặc định khởi chạy ở chế độ **`full_auto`** (`mode: "full_auto"` trong `config.yaml` và `config/settings.yaml`).
+    - **Được tự động thực thi** (qua `PolicyEngine` → `SingleAutonomyGate` → `ActionGateway` kèm xác minh trạng thái): Đèn (`light`), Quạt (`fan`), Rèm (`cover`), Điều hòa trong giới hạn `23–30°C` (`climate`), Hút bụi (`vacuum`), Thông báo/TTS (`notify`, `zalo_bot`, `tts`), và quản lý nhiệm vụ gia đình (`FamilyIntelligenceEngine`).
+    - **Miền bị khóa tuyệt đối (`safety_invariants`)**: Cấm vĩnh viễn `modbus`, `lock`, `alarm_control_panel`, `automation`, `number`, `*inverter*`, `*soc*`, `*camera*`, `*frigate*`, `lock.*`; giữ `memory_lifecycle.enabled = false` và `owner_ha_user_ids = []` cho tới khi chủ nhà cấu hình xác thực; không có Device Monitoring.
   - **Suy luận đa bước, Công cụ & Đa mô hình**: `HARestClient.get_history()`, `ToolRegistry` (6 tool chỉ đọc chuẩn schema), `ModelRouter` 3 tầng (`fast`/`reasoning`/`vision` + thống kê token/chi phí), `ReasoningEngine` (ReAct ≤ 3 bước + fallback cục bộ khi LLM offline).
   - **Tự chủ 3 cấp (`Quan sát / OBSERVE` • `Đề xuất / SUGGEST` • `Tự động / AUTO`) & Hàng đợi duyệt (`ApprovalQueue`)**: ma trận đầy đủ `3 chế độ × 4 cấp rủi ro × 4 nguồn lệnh` do code server gắn cứng, TTL hết hạn (30p/60p) và bắt buộc kiểm tra lại `Kill Switch` + `PolicyEngine` trên trạng thái live khi duyệt.
   - **Lập kế hoạch (`PlanningEngine`), Chủ động (`ProactiveEngine`) & Học hỏi (`LearningEngine`)**: kế hoạch tối ưu điện nhiều bước có rollback theo `plan_id`, phát hiện các bất thường sinh hoạt & an toàn điện/an ninh 0-LLM (lỗi inverter, pin xả nhanh, điều hòa phòng trống, điều hòa kém mát, cửa chưa khóa đêm) kèm báo thẳng Zalo khi LLM chết, và học thói quen đa ngày (`≥ 3 lần` qua `≥ 2 ngày` lịch, chống nhớ nhầm từ 1 lần nhất thời).
@@ -47,10 +56,10 @@ Repository Add-on chính thức cho **Home Assistant OS / Supervised**, giúp ch
    ```
 4. Tìm **AI House Manager (Quản gia AI)** → bấm **Install (Cài đặt)**.
 5. Vào tab **Configuration (Cấu hình)**:
-   - Chọn chế độ (`readonly` cho lần đầu, `stage2_basic`, hoặc `full_auto` khi đã sẵn sàng).
-   - Chọn `llm_provider` (`ai_proxy_router`, `9router`, hoặc `ollama`) và điền URL / API Key tương ứng (có thể chọn thêm `llm_fallback_provider`).
+   - Mặc định Add-on chạy chế độ **`full_auto`** (có thể chuyển về `readonly` hoặc `stage2_basic` nếu cần).
+   - Chọn `llm_provider` (`9router`, `ai_proxy_router`, hoặc `ollama`), điền `ninerouter_base_url` (mặc định `http://homeassistant.local:20128/v1`) và `ninerouter_api_key` (hoặc API Key/URL của provider tương ứng; có thể bật thêm `llm_fallback_provider`).
    - Không cần nhập `ha_token_override` (Add-on tự kết nối HA Core nội bộ bằng `SUPERVISOR_TOKEN`).
-   - Mặc định truy cập qua **HA Ingress** (không mở cổng `8765`). Nếu chủ động mở cổng `8765/tcp` trong LAN, bắt buộc điền `api_secret_token`.
+   - Mặc định truy cập qua **HA Ingress** (không mở cổng `8765`). Nếu chủ động mở cổng `8765/tcp` trong LAN, bắt buộc điền `api_secret_token` (endpoint `/health` nội bộ trên `127.0.0.1` vẫn hoạt động cho Docker `HEALTHCHECK`, còn các API chẩn đoán/log từ xa vẫn yêu cầu xác thực).
 6. Bật **Start on boot**, **Watchdog**, **Show in sidebar** → bấm **Start**.
 7. Mở mục **Quản gia AI** trên thanh sidebar → vào tab **Thiết lập Nhà**:
    - Bấm **Quét & Tự cấu hình từ HA** (cho nhà mới) hoặc **Nhập cấu hình (.json)** (để nạp cấu hình có sẵn).

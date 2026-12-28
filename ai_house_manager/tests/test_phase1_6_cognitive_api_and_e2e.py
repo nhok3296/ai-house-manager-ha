@@ -755,11 +755,10 @@ async def test_phase1_6_full_e2e_all_pipelines_timeouts_and_0_llm_explain(
 # ----------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_phase1_6_repeated_idempotent_migration_on_backup_db_copy(tmp_path: Path) -> None:
-    live_db = ADDON_ROOT / "data" / "house_manager.db"
-    if not live_db.exists():
-        pytest.skip("No baseline house_manager.db present in repo data/")
+    from tests.test_phase1_5_selective_orchestrator import _seed_legacy_baseline_db
+
     copy_db = tmp_path / "backup_p16_copy.db"
-    shutil.copy2(live_db, copy_db)
+    _seed_legacy_baseline_db(copy_db)
 
     # Run full initialization + recovery 3 times consecutively (idempotency proof)
     for run_idx in range(3):
@@ -786,6 +785,10 @@ async def test_phase1_6_repeated_idempotent_migration_on_backup_db_copy(tmp_path
                     "trace": {"owner_id": "local_owner", "stages": ["OBSERVE", "DECIDE", "REFLECT"]},
                 }
             )
+        assert mem._conn is not None
+        async with mem._conn.execute("SELECT summary FROM episodic_memories WHERE event_type = 'climate_adjust'") as cur:
+            ep_row = await cur.fetchone()
+        assert ep_row is not None and ep_row[0] == "Legacy episode"
         integ = await mem.check_integrity()
         assert integ["ok"] is True
         got = await mem.get_cognitive_trace("trc_p16_idem")

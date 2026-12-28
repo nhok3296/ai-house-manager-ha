@@ -701,13 +701,61 @@ def test_phase1_5_thin_orchestrator_loc_ast_no_bypass_and_no_device_monitoring()
 # ----------------------------------------------------------------------
 # 8. Safe Migration & Orchestrator Trace Smoke Test on Isolated Backup DB Copy
 # ----------------------------------------------------------------------
+def _seed_legacy_baseline_db(db_path: Path) -> None:
+    """Create a realistic legacy pre-Phase-1 SQLite DB in tmp_path (zero Live DB access)."""
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE episodic_memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            event_type TEXT NOT NULL,
+            entity_id TEXT,
+            summary TEXT NOT NULL,
+            outcome TEXT,
+            details_json TEXT,
+            importance REAL DEFAULT 0.5
+        );
+        CREATE TABLE semantic_memories (
+            mem_key TEXT PRIMARY KEY,
+            category TEXT NOT NULL,
+            entity_id TEXT,
+            summary TEXT NOT NULL,
+            confidence REAL DEFAULT 0.7,
+            source TEXT DEFAULT 'learned',
+            metadata_json TEXT,
+            active INTEGER DEFAULT 1,
+            updated_at REAL NOT NULL
+        );
+        CREATE TABLE pending_approvals (
+            id TEXT PRIMARY KEY,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            status TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            reason TEXT,
+            actions_json TEXT NOT NULL,
+            resolved_at REAL,
+            resolution_note TEXT
+        );
+        INSERT INTO episodic_memories (ts, event_type, entity_id, summary, outcome, details_json, importance)
+        VALUES (1700000000.0, 'climate_adjust', 'climate.living_room', 'Legacy episode', 'ok', '{}', 0.6);
+        INSERT INTO semantic_memories (mem_key, category, entity_id, summary, confidence, source, metadata_json, active, updated_at)
+        VALUES ('legacy_pref_1', 'preference', 'climate.living_room', 'Legacy 26C', 0.8, 'user_edited_habit', '{}', 1, 1700000000.0);
+        INSERT INTO pending_approvals (id, created_at, expires_at, status, summary, reason, actions_json)
+        VALUES ('apr_legacy_1', 1700000000.0, 1700001800.0, 'approved', 'Legacy approval', 'test', '[]');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
 @pytest.mark.asyncio
 async def test_phase1_5_backup_db_copy_migration_and_trace_write(tmp_path: Path) -> None:
-    live_db = ADDON_ROOT / "data" / "house_manager.db"
-    if not live_db.exists():
-        pytest.skip("No baseline house_manager.db present in repo data/")
     copy_db = tmp_path / "backup_p15_copy.db"
-    shutil.copy2(live_db, copy_db)
+    _seed_legacy_baseline_db(copy_db)
 
     mem = MemoryEngine(copy_db)
     await mem.initialize()
@@ -716,6 +764,18 @@ async def test_phase1_5_backup_db_copy_migration_and_trace_write(tmp_path: Path)
         await aq.initialize()
         await aq.recover_interrupted()
         await mem.recover_interrupted_executions()
+
+        # Legacy data must remain intact after migration
+        assert mem._conn is not None
+        async with mem._conn.execute("SELECT summary FROM semantic_memories WHERE mem_key = 'legacy_pref_1'") as cur:
+            row = await cur.fetchone()
+        assert row is not None and row[0] == "Legacy 26C"
+
+        # New Phase 1.3-1.5 tables & indexes must exist
+        async with mem._conn.execute("SELECT name FROM sqlite_master WHERE type='table'") as cur:
+            tables = {r[0] for r in await cur.fetchall()}
+        assert {"cognitive_traces", "decision_evaluations", "execution_attempts"}.issubset(tables)
+
         tid = await mem.save_cognitive_trace(
             {
                 "trace_id": "trc_p15_mig_ok",

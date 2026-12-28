@@ -161,3 +161,26 @@ def test_structured_audit_logger_redacts_secrets_and_uses_fallback_on_failure(tm
     found = al.query_by_correlation("cor_secret_1")
     assert len(found) == 2
     assert found[1]["verification_status"] == "TIMEOUT"
+
+
+def test_loopback_healthcheck_allowed_and_remote_diagnostics_require_auth() -> None:
+    from types import SimpleNamespace
+    from house_manager.api.cognitive_routes import resolve_request_auth
+
+    def _req(peer_ip: str, path: str, headers: dict[str, str] | None = None) -> Any:
+        return SimpleNamespace(
+            client=SimpleNamespace(host=peer_ip),
+            headers=headers or {},
+            url=SimpleNamespace(path=path),
+            query_params={},
+        )
+
+    # Loopback Docker HEALTHCHECK (127.0.0.1) succeeds even when api_secret_token is set
+    denied_hc, prin_hc = resolve_request_auth(_req("127.0.0.1", "/health"), "prod_secret_xyz")
+    assert denied_hc is None and prin_hc is not None
+
+    # Remote request to /logs/correlation/... or /diagnostics/bundle without token MUST be denied (401/403)
+    denied_log, _ = resolve_request_auth(_req("192.168.1.50", "/logs/correlation/cor_1"), "prod_secret_xyz")
+    denied_diag, _ = resolve_request_auth(_req("192.168.1.50", "/diagnostics/bundle"), "prod_secret_xyz")
+    assert denied_log is not None and denied_log.status_code in (401, 403)
+    assert denied_diag is not None and denied_diag.status_code in (401, 403)
