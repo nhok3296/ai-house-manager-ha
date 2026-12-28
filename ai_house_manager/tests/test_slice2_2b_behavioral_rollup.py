@@ -147,8 +147,8 @@ async def test_22b_purge_retention_atomicity_and_quarantine_90d(tmp_path: Path) 
         ingest = BehavioralIngestEngine(conn, lock)
         rollup = BehavioralRollupEngine(conn, lock)
 
-        # Seed and seal 2024-01 (expired at 2026-06) and 2025-05 (still in 16-month retention at 2026-06: cutoff=2025-02)
-        for yr, mo in ((2024, 1), (2025, 5)):
+        # Seed and seal 2024-01 & 2025-01 (expired at 2026-06: cutoff=2025-02), and 2025-02 & 2025-05 (in retention)
+        for yr, mo in ((2024, 1), (2025, 1), (2025, 2), (2025, 5)):
             ts = datetime.datetime(yr, mo, 15, 22, 0, 0, tzinfo=VN_TZ).timestamp()
             await ingest.ingest_event(
                 BehavioralEvent(
@@ -168,7 +168,22 @@ async def test_22b_purge_retention_atomicity_and_quarantine_90d(tmp_path: Path) 
 
         now_2026_06 = datetime.datetime(2026, 6, 10, 12, 0, 0, tzinfo=VN_TZ).timestamp()
 
-        # Simulate mid-purge failure on watermark DELETE -> entire purge MUST rollback atomically!
+        # Simulate mid-purge failure at step 2 (DELETE context_stats) -> step 1 (aggregates) MUST rollback!
+        await conn.execute(
+            """
+            CREATE TRIGGER _test_fail_ctx_del BEFORE DELETE ON behavioral_seasonal_context_stats
+            BEGIN SELECT RAISE(ABORT, 'simulated_step2_purge_failure'); END;
+            """
+        )
+        await conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            await rollup.purge_expired_months(now_ts=now_2026_06)
+        await conn.execute("DROP TRIGGER _test_fail_ctx_del")
+        await conn.commit()
+        async with conn.execute("SELECT COUNT(*) FROM behavioral_seasonal_aggregates WHERE year_month = '2024-01'") as cur:
+            assert int((await cur.fetchone())[0]) == 1
+
+        # Simulate mid-purge failure at step 4 (DELETE watermark) -> entire purge MUST rollback atomically!
         await conn.execute(
             """
             CREATE TRIGGER _test_fail_wm_del BEFORE DELETE ON behavioral_rollup_months
@@ -185,18 +200,22 @@ async def test_22b_purge_retention_atomicity_and_quarantine_90d(tmp_path: Path) 
         async with conn.execute("SELECT COUNT(*) FROM behavioral_seasonal_aggregates WHERE year_month = '2024-01'") as cur:
             assert int((await cur.fetchone())[0]) == 1
 
-        # Real purge removes ONLY 2024-01, keeping 2025-05 intact with 0 orphans
+        # Real purge removes ONLY 2024-01 & 2025-01 (< cutoff 2025-02), keeping 2025-02 & 2025-05 intact with 0 orphans
         res_p = await rollup.purge_expired_months(now_ts=now_2026_06)
         assert res_p["status"] == "purged"
         assert res_p["cutoff_ym"] == "2025-02"
-        assert res_p["purged_months"] == ["2024-01"]
+        assert res_p["purged_months"] == ["2024-01", "2025-01"]
 
         for tbl in ("behavioral_rollup_months", "behavioral_seasonal_context_stats", "behavioral_seasonal_aggregates"):
-            async with conn.execute(f"SELECT year_month FROM {tbl}") as cur:
+            async with conn.execute(f"SELECT year_month FROM {tbl} ORDER BY year_month ASC") as cur:
                 yms = [r[0] for r in await cur.fetchall()]
-            assert yms == ["2025-05"]
+            assert yms == ["2025-02", "2025-05"]
 
-        # Quarantine 90-day purge keeps recent rows and deletes >90d rows
+        for raw_tbl in ("behavioral_daily_observations", "behavioral_session_transitions", "behavioral_chain_mismatch_audit"):
+            async with conn.execute(f"SELECT COUNT(*) FROM {raw_tbl}") as cur:
+                assert int((await cur.fetchone())[0]) == 0
+
+        # Quarantine 90-day purge keeps rows at <= 90d boundary and deletes > 90d rows
         await conn.execute(
             """
             INSERT INTO behavioral_sealed_quarantine (
@@ -204,14 +223,15 @@ async def test_22b_purge_retention_atomicity_and_quarantine_90d(tmp_path: Path) 
                 event_ts, provenance_source, reason, recorded_at
             ) VALUES
                 ('q_old', 'k_old', 'climate.a', 'climate', '2024-01-01', '2024-01', 1704067200.0, 'user_manual_confirmed', 'rejected_sealed_month', ?),
+                ('q_edge', 'k_edge', 'climate.a', 'climate', '2026-03-12', '2026-03', 1773273600.0, 'user_manual_confirmed', 'rejected_sealed_month', ?),
                 ('q_new', 'k_new', 'climate.a', 'climate', '2026-06-01', '2026-06', 1780272000.0, 'user_manual_confirmed', 'rejected_sealed_month', ?)
             """,
-            (now_2026_06 - 95 * 86400.0, now_2026_06 - 10 * 86400.0),
+            (now_2026_06 - 90 * 86400.0 - 1.0, now_2026_06 - 90 * 86400.0, now_2026_06 - 10 * 86400.0),
         )
         await conn.commit()
         q_res = await rollup.purge_expired_quarantine(now_ts=now_2026_06)
         assert q_res["deleted_count"] == 1
-        async with conn.execute("SELECT quarantine_id FROM behavioral_sealed_quarantine") as cur:
-            assert [r[0] for r in await cur.fetchall()] == ["q_new"]
+        async with conn.execute("SELECT quarantine_id FROM behavioral_sealed_quarantine ORDER BY quarantine_id ASC") as cur:
+            assert [r[0] for r in await cur.fetchall()] == ["q_edge", "q_new"]
     finally:
         await mem.close()
