@@ -6,8 +6,8 @@
 ---
 
 ## 1. Điều kiện kích hoạt & Preflight bắt buộc
-1. Dừng dịch vụ `ai_house_manager` trước khi sửa cấu hình và sao lưu DB.
-2. Điền danh sách HA User ID thực tế của chủ nhà vào `config/settings.yaml`:
+1. Dừng dịch vụ `ai_house_manager` trước khi sửa cấu hình và sao lưu DB (hoặc dùng quy trình **Xác minh Chủ nhà** từ Governance Dashboard / API khi đã bật cấu hình).
+2. Điền danh sách HA User ID thực tế của chủ nhà vào `config/settings.yaml` (hoặc xác minh qua `POST /memory/owner-verification/verify` bởi Human Admin từ entity `person.*` của Home Assistant):
    ```yaml
    provenance:
      owner_ha_user_ids:
@@ -16,6 +16,7 @@
 3. Kiểm tra `GET /memory/lifecycle/status` (hoặc `GET /health`):
    - `preflight.status == "ready"`
    - `preflight.owner_mapping_configured == true`
+   - `runtime.auto_paused == false`
    - `sqlite_integrity.ok == true`
 
 ## 2. Backup bắt buộc trước khi kích hoạt
@@ -34,6 +35,7 @@ Theo dõi định kỳ qua `GET /memory/lifecycle/status`, `GET /memory/lifecycl
 - `runtime.consecutive_failures` & `runtime.auto_paused`: kỳ vọng `0` và `false`.
 - `db_history.open_conflicts` & `habit_drift_events` (`pending_owner_review`): chủ nhà duyệt thủ công qua Governance Dashboard.
 
-## 5. Tiêu chí tự động dừng & Dừng khẩn cấp
-- **Tự động dừng (Circuit Breaker):** `MemoryLifecycleManager` tự chuyển `auto_paused = true` nếu `tick()` gặp `partial_failed` hoặc `failed` **3 lần liên tiếp**, ngừng mọi thao tác rollup/seal/consolidation/purge cho đến khi khởi động lại sau khi khắc phục.
+## 5. Tiêu chí tự động dừng, Phục hồi có kiểm soát & Dừng khẩn cấp
+- **Tự động dừng bền vững (Persisted Circuit Breaker):** `MemoryLifecycleManager` tự chuyển `auto_paused = true` và ghi `lifecycle_auto_paused` vào `memory_consolidation_runs` nếu `tick()` gặp `partial_failed` hoặc `failed` **3 lần liên tiếp**. Trạng thái `auto_paused` **được giữ nguyên qua restart** để ngăn vòng lặp lỗi.
+- **Khôi phục có kiểm soát (Controlled Resume):** Sau khi đã xử lý nguyên nhân gốc rễ, chỉ `Human Admin` (`_require_human_admin()`) mới được gọi `POST /memory/lifecycle/resume` để ghi `lifecycle_resumed` và mở lại lịch chạy.
 - **Dừng thủ công ngay lập tức** nếu phát hiện: `sqlite_integrity.ok == false`, `auto_paused == true`, lỗi `SQLITE_CORRUPT`, hoặc tăng đột biến `dropped_count`.
