@@ -13,12 +13,14 @@ from typing import Any
 
 import aiosqlite
 
+from house_manager.engines.cognitive_storage import CognitiveStorageMixin
+
 logger = logging.getLogger(__name__)
 
 _FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
-class MemoryEngine:
+class MemoryEngine(CognitiveStorageMixin):
     """5-layer persistent memory using SQLite + FTS5 (graceful LIKE fallback if FTS5 unavailable):
     1. Short-term memory (in-memory TTL ring buffer)
     2. Conversation memory (`chat_messages`)
@@ -227,6 +229,10 @@ class MemoryEngine:
                 rb_migrated = True
         if rb_migrated:
             await self._conn.commit()
+
+        # Phase 1.3: Create cognitive_traces, decision_evaluations, execution_attempts,
+        # reusable_lessons, storage_retention_events + nullable linkage columns
+        await self._create_cognitive_tables_and_migrations()
 
         # Remove legacy Device Monitoring tables/config completely (v3.3.0) without touching any other history
         await self._conn.executescript(
@@ -764,6 +770,9 @@ class MemoryEngine:
         ts: float | None = None,
         executed: bool | None = True,
         verified: bool | None = True,
+        trace_id: str | None = None,
+        action_id: str | None = None,
+        attempt_id: str | None = None,
     ) -> None:
         snap_ts = float(ts) if ts is not None else time.time()
         exec_int = None if executed is None else (1 if executed else 0)
@@ -774,9 +783,10 @@ class MemoryEngine:
             await self._conn.execute(
                 """
                 INSERT INTO rollback_snapshots (
-                    entity_id, domain, service, before_state, after_state, plan_id, ts, executed, verified
+                    entity_id, domain, service, before_state, after_state, plan_id, ts,
+                    executed, verified, trace_id, action_id, attempt_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(entity_id) DO UPDATE SET
                     domain=excluded.domain,
                     service=excluded.service,
@@ -785,9 +795,25 @@ class MemoryEngine:
                     plan_id=excluded.plan_id,
                     ts=excluded.ts,
                     executed=excluded.executed,
-                    verified=excluded.verified
+                    verified=excluded.verified,
+                    trace_id=excluded.trace_id,
+                    action_id=excluded.action_id,
+                    attempt_id=excluded.attempt_id
                 """,
-                (entity_id, domain, service, before_state, after_state, plan_id, snap_ts, exec_int, ver_int),
+                (
+                    entity_id,
+                    domain,
+                    service,
+                    before_state,
+                    after_state,
+                    plan_id,
+                    snap_ts,
+                    exec_int,
+                    ver_int,
+                    trace_id,
+                    action_id,
+                    attempt_id,
+                ),
             )
             await self._conn.commit()
 
@@ -1118,8 +1144,8 @@ class MemoryEngine:
                 INSERT INTO action_results (
                     ts, manager, entity_id, service, allowed, executed, verified,
                     policy_reason, before_state, after_state, error, data_json, reason,
-                    ai_provider, ai_model, ai_used_fallback
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ai_provider, ai_model, ai_used_fallback, trace_id, action_id, attempt_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec.get("timestamp", time.time()),
@@ -1138,6 +1164,9 @@ class MemoryEngine:
                     str(rec.get("ai_provider") or "") or None,
                     str(rec.get("ai_model") or "") or None,
                     used_fb_val,
+                    rec.get("trace_id"),
+                    rec.get("action_id"),
+                    rec.get("attempt_id"),
                 ),
             )
             await self._conn.commit()
@@ -1250,7 +1279,9 @@ class MemoryEngine:
             deleted += max(0, cur_rb.rowcount or 0)
             if deleted > 0:
                 await self._conn.commit()
-            return deleted
+        cog_ret = await self.enforce_cognitive_retention()
+        deleted += sum(int(v) for v in (cog_ret.get("deleted") or {}).values())
+        return deleted
 
     async def get_recent_decisions(self, limit: int = 30) -> list[dict[str, Any]]:
         if self._conn is None:

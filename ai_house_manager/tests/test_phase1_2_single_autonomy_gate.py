@@ -808,15 +808,12 @@ async def test_legacy_v350_pending_approvals_migration_and_idempotent_recovery(t
     aq = ApprovalQueue(mem, gw, ctx, autonomy_gate=gate)
 
     try:
-        # 5a. Migration succeeds cleanly with existing rows
+        # 5a. Migration succeeds cleanly with existing rows (and ApprovalQueue stays scoped to pending_approvals)
         await aq.initialize()
-
-        # Verify Phase 1.3 tables do NOT exist yet in Phase 1.2!
         assert mem._conn is not None
-        async with mem._conn.execute("SELECT name FROM sqlite_master WHERE type='table'") as cur:
-            tables = {row["name"] for row in await cur.fetchall()}
-        for p13_tbl in ("cognitive_traces", "decision_evaluations", "execution_attempts", "reusable_lessons"):
-            assert p13_tbl not in tables
+        async with mem._conn.execute("PRAGMA table_info(pending_approvals)") as cur:
+            pa_cols = {row["name"] for row in await cur.fetchall()}
+        assert {"approved_payload_json", "payload_hash", "approval_record_json", "context_digest_json", "resolution_code"}.issubset(pa_cols)
 
         # 5b. Legacy pending row invalidated (NEVER forged hash, NEVER executable!)
         leg_p = await aq.get_item("apr_legacy_pending")

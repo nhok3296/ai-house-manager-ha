@@ -111,7 +111,8 @@ class ApprovalQueue:
                     payload_hash TEXT,
                     approval_record_json TEXT,
                     context_digest_json TEXT,
-                    resolution_code TEXT
+                    resolution_code TEXT,
+                    trace_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_approvals_status_exp ON pending_approvals(status, expires_at);
                 """
@@ -127,6 +128,7 @@ class ApprovalQueue:
                 ("approval_record_json", "TEXT"),
                 ("context_digest_json", "TEXT"),
                 ("resolution_code", "TEXT"),
+                ("trace_id", "TEXT"),
             ):
                 if col_name not in cols:
                     await conn.execute(f"ALTER TABLE pending_approvals ADD COLUMN {col_name} {col_type}")
@@ -252,6 +254,7 @@ class ApprovalQueue:
         ai_meta: dict[str, Any] | None = None,
         context_digest: dict[str, Any] | None = None,
         trace_id: str | None = None,
+        action_ids: list[str] | None = None,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
         """Queue actions for user confirmation with strict TTL and immutable SHA-256 payload."""
@@ -261,8 +264,14 @@ class ApprovalQueue:
         now = float(now_ts) if now_ts is not None else time.time()
         eff_ttl = float(ttl_sec) if ttl_sec is not None else (3600.0 if (plan_id or len(actions) > 1) else 1800.0)
         item_id = f"apr_{uuid.uuid4().hex[:10]}"
+        eff_trace_id = str(trace_id or f"trc_{uuid.uuid4().hex[:12]}").strip()
         actions_ser = [
             {
+                "action_id": (
+                    action_ids[i]
+                    if (action_ids is not None and i < len(action_ids) and action_ids[i])
+                    else f"act_{uuid.uuid4().hex[:10]}"
+                ),
                 "domain": a.domain,
                 "service": a.service,
                 "entity_id": a.entity_id,
@@ -272,7 +281,7 @@ class ApprovalQueue:
                 "expected_state": a.expected_state,
                 "command_origin": command_origin,
             }
-            for a in actions
+            for i, a in enumerate(actions)
         ]
         approved_payload_json, payload_hash = build_canonical_approval_payload(
             actions_ser,
@@ -293,8 +302,8 @@ class ApprovalQueue:
                     INSERT INTO pending_approvals (
                         id, created_at, expires_at, status, command_origin, risk_tier,
                         summary, reason, actions_json, plan_id, ai_meta_json,
-                        approved_payload_json, payload_hash, context_digest_json
-                    ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        approved_payload_json, payload_hash, context_digest_json, trace_id
+                    ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         item_id,
@@ -310,6 +319,7 @@ class ApprovalQueue:
                         approved_payload_json,
                         payload_hash,
                         context_digest_json,
+                        eff_trace_id,
                     ),
                 )
                 await conn.commit()
@@ -328,9 +338,8 @@ class ApprovalQueue:
             "plan_id": plan_id,
             "payload_hash": payload_hash,
             "context_digest": dict(context_digest or {}),
+            "trace_id": eff_trace_id,
         }
-        if trace_id is not None:
-            item["trace_id"] = trace_id
 
         if self._notifier is not None and getattr(self._notifier, "enabled", False):
             try:

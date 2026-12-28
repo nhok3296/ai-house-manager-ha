@@ -447,6 +447,8 @@ class Supervisor:
         await self.approval_queue.initialize()
         if hasattr(self.approval_queue, "recover_interrupted"):
             await self.approval_queue.recover_interrupted()
+        if hasattr(self.memory_engine, "recover_interrupted_executions"):
+            await self.memory_engine.recover_interrupted_executions()
         await self.learning_engine.initialize()
         await self.planning_engine.initialize()
         if hasattr(self.memory_engine, "prune_old_records"):

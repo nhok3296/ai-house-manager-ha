@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -74,6 +75,8 @@ class ActionExecutionResult:
     ai_used_fallback: bool | None = None
     trace_id: str | None = None
     action_id: str | None = None
+    attempt_id: str | None = None
+    evaluation_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -97,6 +100,10 @@ class ActionExecutionResult:
             out["trace_id"] = self.trace_id
         if self.action_id is not None:
             out["action_id"] = self.action_id
+        if self.attempt_id is not None:
+            out["attempt_id"] = self.attempt_id
+        if self.evaluation_id is not None:
+            out["evaluation_id"] = self.evaluation_id
         return out
 
 
@@ -444,12 +451,36 @@ class ActionGateway:
 
         # Clear cooldown for rollback of the exact entity so safe restoration succeeds
         self._policy.clear_cooldown(entity_id)
+        rb_trace_id = trace_id or f"trc_{uuid.uuid4().hex[:12]}"
+        rb_action_id = f"act_{uuid.uuid4().hex[:10]}"
+        rb_eval_id: str | None = None
+        if self._memory is not None and hasattr(self._memory, "create_decision_evaluation"):
+            rb_eval_id = await self._memory.create_decision_evaluation(
+                {
+                    "trace_id": rb_trace_id,
+                    "action_id": rb_action_id,
+                    "entity_id": entity_id,
+                    "action_service": action.full_service,
+                    "decision_type": "rollback",
+                    "command_origin": "user_direct_ui",
+                    "trigger_source": "rollback",
+                    "lifecycle_kind": "executed",
+                    "expected_state": expected_state,
+                    "rationale": action.reason,
+                    "action_success": None,
+                    "verified": None,
+                    "verdict": "in_progress",
+                }
+            )
         results = await self.execute_plan(
             [action],
             mode=mode,
             _gate_token=_gate_token,
             _caller_gate=_caller_gate,
-            trace_id=trace_id,
+            trace_id=rb_trace_id,
+            action_ids=[rb_action_id],
+            evaluation_ids=[rb_eval_id],
+            attempt_kind="rollback",
         )
         first_res = results[0] if results else None
         if first_res is not None and first_res.allowed and first_res.executed:
@@ -505,6 +536,10 @@ class ActionGateway:
         _caller_gate: Any = None,
         trace_id: str | None = None,
         action_ids: list[str] | None = None,
+        evaluation_ids: list[str | None] | None = None,
+        attempt_kind: str = "direct_execute",
+        approval_id: str | None = None,
+        payload_hash: str | None = None,
     ) -> list[ActionExecutionResult]:
         self._assert_valid_gate(_gate_token, _caller_gate)
         results: list[ActionExecutionResult] = []
@@ -520,6 +555,7 @@ class ActionGateway:
 
         for idx, action in enumerate(actions):
             act_id = action_ids[idx] if (action_ids is not None and idx < len(action_ids)) else None
+            eval_id = evaluation_ids[idx] if (evaluation_ids is not None and idx < len(evaluation_ids)) else None
             self._prune_recent_ai_targets()
             lock = self._get_entity_lock(action.entity_id)
             async with lock:
@@ -576,7 +612,21 @@ class ActionGateway:
                         ai_used_fallback=ai_fb,
                         trace_id=trace_id,
                         action_id=act_id,
+                        evaluation_id=eval_id,
                     )
+                    if (
+                        eval_id
+                        and self._memory is not None
+                        and hasattr(self._memory, "update_decision_evaluation_lifecycle")
+                    ):
+                        await self._memory.update_decision_evaluation_lifecycle(
+                            eval_id,
+                            verdict="blocked_safe",
+                            action_success=False,
+                            verified=False,
+                            lifecycle_kind="blocked_before_exec",
+                            note=decision_reason,
+                        )
                     await self._record_result(action, res)
                     results.append(res)
                     continue
@@ -588,12 +638,19 @@ class ActionGateway:
                     before_obj=before_obj,
                     rate_limit_already_reserved=rate_limit_reserved,
                     plan_id=plan_id,
+                    trace_id=trace_id,
+                    action_id=act_id,
+                    evaluation_id=eval_id,
+                    attempt_kind=attempt_kind,
+                    approval_id=approval_id,
+                    payload_hash=payload_hash,
                 )
                 res.ai_provider = ai_prov
                 res.ai_model = ai_mod
                 res.ai_used_fallback = ai_fb
                 res.trace_id = trace_id
                 res.action_id = act_id
+                res.evaluation_id = eval_id
                 await self._record_result(action, res)
                 results.append(res)
 
@@ -613,6 +670,10 @@ class ActionGateway:
         _caller_gate: Any = None,
         trace_id: str | None = None,
         action_ids: list[str] | None = None,
+        evaluation_ids: list[str | None] | None = None,
+        attempt_kind: str = "direct_execute",
+        approval_id: str | None = None,
+        payload_hash: str | None = None,
     ) -> list[ActionExecutionResult]:
         """Queue bulk shutoff actions (e.g. away_mode / room_away with >15 devices) across rate-limit windows
         instead of dropping remaining devices mid-way, while stopping immediately if Kill Switch is toggled ON."""
@@ -622,6 +683,7 @@ class ActionGateway:
         for i in range(0, len(actions), step):
             chunk = actions[i : i + step]
             chunk_ids = action_ids[i : i + step] if action_ids is not None else None
+            chunk_evals = evaluation_ids[i : i + step] if evaluation_ids is not None else None
             if self._policy.kill_switch_active:
                 # Let execute_plan record the clean Kill Switch refusal and stop bulk shutoff immediately
                 chunk_res = await self.execute_plan(
@@ -635,11 +697,16 @@ class ActionGateway:
                     _caller_gate=_caller_gate,
                     trace_id=trace_id,
                     action_ids=chunk_ids,
+                    evaluation_ids=chunk_evals,
+                    attempt_kind=attempt_kind,
+                    approval_id=approval_id,
+                    payload_hash=payload_hash,
                 )
                 all_results.extend(chunk_res)
                 break
             for local_idx, act in enumerate(chunk):
                 single_ids = [chunk_ids[local_idx]] if (chunk_ids is not None and local_idx < len(chunk_ids)) else None
+                single_evals = [chunk_evals[local_idx]] if (chunk_evals is not None and local_idx < len(chunk_evals)) else None
                 for _attempt in range(6):
                     if self._policy.kill_switch_active:
                         res_list = await self.execute_plan(
@@ -653,6 +720,10 @@ class ActionGateway:
                             _caller_gate=_caller_gate,
                             trace_id=trace_id,
                             action_ids=single_ids,
+                            evaluation_ids=single_evals,
+                            attempt_kind=attempt_kind,
+                            approval_id=approval_id,
+                            payload_hash=payload_hash,
                         )
                         all_results.extend(res_list)
                         return all_results
@@ -677,6 +748,10 @@ class ActionGateway:
                         _caller_gate=_caller_gate,
                         trace_id=trace_id,
                         action_ids=single_ids,
+                        evaluation_ids=single_evals,
+                        attempt_kind=attempt_kind,
+                        approval_id=approval_id,
+                        payload_hash=payload_hash,
                     )
                     if (
                         res_list
@@ -700,6 +775,13 @@ class ActionGateway:
         before_obj: dict[str, Any] | None = None,
         rate_limit_already_reserved: bool = False,
         plan_id: str | None = None,
+        *,
+        trace_id: str | None = None,
+        action_id: str | None = None,
+        evaluation_id: str | None = None,
+        attempt_kind: str = "direct_execute",
+        approval_id: str | None = None,
+        payload_hash: str | None = None,
     ) -> ActionExecutionResult:
         service_data = {k: v for k, v in dict(action.data).items() if not str(k).startswith("_")}
         if action.entity_id:
@@ -715,6 +797,27 @@ class ActionGateway:
                 "executed": None,
                 "verified": None,
             }
+
+        # Phase 1.3 Write-Once-Start: record execution_attempts(attempt_status='started', executed=NULL, verified=NULL)
+        # BEFORE calling HA so any mid-flight crash is cleanly recovered as 'interrupted_unknown' on restart.
+        attempt_id: str | None = None
+        if self._memory is not None and hasattr(self._memory, "start_execution_attempt"):
+            eff_trace = trace_id or f"trc_{uuid.uuid4().hex[:12]}"
+            eff_action = action_id or f"act_{uuid.uuid4().hex[:10]}"
+            eff_eval = evaluation_id or f"eval_{uuid.uuid4().hex[:10]}"
+            started = await self._memory.start_execution_attempt(
+                evaluation_id=eff_eval,
+                trace_id=eff_trace,
+                action_id=eff_action,
+                service=action.full_service,
+                attempt_kind=attempt_kind,
+                entity_id=action.entity_id,
+                approval_id=approval_id,
+                payload_hash=payload_hash,
+                before_state=before_state,
+                policy_reason=policy_reason,
+            )
+            attempt_id = str(started.get("attempt_id") or "") or None
 
         timed_out_but_sent = False
         try:
@@ -758,6 +861,27 @@ class ActionGateway:
                             plan_id=plan_id,
                             executed=True,
                             verified=True,
+                            trace_id=trace_id,
+                            action_id=action_id,
+                            attempt_id=attempt_id,
+                        )
+                    if attempt_id and self._memory is not None and hasattr(self._memory, "finalize_execution_attempt"):
+                        await self._memory.finalize_execution_attempt(
+                            attempt_id,
+                            attempt_status="verified_ok",
+                            executed=True,
+                            verified=True,
+                            after_state=after_after_to,
+                        )
+                    if evaluation_id and self._memory is not None and hasattr(self._memory, "update_decision_evaluation_lifecycle"):
+                        await self._memory.update_decision_evaluation_lifecycle(
+                            evaluation_id,
+                            verdict="success",
+                            action_success=True,
+                            verified=True,
+                            latest_attempt_id=attempt_id,
+                            lifecycle_kind="executed",
+                            note="Thực thi và xác minh thành công sau chậm phản hồi HTTP",
                         )
                     logger.info(
                         "Action [%s -> %s] succeeded despite slow HA response | before=%s after=%s",
@@ -779,11 +903,34 @@ class ActionGateway:
                         timestamp=time.time(),
                         data=dict(action.data or {}),
                         reason=action.reason,
+                        trace_id=trace_id,
+                        action_id=action_id,
+                        attempt_id=attempt_id,
+                        evaluation_id=evaluation_id,
                     )
                 timed_out_but_sent = True
 
             if action.entity_id:
                 self._recent_ai_targets.pop(action.entity_id, None)
+            full_err = f"{err_msg} (thiết bị chưa đổi trạng thái)" if timed_out_but_sent else err_msg
+            if attempt_id and self._memory is not None and hasattr(self._memory, "finalize_execution_attempt"):
+                await self._memory.finalize_execution_attempt(
+                    attempt_id,
+                    attempt_status="ha_error",
+                    executed=False,
+                    verified=False,
+                    error=full_err,
+                )
+            if evaluation_id and self._memory is not None and hasattr(self._memory, "update_decision_evaluation_lifecycle"):
+                await self._memory.update_decision_evaluation_lifecycle(
+                    evaluation_id,
+                    verdict="failed",
+                    action_success=False,
+                    verified=False,
+                    latest_attempt_id=attempt_id,
+                    lifecycle_kind="executed",
+                    note=full_err,
+                )
             logger.error(
                 "Failed HA call_service %s (%s): %s",
                 action.full_service,
@@ -795,7 +942,7 @@ class ActionGateway:
                 executed=False,
                 verified=False,
                 policy_reason=policy_reason,
-                error=f"{err_msg} (thiết bị chưa đổi trạng thái)" if timed_out_but_sent else err_msg,
+                error=full_err,
                 entity_id=action.entity_id,
                 service=action.full_service,
                 before_state=before_state,
@@ -803,6 +950,10 @@ class ActionGateway:
                 timestamp=time.time(),
                 data=dict(action.data or {}),
                 reason=action.reason,
+                trace_id=trace_id,
+                action_id=action_id,
+                attempt_id=attempt_id,
+                evaluation_id=evaluation_id,
             )
 
         # Verify state after execution
@@ -838,7 +989,30 @@ class ActionGateway:
                     plan_id=plan_id,
                     executed=True,
                     verified=bool(verified),
+                    trace_id=trace_id,
+                    action_id=action_id,
+                    attempt_id=attempt_id,
                 )
+
+        if attempt_id and self._memory is not None and hasattr(self._memory, "finalize_execution_attempt"):
+            await self._memory.finalize_execution_attempt(
+                attempt_id,
+                attempt_status="verified_ok" if verified else "unverified",
+                executed=True,
+                verified=bool(verified),
+                after_state=after_state,
+                error=None if verified else "Trạng thái sau thực thi chưa khớp kỳ vọng",
+            )
+        if evaluation_id and self._memory is not None and hasattr(self._memory, "update_decision_evaluation_lifecycle"):
+            await self._memory.update_decision_evaluation_lifecycle(
+                evaluation_id,
+                verdict="success" if verified else "unverified",
+                action_success=True,
+                verified=bool(verified),
+                latest_attempt_id=attempt_id,
+                lifecycle_kind="executed",
+                note="Xác minh trạng thái khớp kỳ vọng" if verified else "Trạng thái sau thực thi chưa khớp kỳ vọng",
+            )
 
         logger.info(
             "Action executed [%s -> %s] | before=%s after=%s verified=%s",
@@ -861,6 +1035,10 @@ class ActionGateway:
             timestamp=time.time(),
             data=dict(action.data or {}),
             reason=action.reason,
+            trace_id=trace_id,
+            action_id=action_id,
+            attempt_id=attempt_id,
+            evaluation_id=evaluation_id,
         )
 
     async def _verify_entity_state(

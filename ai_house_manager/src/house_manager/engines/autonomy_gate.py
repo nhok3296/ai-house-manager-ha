@@ -442,11 +442,43 @@ class SingleAutonomyGate:
         cm = getattr(self._sup, "context_model", None) if self._sup is not None else None
         policy = self._gateway._policy
 
-        to_execute: list[tuple[ProposedAction, str]] = []
-        to_approve: list[ProposedAction] = []
-        to_deny_policy: list[tuple[ProposedAction, str]] = []
+        to_execute: list[tuple[ProposedAction, str, str | None]] = []
+        to_approve: list[tuple[ProposedAction, str]] = []
+        to_deny_policy: list[tuple[ProposedAction, str, str | None]] = []
         pre_blocked: list[ActionExecutionResult] = []
         highest_approval_risk = "SAFE_AUTO"
+        mem = getattr(self._gateway, "_memory", None)
+        can_eval = mem is not None and hasattr(mem, "create_decision_evaluation")
+
+        async def _create_eval(
+            action_obj: ProposedAction,
+            act_id_val: str,
+            *,
+            lifecycle_kind: str,
+            verdict: str,
+            action_success: bool | None,
+            verified: bool | None,
+            rationale_text: str,
+        ) -> str | None:
+            if not can_eval:
+                return None
+            return await mem.create_decision_evaluation(
+                {
+                    "trace_id": eff_trace_id,
+                    "action_id": act_id_val,
+                    "entity_id": action_obj.entity_id,
+                    "action_service": action_obj.full_service,
+                    "decision_type": decision_type or (action_obj.manager or "general"),
+                    "command_origin": eff_origin,
+                    "trigger_source": action_obj.manager or eff_origin,
+                    "lifecycle_kind": lifecycle_kind,
+                    "expected_state": action_obj.expected_state,
+                    "rationale": rationale_text or action_obj.reason or summary,
+                    "action_success": action_success,
+                    "verified": verified,
+                    "verdict": verdict,
+                }
+            )
 
         for act in actions:
             act_id = f"act_{uuid.uuid4().hex[:10]}"
@@ -454,16 +486,25 @@ class SingleAutonomyGate:
             self._manager_counts[mgr] = self._manager_counts.get(mgr, 0) + 1
 
             # Stamp server_origin strictly in Python server code (never trusting LLM/client origin!)
-            act.command_origin = server_origin
+            act.command_origin = eff_origin
             aut = policy.evaluate_autonomy(
                 act,
                 mode=eff_mode,
                 context_snapshot=hs,
-                server_origin=server_origin,
+                server_origin=eff_origin,
             )
             if aut.outcome == "deny":
                 self._stats["blocked_by_policy"] += 1
-                to_deny_policy.append((act, act_id))
+                ev_id = await _create_eval(
+                    act,
+                    act_id,
+                    lifecycle_kind="blocked_before_exec",
+                    verdict="blocked_safe",
+                    action_success=False,
+                    verified=False,
+                    rationale_text=aut.reason,
+                )
+                to_deny_policy.append((act, act_id, ev_id))
                 continue
 
             dom = act.domain.strip().lower()
@@ -473,7 +514,7 @@ class SingleAutonomyGate:
                     act,
                     hs,
                     sit_ctx,
-                    server_origin=server_origin,
+                    server_origin=eff_origin,
                     decision_type=decision_type,
                 )
                 if not dq_verdict.allowed:
@@ -484,9 +525,27 @@ class SingleAutonomyGate:
                         for t in missing_tags
                     ):
                         self._stats["blocked_by_data_quality"] += 1
-                        to_deny_policy.append((act, act_id))
+                        ev_id = await _create_eval(
+                            act,
+                            act_id,
+                            lifecycle_kind="blocked_before_exec",
+                            verdict="blocked_safe",
+                            action_success=False,
+                            verified=False,
+                            rationale_text=dq_verdict.reason,
+                        )
+                        to_deny_policy.append((act, act_id, ev_id))
                         continue
                     self._stats["blocked_by_data_quality"] += 1
+                    ev_id = await _create_eval(
+                        act,
+                        act_id,
+                        lifecycle_kind="blocked_before_exec",
+                        verdict="blocked_safe",
+                        action_success=False,
+                        verified=False,
+                        rationale_text=dq_verdict.reason,
+                    )
                     res_dq = self._make_blocked_result(
                         act,
                         dq_verdict.reason,
@@ -494,15 +553,25 @@ class SingleAutonomyGate:
                         action_id=act_id,
                         ai_meta=ai_meta,
                     )
+                    res_dq.evaluation_id = ev_id
                     await self._gateway._record_result(act, res_dq)
                     pre_blocked.append(res_dq)
                     continue
 
                 # Contextual Guard check (guest protection, likely returning, OFF != turn_on)
                 if not skip_context_guard and cm is not None and sit_ctx is not None:
-                    ctx_verdict = cm.evaluate_action_context(act, sit_ctx, server_origin=server_origin)
+                    ctx_verdict = cm.evaluate_action_context(act, sit_ctx, server_origin=eff_origin)
                     if not ctx_verdict.allowed:
                         self._stats["blocked_by_context"] += 1
+                        ev_id = await _create_eval(
+                            act,
+                            act_id,
+                            lifecycle_kind="blocked_before_exec",
+                            verdict="blocked_safe",
+                            action_success=False,
+                            verified=False,
+                            rationale_text=ctx_verdict.reason_vi,
+                        )
                         res_ctx = self._make_blocked_result(
                             act,
                             ctx_verdict.reason_vi,
@@ -510,28 +579,48 @@ class SingleAutonomyGate:
                             action_id=act_id,
                             ai_meta=ai_meta,
                         )
+                        res_ctx.evaluation_id = ev_id
                         await self._gateway._record_result(act, res_ctx)
                         pre_blocked.append(res_ctx)
                         continue
 
             if aut.outcome == "execute":
-                to_execute.append((act, act_id))
+                ev_id = await _create_eval(
+                    act,
+                    act_id,
+                    lifecycle_kind="executed",
+                    verdict="in_progress",
+                    action_success=None,
+                    verified=None,
+                    rationale_text=act.reason or summary,
+                )
+                to_execute.append((act, act_id, ev_id))
             else:
-                to_approve.append(act)
+                await _create_eval(
+                    act,
+                    act_id,
+                    lifecycle_kind="pending_approval",
+                    verdict="pending_approval",
+                    action_success=None,
+                    verified=None,
+                    rationale_text=act.reason or summary,
+                )
+                to_approve.append((act, act_id))
                 if _RISK_RANK.get(aut.risk_tier, 1) > _RISK_RANK.get(highest_approval_risk, 1):
                     highest_approval_risk = aut.risk_tier
 
         gateway_results: list[ActionExecutionResult] = []
-        run_pairs = to_execute + to_deny_policy
+        run_triples = to_execute + to_deny_policy
         merged_overrides = dict(context_overrides or {})
         if self._sup is not None and getattr(self._sup, "_ha_sync_failed", False):
             merged_overrides["ha_connected"] = False
         if isinstance(hs.get("rooms"), dict):
             merged_overrides.setdefault("rooms", hs["rooms"])
 
-        if run_pairs:
-            run_actions = [a for a, _ in run_pairs]
-            run_ids = [aid for _, aid in run_pairs]
+        if run_triples:
+            run_actions = [a for a, _, _ in run_triples]
+            run_ids = [aid for _, aid, _ in run_triples]
+            run_eval_ids = [eid for _, _, eid in run_triples]
             if len(run_actions) > 5:
                 gateway_results = await self._gateway.execute_plan_paced(
                     run_actions,
@@ -544,6 +633,8 @@ class SingleAutonomyGate:
                     _caller_gate=self,
                     trace_id=eff_trace_id,
                     action_ids=run_ids,
+                    evaluation_ids=run_eval_ids,
+                    attempt_kind="direct_execute",
                 )
             else:
                 gateway_results = await self._gateway.execute_plan(
@@ -556,6 +647,8 @@ class SingleAutonomyGate:
                     _caller_gate=self,
                     trace_id=eff_trace_id,
                     action_ids=run_ids,
+                    evaluation_ids=run_eval_ids,
+                    attempt_kind="direct_execute",
                 )
             self._stats["executed_actions"] += sum(1 for r in gateway_results if r.allowed and r.executed)
 
@@ -563,23 +656,26 @@ class SingleAutonomyGate:
 
         pending_approval: dict[str, Any] | None = None
         if to_approve:
+            approve_actions = [a for a, _ in to_approve]
+            approve_action_ids = [aid for _, aid in to_approve]
             aq = getattr(self._sup, "approval_queue", None) if self._sup is not None else None
             if aq is None:
                 # Fail closed if ApprovalQueue is missing
-                for act in to_approve:
+                for act, aid in to_approve:
                     res_no_aq = self._make_blocked_result(
                         act,
                         "Hành động cần người dùng duyệt nhưng ApprovalQueue chưa khả dụng (fail-closed).",
                         trace_id=eff_trace_id,
+                        action_id=aid,
                         ai_meta=ai_meta,
                     )
                     await self._gateway._record_result(act, res_no_aq)
                     exec_results.append(res_no_aq)
             else:
-                ctx_digest = self._build_context_digest(to_approve, hs, sit_ctx, decision_type=decision_type)
+                ctx_digest = self._build_context_digest(approve_actions, hs, sit_ctx, decision_type=decision_type)
                 pending_approval = await aq.enqueue(
-                    to_approve,
-                    command_origin=server_origin,
+                    approve_actions,
+                    command_origin=eff_origin,
                     risk_tier=highest_approval_risk,
                     summary=summary,
                     reason=reason,
@@ -587,6 +683,7 @@ class SingleAutonomyGate:
                     ai_meta=ai_meta,
                     context_digest=ctx_digest,
                     trace_id=eff_trace_id,
+                    action_ids=approve_action_ids,
                 )
                 self._stats["queued_approvals"] += 1
 
@@ -681,8 +778,8 @@ class SingleAutonomyGate:
             }
         eff_origin = payload_origin or row_origin
 
-        # Reconstruct ProposedAction objects STRICTLY from verified immutable payload
-        actions: list[ProposedAction] = []
+        # Reconstruct ProposedAction objects + preserved action_ids STRICTLY from verified immutable payload
+        actions_with_ids: list[tuple[ProposedAction, str]] = []
         for a in raw_actions:
             if not isinstance(a, dict) or not a.get("domain") or not a.get("service"):
                 self._stats["blocked_by_hash_mismatch"] += 1
@@ -695,16 +792,20 @@ class SingleAutonomyGate:
                     "trace_id": trace_id,
                 }
             act_origin = eff_origin or infer_server_command_origin(str(a.get("manager") or ""))
-            actions.append(
-                ProposedAction(
-                    domain=str(a["domain"]),
-                    service=str(a["service"]),
-                    entity_id=a.get("entity_id"),
-                    data={k: v for k, v in dict(a.get("data") or {}).items() if not str(k).startswith("_")},
-                    reason=str(a.get("reason") or payload_obj.get("summary") or approval_record.get("summary") or ""),
-                    manager=str(a.get("manager") or "api_gateway"),
-                    expected_state=a.get("expected_state"),
-                    command_origin=act_origin,
+            preserved_aid = str(a.get("action_id") or f"act_{uuid.uuid4().hex[:10]}").strip()
+            actions_with_ids.append(
+                (
+                    ProposedAction(
+                        domain=str(a["domain"]),
+                        service=str(a["service"]),
+                        entity_id=a.get("entity_id"),
+                        data={k: v for k, v in dict(a.get("data") or {}).items() if not str(k).startswith("_")},
+                        reason=str(a.get("reason") or payload_obj.get("summary") or approval_record.get("summary") or ""),
+                        manager=str(a.get("manager") or "api_gateway"),
+                        expected_state=a.get("expected_state"),
+                        command_origin=act_origin,
+                    ),
+                    preserved_aid,
                 )
             )
 
@@ -739,16 +840,42 @@ class SingleAutonomyGate:
         decision_type = str(ctx_digest.get("decision_type") or "") if isinstance(ctx_digest, dict) else ""
         ai_meta = approval_record.get("ai_meta") if isinstance(approval_record.get("ai_meta"), dict) else {}
 
-        approved_to_run: list[tuple[ProposedAction, str]] = []
+        approved_to_run: list[tuple[ProposedAction, str, str | None]] = []
         blocked_live: list[ActionExecutionResult] = []
         inf = (sit_ctx or {}).get("inferred_context") or {}
         room_sits = inf.get("room_situations") or {}
+        mem = getattr(self._gateway, "_memory", None)
+        can_eval = mem is not None and hasattr(mem, "get_evaluation_by_action") and hasattr(mem, "create_decision_evaluation")
 
-        for act in actions:
-            act_id = f"act_{uuid.uuid4().hex[:10]}"
+        async def _resolve_or_create_eval(action_obj: ProposedAction, act_id_val: str, act_origin_val: str) -> str | None:
+            if not can_eval:
+                return None
+            existing_ev = await mem.get_evaluation_by_action(act_id_val)
+            if existing_ev is not None:
+                return str(existing_ev["evaluation_id"])
+            return await mem.create_decision_evaluation(
+                {
+                    "trace_id": trace_id,
+                    "action_id": act_id_val,
+                    "entity_id": action_obj.entity_id,
+                    "action_service": action_obj.full_service,
+                    "decision_type": decision_type or (action_obj.manager or "approval"),
+                    "command_origin": act_origin_val,
+                    "trigger_source": "approval_queue",
+                    "lifecycle_kind": "pending_approval",
+                    "expected_state": action_obj.expected_state,
+                    "rationale": action_obj.reason or str(approval_record.get("summary") or ""),
+                    "action_success": None,
+                    "verified": None,
+                    "verdict": "pending_approval",
+                }
+            )
+
+        for act, act_id in actions_with_ids:
             mgr = (act.manager or "unknown").strip().lower()
             self._manager_counts[mgr] = self._manager_counts.get(mgr, 0) + 1
             act_origin = act.command_origin or infer_server_command_origin(mgr)
+            ev_id = await _resolve_or_create_eval(act, act_id, act_origin)
 
             # Re-check FORBIDDEN invariants / Kill Switch / Mode
             aut = policy.evaluate_autonomy(
@@ -761,6 +888,11 @@ class SingleAutonomyGate:
             if aut.outcome == "deny":
                 self._stats["blocked_by_policy"] += 1
                 res_b = self._make_blocked_result(act, aut.reason, trace_id=trace_id, action_id=act_id, ai_meta=ai_meta)
+                res_b.evaluation_id = ev_id
+                if ev_id and hasattr(mem, "update_decision_evaluation_lifecycle"):
+                    await mem.update_decision_evaluation_lifecycle(
+                        ev_id, verdict="blocked_safe", action_success=False, verified=False, note=aut.reason
+                    )
                 await self._gateway._record_result(act, res_b)
                 blocked_live.append(res_b)
                 continue
@@ -781,13 +913,19 @@ class SingleAutonomyGate:
                 )
                 if not dq_verdict.allowed:
                     self._stats["blocked_by_data_quality"] += 1
+                    dq_note = f"Kiểm tra lại lúc duyệt: {dq_verdict.reason}"
                     res_dq = self._make_blocked_result(
                         act,
-                        f"Kiểm tra lại lúc duyệt: {dq_verdict.reason}",
+                        dq_note,
                         trace_id=trace_id,
                         action_id=act_id,
                         ai_meta=ai_meta,
                     )
+                    res_dq.evaluation_id = ev_id
+                    if ev_id and hasattr(mem, "update_decision_evaluation_lifecycle"):
+                        await mem.update_decision_evaluation_lifecycle(
+                            ev_id, verdict="blocked_safe", action_success=False, verified=False, note=dq_note
+                        )
                     await self._gateway._record_result(act, res_dq)
                     blocked_live.append(res_dq)
                     continue
@@ -797,13 +935,19 @@ class SingleAutonomyGate:
                     ctx_verdict = cm.evaluate_action_context(act, sit_ctx, server_origin=act_origin)
                     if not ctx_verdict.allowed:
                         self._stats["blocked_by_context"] += 1
+                        ctx_note = f"Ngữ cảnh đã thay đổi lúc duyệt: {ctx_verdict.reason_vi}"
                         res_ctx = self._make_blocked_result(
                             act,
-                            f"Ngữ cảnh đã thay đổi lúc duyệt: {ctx_verdict.reason_vi}",
+                            ctx_note,
                             trace_id=trace_id,
                             action_id=act_id,
                             ai_meta=ai_meta,
                         )
+                        res_ctx.evaluation_id = ev_id
+                        if ev_id and hasattr(mem, "update_decision_evaluation_lifecycle"):
+                            await mem.update_decision_evaluation_lifecycle(
+                                ev_id, verdict="blocked_safe", action_success=False, verified=False, note=ctx_note
+                            )
                         await self._gateway._record_result(act, res_ctx)
                         blocked_live.append(res_ctx)
                         continue
@@ -812,18 +956,27 @@ class SingleAutonomyGate:
                         rs = room_sits.get(rid) if rid else None
                         if isinstance(rs, dict) and rs.get("occupancy_status") == "occupied":
                             self._stats["blocked_by_context"] += 1
+                            occ_note = (
+                                f"Ngữ cảnh đã thay đổi lúc duyệt: phòng {rs.get('name')} hiện đã có người, "
+                                f"từ chối tắt {act.entity_id}."
+                            )
                             res_occ = self._make_blocked_result(
                                 act,
-                                f"Ngữ cảnh đã thay đổi lúc duyệt: phòng {rs.get('name')} hiện đã có người, từ chối tắt {act.entity_id}.",
+                                occ_note,
                                 trace_id=trace_id,
                                 action_id=act_id,
                                 ai_meta=ai_meta,
                             )
+                            res_occ.evaluation_id = ev_id
+                            if ev_id and hasattr(mem, "update_decision_evaluation_lifecycle"):
+                                await mem.update_decision_evaluation_lifecycle(
+                                    ev_id, verdict="blocked_safe", action_success=False, verified=False, note=occ_note
+                                )
                             await self._gateway._record_result(act, res_occ)
                             blocked_live.append(res_occ)
                             continue
 
-            approved_to_run.append((act, act_id))
+            approved_to_run.append((act, act_id, ev_id))
 
         if not approved_to_run:
             exec_dicts = [r.to_dict() for r in blocked_live]
@@ -838,9 +991,11 @@ class SingleAutonomyGate:
             }
 
         # 2d. Execute strictly through capability-bound ActionGateway
-        run_actions = [a for a, _ in approved_to_run]
-        run_ids = [aid for _, aid in approved_to_run]
+        run_actions = [a for a, _, _ in approved_to_run]
+        run_ids = [aid for _, aid, _ in approved_to_run]
+        run_eval_ids = [eid for _, _, eid in approved_to_run]
         plan_id = payload_obj.get("plan_id") or approval_record.get("plan_id")
+        approval_id_val = str(approval_record.get("id") or "") or None
         merged_overrides: dict[str, Any] = {}
         if self._sup is not None and getattr(self._sup, "_ha_sync_failed", False):
             merged_overrides["ha_connected"] = False
@@ -860,6 +1015,10 @@ class SingleAutonomyGate:
                 _caller_gate=self,
                 trace_id=trace_id,
                 action_ids=run_ids,
+                evaluation_ids=run_eval_ids,
+                attempt_kind="approved_execute",
+                approval_id=approval_id_val,
+                payload_hash=stored_hash.strip(),
             )
         else:
             gw_res = await self._gateway.execute_plan(
@@ -873,6 +1032,10 @@ class SingleAutonomyGate:
                 _caller_gate=self,
                 trace_id=trace_id,
                 action_ids=run_ids,
+                evaluation_ids=run_eval_ids,
+                attempt_kind="approved_execute",
+                approval_id=approval_id_val,
+                payload_hash=stored_hash.strip(),
             )
 
         all_res = blocked_live + gw_res
