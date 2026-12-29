@@ -31,32 +31,35 @@ async def test_llm_429_402_503_normal_vs_503_quota_timeout_and_auth() -> None:
         ninerouter_pool_cfg={"quota_cooldown_sec": 900, "error_cooldown_sec": 300, "text_models": ["m1", "m2", "m3"]},
     )
 
-    # 1. HTTP 429 -> quota cooldown
+    # 1. HTTP 429 -> RATE_LIMIT (900s)
     brain._mark_provider_failed("9router", _http_err(429, "rate_limit exceeded"))
-    assert brain._provider_cooldowns["9router"][1] == "quota"
+    assert brain._provider_cooldowns["9router"][1] == "RATE_LIMIT"
     assert brain._provider_cooldowns["9router"][0] > time.time() + 800
 
-    # 2. HTTP 402 -> quota cooldown
+    # 2. HTTP 402 -> QUOTA_EXHAUSTED (900s)
     brain.reset_fallback()
     brain._mark_provider_failed("9router", _http_err(402, "payment required"))
-    assert brain._provider_cooldowns["9router"][1] == "quota"
+    assert brain._provider_cooldowns["9router"][1] == "QUOTA_EXHAUSTED"
 
-    # 3. HTTP 503 normal upstream -> error cooldown (NOT quota)
+    # 3. HTTP 503 normal upstream -> PROVIDER_UNAVAILABLE (300s, NOT quota)
     brain.reset_fallback()
     brain._mark_provider_failed("9router", _http_err(503, "upstream gateway temporarily unavailable"))
-    assert brain._provider_cooldowns["9router"][1] == "upstream_503"
+    assert brain._provider_cooldowns["9router"][1] == "PROVIDER_UNAVAILABLE"
     assert brain._provider_cooldowns["9router"][0] <= time.time() + 310
 
-    # 4. HTTP 503 containing wrapped quota error -> quota cooldown
+    # 4. HTTP 503 containing [402] / MONTHLY_REQUEST_LIMIT / You have reached the limit -> QUOTA_EXHAUSTED (900s)
     brain.reset_fallback()
-    brain._mark_provider_failed("9router", _http_err(503, '{"error": {"message": "RESOURCE_EXHAUSTED: quota exceeded"}}'))
-    assert brain._provider_cooldowns["9router"][1] == "quota"
+    kiro_body = '{"error":{"message":"[kiro/claude-haiku-4.5] [402]: {\\"message\\":\\"You have reached the limit.\\",\\"reason\\":\\"MONTHLY_REQUEST_LIMIT\\"}"}}'
+    brain._mark_model_failed("kr/claude-haiku-4.5", _http_err(503, kiro_body))
+    assert brain._model_cooldowns["kr/claude-haiku-4.5"][0] > time.time() + 800
+    brain._mark_provider_failed("9router", _http_err(503, kiro_body))
+    assert brain._provider_cooldowns["9router"][1] == "QUOTA_EXHAUSTED"
     assert brain._provider_cooldowns["9router"][0] > time.time() + 800
 
-    # 5. Timeout -> timeout cooldown
+    # 5. Timeout -> TIMEOUT cooldown
     brain.reset_fallback()
     brain._mark_provider_failed("9router", httpx.ReadTimeout("timed out"))
-    assert brain._provider_cooldowns["9router"][1] == "timeout"
+    assert brain._provider_cooldowns["9router"][1] == "TIMEOUT"
 
     # 6. Auth 401 on 9router stops rotating models immediately (only 1 call, not 3)
     brain.reset_fallback()
@@ -276,5 +279,119 @@ async def test_vacuum_start_verification_accepts_starting_and_cleaning_states(tm
         assert r0.executed is True
         assert r0.verified is True
         assert r0.after_state == "starting"
+    finally:
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_vacuum_unverified_unavailable_timeout_and_interrupted_no_retry(tmp_path: Path, monkeypatch: Any) -> None:
+    from house_manager.engines.self_evaluation import SelfEvaluator
+
+    sup, mem, _ = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        sup.action_gateway._verify_timeout = 0.2
+        sup.action_gateway._verify_poll = 0.05
+        sup._runtime_mode = "full_auto"
+        sup.autonomy_gate._is_ha_transport_connected = lambda **kw: True  # type: ignore[method-assign]
+        eid = "vacuum.viomi_v7_2699_robot_cleaner"
+        sup.context_engine.load_all_states([{"entity_id": eid, "state": "docked", "attributes": {}}])
+
+        class _StaticVacHA:
+            def __init__(self, post_state: str | None, *, raise_timeout: bool = False) -> None:
+                self.post_state = post_state
+                self.raise_timeout = raise_timeout
+                self.calls = 0
+
+            async def call_service(self, domain: str, service: str, data: dict[str, Any]) -> dict[str, Any]:
+                self.calls += 1
+                return {"ok": True}
+
+            async def get_state(self, _eid: str) -> dict[str, Any] | None:
+                if self.raise_timeout:
+                    raise httpx.ReadTimeout("poll timeout")
+                if self.post_state is None:
+                    return None
+                return {"entity_id": _eid, "state": self.post_state, "attributes": {}}
+
+        act = ProposedAction(domain="vacuum", service="start", entity_id=eid, manager="butler_robot", expected_state="cleaning")
+
+        # 1. State stays unchanged ("docked") -> executed=True, verified=False
+        sup.action_gateway._ha = _StaticVacHA("docked")
+        r_unchanged = (await sup.autonomy_gate.dispatch([act], server_origin="user_preset_rule", origin_grant=sup._preset_origin_grant, summary="vac unchanged", mode="full_auto"))["exec_results"][0]
+        assert r_unchanged.executed is True and r_unchanged.verified is False
+
+        # 2. Entity unavailable -> executed=True, verified=False
+        sup.action_gateway._policy._cooldowns.clear()
+        sup.action_gateway._ha = _StaticVacHA("unavailable")
+        r_unavail = (await sup.autonomy_gate.dispatch([act], server_origin="user_preset_rule", origin_grant=sup._preset_origin_grant, summary="vac unavail", mode="full_auto"))["exec_results"][0]
+        assert r_unavail.executed is True and r_unavail.verified is False
+
+        # 3. Poll timeout -> executed=True, verified=False
+        sup.action_gateway._policy._cooldowns.clear()
+        sup.context_engine.load_all_states([{"entity_id": eid, "state": "docked", "attributes": {}}])
+        sup.action_gateway._ha = _StaticVacHA(None, raise_timeout=True)
+        r_timeout = (await sup.autonomy_gate.dispatch([act], server_origin="user_preset_rule", origin_grant=sup._preset_origin_grant, summary="vac timeout", mode="full_auto"))["exec_results"][0]
+        assert r_timeout.executed is True and r_timeout.verified is False
+
+        # 4. interrupted_unknown -> auto_retry_allowed is False
+        ev = SelfEvaluator().evaluate_execution({"allowed": True, "executed": None, "verified": None, "attempt_status": "interrupted_unknown", "entity_id": eid, "service": "vacuum.start"})
+        assert ev.verdict == "interrupted_unknown" and ev.auto_retry_allowed is False
+    finally:
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_cover_and_climate_unverified_never_marked_verified_and_health_filter_stats(tmp_path: Path, monkeypatch: Any) -> None:
+    sup, mem, _ = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        sup.action_gateway._verify_timeout = 0.2
+        sup.action_gateway._verify_poll = 0.05
+        sup.action_gateway._verify_cover_timeout = 0.2
+        sup._runtime_mode = "full_auto"
+        sup.autonomy_gate._is_ha_transport_connected = lambda **kw: True  # type: ignore[method-assign]
+
+        class _MockUnverifiedHA:
+            async def call_service(self, domain: str, service: str, data: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True}
+
+            async def get_state(self, entity_id: str) -> dict[str, Any] | None:
+                if entity_id == "cover.rem_nguyen":
+                    return {"entity_id": entity_id, "state": "closed", "attributes": {}}
+                return None  # climate.daikin_ac_bep returns None after execution
+
+        sup.action_gateway._ha = _MockUnverifiedHA()
+        sup.context_engine.load_all_states(
+            [
+                {"entity_id": "cover.rem_nguyen", "state": "closed", "attributes": {}},
+                {"entity_id": "climate.daikin_ac_bep", "state": "cool", "attributes": {}},
+                {"entity_id": "sensor.ignored_noise", "state": "1", "attributes": {}},
+            ]
+        )
+
+        # Cover stays closed -> executed=True, verified=False
+        r_cov = (await sup.autonomy_gate.dispatch([ProposedAction(domain="cover", service="open_cover", entity_id="cover.rem_nguyen", manager="butler_curtain", expected_state="open")], server_origin="user_preset_rule", origin_grant=sup._preset_origin_grant, summary="open cover", mode="full_auto"))["exec_results"][0]
+        assert r_cov.executed is True and r_cov.verified is False and r_cov.after_state == "closed"
+
+        # Climate get_state returns None -> executed=True, verified=False
+        sup.context_engine.update_house_profile({"energy": {"enabled": True, "battery_soc": "sensor.soc", "pv_power": "sensor.pv"}})
+        sup.context_engine.load_all_states(
+            [
+                {"entity_id": "cover.rem_nguyen", "state": "closed", "attributes": {}},
+                {"entity_id": "climate.daikin_ac_bep", "state": "cool", "attributes": {}},
+                {"entity_id": "sensor.soc", "state": "80", "attributes": {"unit_of_measurement": "%"}},
+                {"entity_id": "sensor.pv", "state": "1000", "attributes": {"unit_of_measurement": "W"}},
+                {"entity_id": "sensor.ignored_noise", "state": "1", "attributes": {}},
+            ]
+        )
+        r_cli = (await sup.autonomy_gate.dispatch([ProposedAction(domain="climate", service="turn_off", entity_id="climate.daikin_ac_bep", manager="user_direct_ui", expected_state="off", auto_confirm=True)], server_origin="user_direct_ui", origin_grant=sup._ui_origin_grant, summary="turn off ac", mode="full_auto", home_state={"energy": {"enabled": True, "battery_soc_pct": 80.0, "pv_power_w": 1000.0}, "data_freshness": {"ha_connected": True, "is_stale_snapshot": False}}))["exec_results"][0]
+        assert r_cli.executed is True and r_cli.verified is False
+
+        # Observability: EntityFilter excludes sensor.* when configured, active_bg_tasks == 0 when idle
+        sup.context_engine.configure_entity_filter({"mode": "exclude_list", "excluded_domains": ["sensor"]})
+        h = sup.get_health()
+        assert h["total_ha_entity_count"] == 5
+        assert h["entity_count"] == 2
+        assert h["entity_filter_stats"]["excluded_count"] == 3
+        assert h["active_bg_tasks"] == 0
     finally:
         await mem.close()

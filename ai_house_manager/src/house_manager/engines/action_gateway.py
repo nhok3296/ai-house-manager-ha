@@ -1235,10 +1235,15 @@ class ActionGateway:
             while time.time() <= vac_deadline:
                 try:
                     st = await self._ha.get_state(action.entity_id)
-                    await self._context.update_state(action.entity_id, st)
-                    last_state = str(st.get("state") or "").strip().lower()
-                    if not acceptable or last_state in acceptable:
-                        return True, last_state
+                    if not isinstance(st, dict):
+                        last_state = None
+                    else:
+                        await self._context.update_state(action.entity_id, st)
+                        last_state = str(st.get("state") or "").strip().lower() or None
+                        if last_state in ("unavailable", "unknown"):
+                            return False, last_state
+                        if last_state is not None and (not acceptable or last_state in acceptable):
+                            return True, last_state
                 except Exception as exc:
                     logger.debug("Verify vacuum poll error for %s: %s", action.entity_id, exc)
                 await asyncio.sleep(vac_poll)

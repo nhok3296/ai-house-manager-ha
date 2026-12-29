@@ -37,6 +37,11 @@ QUOTA_ERROR_KEYWORDS = (
     "usage limit",
     "overloaded",
     "capacity",
+    "monthly_request_limit",
+    "you have reached the limit",
+    "reached the limit",
+    "[402]",
+    "[429]",
 )
 
 
@@ -364,36 +369,70 @@ class AIBrain:
             return False
         return until > time.time()
 
-    def _mark_provider_failed(self, provider: str, exc: Exception) -> str:
-        p = provider.lower().strip()
-        reason = self._classify_failure_reason(p, exc)
-        now = time.time()
-        category = "error"
-        cd = self.error_cooldown_sec
+    def _classify_error_class(self, exc: Exception) -> tuple[str, float]:
+        """Classify exception into canonical error class and appropriate cooldown seconds."""
         if isinstance(exc, httpx.HTTPStatusError):
             code = exc.response.status_code
             body = (exc.response.text or "").lower()
-            if code in (402, 429) or (code == 503 and any(k in body for k in QUOTA_ERROR_KEYWORDS)) or any(k in body for k in QUOTA_ERROR_KEYWORDS):
-                category = "quota"
-                cd = self.quota_cooldown_sec
-            elif code in (401, 403):
-                category = "auth"
-                cd = self.error_cooldown_sec
-            elif code == 503:
-                category = "upstream_503"
-                cd = self.error_cooldown_sec
-        elif isinstance(exc, httpx.TimeoutException):
-            category = "timeout"
-            cd = self.error_cooldown_sec
-        elif any(k in str(exc).lower() for k in QUOTA_ERROR_KEYWORDS):
-            category = "quota"
-            cd = self.quota_cooldown_sec
-        self._provider_cooldowns[p] = (now + cd, category, reason)
+            if code == 402 or any(
+                k in body
+                for k in (
+                    "monthly_request_limit",
+                    "you have reached the limit",
+                    "reached the limit",
+                    "[402]",
+                    "insufficient_quota",
+                    "payment required",
+                    "billing",
+                    "quota",
+                    "exhausted",
+                )
+            ):
+                return "QUOTA_EXHAUSTED", self.quota_cooldown_sec
+            if code == 429 or any(k in body for k in QUOTA_ERROR_KEYWORDS):
+                return "RATE_LIMIT", self.quota_cooldown_sec
+            if code in (401, 403):
+                return "AUTHENTICATION", self.error_cooldown_sec
+            if code in (400, 404) and ("invalid model" in body or "not found" in body):
+                return "INVALID_RESPONSE", self.invalid_model_cooldown_sec
+            if code in (500, 502, 503, 504):
+                return "PROVIDER_UNAVAILABLE", self.error_cooldown_sec
+            return "PROVIDER_UNAVAILABLE", self.error_cooldown_sec
+        if isinstance(exc, httpx.TimeoutException):
+            return "TIMEOUT", self.error_cooldown_sec
+        if isinstance(exc, (httpx.ConnectError, httpx.NetworkError)):
+            return "PROVIDER_UNAVAILABLE", self.error_cooldown_sec
+        if isinstance(exc, ValueError):
+            return "INVALID_RESPONSE", self.error_cooldown_sec
+        text = str(exc).lower()
+        if any(k in text for k in QUOTA_ERROR_KEYWORDS):
+            return "QUOTA_EXHAUSTED", self.quota_cooldown_sec
+        return "PROVIDER_UNAVAILABLE", self.error_cooldown_sec
+
+    def _mark_provider_failed(self, provider: str, exc: Exception) -> str:
+        from house_manager.engines.audit_logger import get_correlation_id
+
+        p = provider.lower().strip()
+        reason = self._classify_failure_reason(p, exc)
+        err_class, cd = self._classify_error_class(exc)
+        now = time.time()
+        self._provider_cooldowns[p] = (now + cd, err_class, reason)
         if p == self.provider.lower():
             self._primary_healthy = False
         elif p == self.fallback_provider.lower():
             self._fallback_healthy = False
-        logger.warning("Provider '%s' (%s) put on %.0fs cooldown: %s", p, category, cd, reason)
+        has_backup = bool(self.fallback_provider and self.fallback_provider.lower() != p)
+        failover_dest = self.fallback_provider if (p == self.provider.lower() and has_backup) else "none"
+        cid = get_correlation_id() or "-"
+        logger.warning(
+            "Provider '%s' cooldown=%.0fs error_class=%s failover=%s correlation_id=%s: %s",
+            p,
+            cd,
+            err_class,
+            failover_dest,
+            cid,
+            reason,
+        )
         return reason
 
     def get_llm_health_state(self) -> str:
@@ -401,9 +440,9 @@ class AIBrain:
         primary_cool = self._is_provider_cooling(self.provider)
         has_backup = bool(self.fallback_provider and self.fallback_provider != self.provider)
         backup_cool = self._is_provider_cooling(self.fallback_provider) if has_backup else True
-        if not primary_cool and (self._primary_healthy or self.consecutive_failures == 0):
+        if not primary_cool and (self._primary_healthy or (self.consecutive_failures == 0 and not self._provider_cooldowns)):
             return "READY"
-        if has_backup and not backup_cool and (self._fallback_healthy or self.using_fallback):
+        if has_backup and not backup_cool:
             return "DEGRADED"
         if not primary_cool and self.consecutive_failures > 0:
             return "DEGRADED"
@@ -673,21 +712,21 @@ class AIBrain:
         return ready
 
     def _mark_model_failed(self, model: str, exc: Exception) -> str:
+        from house_manager.engines.audit_logger import get_correlation_id
+
         reason = self._classify_failure_reason(f"9router/{model}", exc)
+        err_class, cd = self._classify_error_class(exc)
         now = time.time()
-        if isinstance(exc, httpx.HTTPStatusError):
-            code = exc.response.status_code
-            body = (exc.response.text or "").lower()
-            if code in (402, 429) or any(k in body for k in QUOTA_ERROR_KEYWORDS):
-                cd = self.quota_cooldown_sec
-            elif code in (400, 404) and ("invalid model" in body or "not found" in body):
-                cd = self.invalid_model_cooldown_sec
-            else:
-                cd = self.error_cooldown_sec
-        else:
-            cd = self.error_cooldown_sec
         self._model_cooldowns[model] = (now + cd, reason)
-        logger.warning("Model '%s' put on %.0fs cooldown: %s", model, cd, reason)
+        cid = get_correlation_id() or "-"
+        logger.warning(
+            "Model '%s' cooldown=%.0fs error_class=%s provider=9router correlation_id=%s: %s",
+            model,
+            cd,
+            err_class,
+            cid,
+            reason,
+        )
         return reason
 
     def _ai_proxy_headers(self, *, bypass_cache: bool = False) -> dict[str, str]:
