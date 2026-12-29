@@ -2989,7 +2989,12 @@
       const box = $('learned-prefs-box');
       if (!box) return;
       try {
-        const r = await api('/ai/insights');
+        const [r, layersRes] = await Promise.all([
+          api('/ai/insights'),
+          api('/memory/6-layers').catch(() => ({})),
+        ]);
+        const epLayer = (layersRes.layers || {}).episodic || {};
+        const epCount = Number(epLayer.count || 0);
         const ctx = r.memory_context || {};
         const owners = ctx.active_owner_assertions || [];
         const verified = ctx.verified_habits_and_lessons || [];
@@ -3018,7 +3023,12 @@
           return `<span class="badge ${cls}">${esc(label)}: ${esc(content)}${esc(extraLabel)}${esc(prov)}${esc(staleTag)}</span>`;
         };
 
+        const epBanner = epCount > 0
+          ? `<div style="padding:8px 12px; border-radius:10px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.28); font-size:12px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;"><span><strong>Episodic facts (sự kiện đã ghi):</strong> ${epCount} bản ghi trong <code>episodic_memories</code> (chưa tổng hợp thành thói quen/provenance).</span><span class="badge badge-sky">Episodic: ${epCount}</span></div>`
+          : '';
+
         box.innerHTML = [
+          epBanner,
           renderSection(
             '1. Khẳng định chủ nhà',
             'Chủ nhà xác nhận',

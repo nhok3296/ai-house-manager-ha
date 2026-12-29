@@ -395,3 +395,70 @@ async def test_cover_and_climate_unverified_never_marked_verified_and_health_fil
         assert h["active_bg_tasks"] == 0
     finally:
         await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_provenance_audit_episodic_vs_five_groups_and_build_identity(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify Task A (episodic facts stay separate from 5 provenance groups) and Task B (build identity never fakes v4.1.0 as SHA)."""
+    from house_manager import version as ver_mod
+    from house_manager.engines.memory_context_adapter import build_memory_context, get_6layer_memory_summary
+
+    sup, mem, _ = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        # Task A: Insert episodic memories without touching owner_assertions/semantic/behavioral/conflicts
+        for i in range(5):
+            await mem._conn.execute(
+                "INSERT INTO episodic_memories (ts, event_type, entity_id, room_id, summary, outcome, details_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (1798500000.0 + i, "ha_event", "light.test", "living", f"Sự kiện test {i}", "ok", "{}"),
+            )
+        await mem._conn.commit()
+
+        layers = await get_6layer_memory_summary(mem._conn)
+        assert layers["layers"]["episodic"]["count"] == 5
+        assert layers["layers"]["episodic"]["status"] == "ready"
+        assert layers["layers"]["preference"]["active_owner_assertions_count"] == 0
+        assert layers["layers"]["semantic"]["legacy_null_provenance_count"] == 0
+
+        ctx = await build_memory_context(mem._conn, per_tier_limit=6, total_limit=24)
+        assert ctx["counts"] == {
+            "active_owner_assertions": 0,
+            "verified_habits_and_lessons": 0,
+            "behavioral_clean_evidence": 0,
+            "legacy_memories": 0,
+            "open_conflicts": 0,
+        }
+
+        # Task B: Build identity must expose version, commit_sha, build_time, build_source and NEVER return v4.1.0 as commit_sha
+        monkeypatch.setattr(ver_mod, "_CACHED_COMMIT", None)
+        monkeypatch.setattr(ver_mod, "_CACHED_BUILD_SOURCE", None)
+        monkeypatch.setattr(ver_mod, "_CACHED_BUILD_TIME", None)
+        monkeypatch.setenv("APP_BUILD_COMMIT", "v4.1.0")
+        monkeypatch.setenv("APP_BUILD_TIME", "2026-12-29T05:00:00Z")
+        monkeypatch.setenv("APP_BUILD_SOURCE", "docker_build")
+        # With .git present in repo, invalid APP_BUILD_COMMIT='v4.1.0' is ignored and real git SHA (or unknown) is resolved
+        resolved_commit = ver_mod.get_build_commit()
+        assert resolved_commit != "v4.1.0"
+        assert resolved_commit != ver_mod.APP_VERSION
+
+        # When no env, no file, and no .git exist -> must return "unknown", never "v4.1.0"
+        monkeypatch.setattr(ver_mod, "_CACHED_COMMIT", None)
+        monkeypatch.setattr(ver_mod, "_CACHED_BUILD_SOURCE", None)
+        monkeypatch.delenv("APP_BUILD_COMMIT", raising=False)
+        monkeypatch.delenv("BUILD_COMMIT", raising=False)
+        monkeypatch.delenv("GIT_COMMIT", raising=False)
+        monkeypatch.setattr(ver_mod.Path, "exists", lambda _self: False)
+        assert ver_mod.get_build_commit() == "unknown"
+
+        # Restore cache cleanly and verify Supervisor.get_health() fields
+        monkeypatch.undo()
+        monkeypatch.setattr(ver_mod, "_CACHED_COMMIT", None)
+        monkeypatch.setattr(ver_mod, "_CACHED_BUILD_SOURCE", None)
+        monkeypatch.setattr(ver_mod, "_CACHED_BUILD_TIME", None)
+        h = sup.get_health()
+        for key in ("version", "commit_sha", "build_time", "build_source", "build_info"):
+            assert key in h
+        assert h["commit_sha"] != "v4.1.0"
+        assert h["build_info"]["build_time"] == h["build_time"]
+        assert h["build_info"]["build_source"] == h["build_source"]
+    finally:
+        await mem.close()

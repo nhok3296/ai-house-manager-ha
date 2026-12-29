@@ -2206,6 +2206,8 @@ class Supervisor:
             "status": "ok" if (self._last_ha_sync_ok or not self.config.env.ha_token) else "degraded",
             "version": binfo["version"],
             "commit_sha": binfo["commit_sha"],
+            "build_time": binfo["build_time"],
+            "build_source": binfo["build_source"],
             "build_info": binfo,
             "mode": self._runtime_mode,
             "autonomy_mode": self.autonomy_mode,
