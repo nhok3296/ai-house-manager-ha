@@ -227,3 +227,54 @@ async def test_kill_switch_persistence_restart_and_fail_closed_on_errors(tmp_pat
         sup3.memory_engine = orig_mem
     finally:
         await mem3.close()
+
+
+@pytest.mark.asyncio
+async def test_vacuum_start_verification_accepts_starting_and_cleaning_states(tmp_path: Path, monkeypatch: Any) -> None:
+    sup, mem, _ = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        class _MockVacuumHA:
+            def __init__(self) -> None:
+                self.polls = 0
+                self.state = "docked"
+
+            async def call_service(self, domain: str, service: str, data: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True}
+
+            async def get_state(self, entity_id: str) -> dict[str, Any]:
+                self.polls += 1
+                if self.polls >= 2:
+                    self.state = "starting"
+                return {"entity_id": entity_id, "state": self.state, "attributes": {}}
+
+        ha = _MockVacuumHA()
+        sup.action_gateway._ha = ha
+        sup.action_gateway._verify_timeout = 0.5
+        sup.action_gateway._verify_poll = 0.05
+        sup._runtime_mode = "full_auto"
+        sup.context_engine.load_all_states([{"entity_id": "vacuum.viomi_v7_2699_robot_cleaner", "state": "docked", "attributes": {}}])
+        sup.autonomy_gate._is_ha_transport_connected = lambda **kw: True  # type: ignore[method-assign]
+
+        act = ProposedAction(
+            domain="vacuum",
+            service="start",
+            entity_id="vacuum.viomi_v7_2699_robot_cleaner",
+            reason="Đến giờ dọn nhà định kỳ (16:20).",
+            manager="butler_robot",
+            expected_state="cleaning",
+        )
+        res = await sup.autonomy_gate.dispatch(
+            [act],
+            server_origin="user_preset_rule",
+            origin_grant=sup._preset_origin_grant,
+            summary="Cho robot bắt đầu dọn",
+            trace_id="trc_vac_1",
+            mode="full_auto",
+        )
+        r0 = res["exec_results"][0]
+        assert r0.allowed is True
+        assert r0.executed is True
+        assert r0.verified is True
+        assert r0.after_state == "starting"
+    finally:
+        await mem.close()

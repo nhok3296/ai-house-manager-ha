@@ -1218,6 +1218,32 @@ class ActionGateway:
                 await asyncio.sleep(self._verify_poll)
             return False, last_state
 
+        # Special verification for vacuum.*: Xiaomi/Viomi/Roborock vacuums may take 8-18s to wake
+        # from dock and transition through starting/sweeping/cleaning or returning/docked.
+        if action.domain == "vacuum":
+            vac_timeout = max(self._verify_timeout, 20.0) if self._verify_timeout >= 1.0 else self._verify_timeout
+            vac_poll = max(self._verify_poll, 1.0) if self._verify_timeout >= 1.0 else self._verify_poll
+            vac_deadline = time.time() + vac_timeout
+            if action.service in ("start", "clean_spot", "resume"):
+                acceptable = {"cleaning", "starting", "sweeping", "mopping", "on"}
+            elif action.service == "return_to_base":
+                acceptable = {"returning", "docked"}
+            elif action.service in ("pause", "stop"):
+                acceptable = {"paused", "idle", "docked"}
+            else:
+                acceptable = set()
+            while time.time() <= vac_deadline:
+                try:
+                    st = await self._ha.get_state(action.entity_id)
+                    await self._context.update_state(action.entity_id, st)
+                    last_state = str(st.get("state") or "").strip().lower()
+                    if not acceptable or last_state in acceptable:
+                        return True, last_state
+                except Exception as exc:
+                    logger.debug("Verify vacuum poll error for %s: %s", action.entity_id, exc)
+                await asyncio.sleep(vac_poll)
+            return False, last_state
+
         expected = action.expected_state or self._infer_expected_state(action)
         while time.time() <= deadline:
             try:
