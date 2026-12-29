@@ -2091,10 +2091,14 @@ class Supervisor:
             except asyncio.TimeoutError:
                 pass
 
-            # 1. Check HA WS freshness
+            # 1. Check HA WS freshness & keep context freshness alive during quiet periods
             age = self.ha_ws.last_message_age_sec
-            if self.ha_ws.connected and age is not None and age > stale_threshold:
-                logger.warning("HA WebSocket stale (%.0fs); triggering REST re-sync.", age)
+            ctx_age = time.time() - max(
+                float(getattr(self.context_engine, "_last_full_sync", 0.0) or 0.0),
+                float(getattr(self.context_engine, "_last_ws_update", 0.0) or 0.0),
+            )
+            if self.ha_ws.connected and ((age is not None and age > stale_threshold) or ctx_age > 240.0):
+                logger.warning("HA WebSocket/context stale (ws_age=%s, ctx_age=%.0fs); triggering REST re-sync.", age, ctx_age)
                 await self.sync_ha_states()
 
             # 2. Check AI Brain health periodically (every 3 min, skipped if a recent AI call already succeeded)

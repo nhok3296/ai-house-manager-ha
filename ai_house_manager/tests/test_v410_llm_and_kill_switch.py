@@ -462,3 +462,24 @@ async def test_provenance_audit_episodic_vs_five_groups_and_build_identity(tmp_p
         assert h["build_info"]["build_source"] == h["build_source"]
     finally:
         await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_ws_state_update_prevents_false_stale_snapshot_after_300s(tmp_path: Path, monkeypatch: Any) -> None:
+    """When _last_full_sync is >300s old but WS state updates arrive, snapshot must stay fresh; if neither updates, it is stale."""
+    sup, mem, _ = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        sup.context_engine.load_all_states([{"entity_id": "light.den_wc_nguyen", "state": "on", "attributes": {}}])
+        # Simulate >1 hour since startup REST sync with NO WS updates -> must be stale
+        sup.context_engine._last_full_sync = time.time() - 4800.0
+        sup.context_engine._last_ws_update = 0.0
+        hs_stale = sup.context_engine.build_home_state(ha_connected=True)
+        assert hs_stale["data_freshness"]["is_stale_snapshot"] is True
+
+        # Now a live WS state_changed arrives -> snapshot becomes fresh again
+        await sup.context_engine.update_state("light.den_wc_nguyen", {"entity_id": "light.den_wc_nguyen", "state": "on", "attributes": {}})
+        hs_fresh = sup.context_engine.build_home_state(ha_connected=True)
+        assert hs_fresh["data_freshness"]["is_stale_snapshot"] is False
+        assert hs_fresh["data_freshness"]["data_age_sec"] < 5.0
+    finally:
+        await mem.close()

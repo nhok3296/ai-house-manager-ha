@@ -28,6 +28,7 @@ class ContextEngine:
             referenced_entities=referenced_entities,
         )
         self._last_full_sync: float = 0.0
+        self._last_ws_update: float = 0.0
         self._recent_actions: list[dict[str, Any]] = []
         self._house_profile: dict[str, Any] = house_profile or {}
         self._snapshot_cache: dict[str, Any] | None = None
@@ -58,6 +59,7 @@ class ContextEngine:
         """Keep lightweight HA catalog updated for filtered-out entities without touching tracked states or snapshot cache."""
         if entity_id and isinstance(state_obj, dict):
             self._all_states[entity_id] = state_obj
+            self._last_ws_update = time.time()
 
     def configure_entity_filter(
         self,
@@ -229,6 +231,7 @@ class ContextEngine:
         self._all_states = raw_map
         self._states = tracked_map
         self._last_full_sync = now_ts
+        self._last_ws_update = 0.0
         soc_eid = self._battery_soc_entity_id()
         if soc_eid and soc_eid in tracked_map:
             self._record_soc_sample(_safe_float(tracked_map[soc_eid].get("state")), now_ts)
@@ -246,6 +249,7 @@ class ContextEngine:
                 self._invalidate_snapshot_cache()
             return
         now_ts = time.time()
+        self._last_ws_update = now_ts
         self._states[entity_id] = state_obj
         soc_eid = self._battery_soc_entity_id()
         if soc_eid and entity_id == soc_eid:
@@ -278,7 +282,7 @@ class ContextEngine:
             soc_history=list(self._soc_history),
             battery_power_history=list(self._battery_power_history),
             ha_connected=ha_connected,
-            last_sync_ts=self._last_full_sync,
+            last_sync_ts=max(self._last_full_sync, getattr(self, "_last_ws_update", 0.0)),
             energy_limits=energy_limits,
             now_dt=now_dt,
             now_ts=now_ts,
