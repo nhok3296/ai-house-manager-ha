@@ -2328,6 +2328,13 @@
                 <tbody id="tbl-decisions"></tbody>
               </table>
             </div>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:10px; font-size:12px; color:var(--text-muted); flex-wrap:wrap;">
+              <span id="audit-dec-page-info">Trang 1 / 1</span>
+              <div style="display:flex; gap:6px;">
+                <button class="btn btn-sm" id="audit-dec-prev" type="button">Trước</button>
+                <button class="btn btn-sm" id="audit-dec-next" type="button">Sau</button>
+              </div>
+            </div>
           </div>
 
           <div class="card">
@@ -2354,6 +2361,13 @@
                 </thead>
                 <tbody id="tbl-actions"></tbody>
               </table>
+            </div>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:10px; font-size:12px; color:var(--text-muted); flex-wrap:wrap;">
+              <span id="audit-act-page-info">Trang 1 / 1</span>
+              <div style="display:flex; gap:6px;">
+                <button class="btn btn-sm" id="audit-act-prev" type="button">Trước</button>
+                <button class="btn btn-sm" id="audit-act-next" type="button">Sau</button>
+              </div>
             </div>
           </div>
         </section>
@@ -2635,6 +2649,13 @@
               </div>
             </div>
             <div class="log-terminal" id="log-terminal">Đang tải nhật ký...</div>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:10px; font-size:12px; color:var(--text-muted); flex-wrap:wrap;">
+              <span id="log-page-info">Trang 1 / 1</span>
+              <div style="display:flex; gap:6px;">
+                <button class="btn btn-sm" id="log-prev" type="button">Mới hơn</button>
+                <button class="btn btn-sm" id="log-next" type="button">Cũ hơn</button>
+              </div>
+            </div>
           </div>
         </section>
       </main>
@@ -3200,26 +3221,43 @@
     });
 
     // Logs & Desktop Bridge
+    const LOG_STATE = { page: 1, perPage: 50, lines: [] };
+
+    function renderLogsPage() {
+      const lines = LOG_STATE.lines || [];
+      const totalPages = Math.max(1, Math.ceil(lines.length / LOG_STATE.perPage));
+      LOG_STATE.page = Math.max(1, Math.min(LOG_STATE.page, totalPages));
+      const end = Math.max(0, lines.length - (LOG_STATE.page - 1) * LOG_STATE.perPage);
+      const start = Math.max(0, end - LOG_STATE.perPage);
+      const slice = lines.slice(start, end);
+      const box = $('log-terminal');
+      box.innerHTML = slice.map(l => {
+        const cls = l.includes('| ERROR') ? 'err' : l.includes('| WARNING') ? 'warn' : '';
+        return `<div class="log-line ${cls}">${esc(l)}</div>`;
+      }).join('') || '<div style="color:var(--text-muted);">Chưa có dòng nhật ký phù hợp.</div>';
+      box.scrollTop = box.scrollHeight;
+      if ($('log-page-info')) $('log-page-info').textContent = `Trang ${LOG_STATE.page} / ${totalPages} (${lines.length} dòng)`;
+      if ($('log-prev')) $('log-prev').disabled = LOG_STATE.page <= 1;
+      if ($('log-next')) $('log-next').disabled = LOG_STATE.page >= totalPages;
+    }
+
     async function refreshLogs() {
       try {
         const r = await api('/logs/tail?limit=220');
         const lvl = $('sel-log-level').value;
-        const lines = (r.lines || []).filter(line => {
+        LOG_STATE.lines = (r.lines || []).filter(line => {
           if (lvl === 'ERROR') return line.includes('| ERROR') || line.includes('Traceback');
           if (lvl === 'WARNING') return line.includes('| WARNING') || line.includes('| ERROR');
           return true;
         });
-        const box = $('log-terminal');
-        box.innerHTML = lines.map(l => {
-          const cls = l.includes('| ERROR') ? 'err' : l.includes('| WARNING') ? 'warn' : '';
-          return `<div class="log-line ${cls}">${esc(l)}</div>`;
-        }).join('') || '<div style="color:var(--text-muted);">Chưa có dòng nhật ký phù hợp.</div>';
-        box.scrollTop = box.scrollHeight;
+        renderLogsPage();
       } catch {}
     }
 
-    $('btn-refresh-logs').addEventListener('click', refreshLogs);
-    $('sel-log-level').addEventListener('change', refreshLogs);
+    $('btn-refresh-logs').addEventListener('click', () => { LOG_STATE.page = 1; refreshLogs(); });
+    $('sel-log-level').addEventListener('change', () => { LOG_STATE.page = 1; refreshLogs(); });
+    if ($('log-prev')) $('log-prev').addEventListener('click', () => { if (LOG_STATE.page > 1) { LOG_STATE.page--; renderLogsPage(); } });
+    if ($('log-next')) $('log-next').addEventListener('click', () => { LOG_STATE.page++; renderLogsPage(); });
     $('btn-open-logs').addEventListener('click', async () => {
       try { await api('/gui/open-logs', { method: 'POST' }); } catch (e) { showToast('Không mở được thư mục logs', 'err'); }
     });
@@ -4162,8 +4200,8 @@
         const [h, ctx, decRes, actRes, utilSt, apprRes] = await Promise.all([
           api('/health'),
           api('/context'),
-          api('/decisions?limit=25'),
-          api('/actions?limit=25'),
+          api('/decisions?limit=60'),
+          api('/actions?limit=60'),
           api('/utilities/status'),
           api('/approvals?status=pending&limit=10').catch(() => ({ items: [] })),
         ]);
@@ -4344,9 +4382,39 @@
           return `<div><span class="badge ${cls}">${esc(lbl)}</span>${detail ? `<div class="mono" style="font-size:10.5px; color:var(--text-muted); margin-top:3px;">${esc(detail)}</div>` : ''}</div>`;
         };
 
-        const decs = decRes.decisions || [];
-        $('audit-dec-count').textContent = `${decs.length} mục`;
-        $('tbl-decisions').innerHTML = decs.map(d => {
+        window.AUDIT_STATE = window.AUDIT_STATE || { decPage: 1, actPage: 1, perPage: 10, decisions: [], actions: [], renderAiSourceCell: null };
+        window.AUDIT_STATE.decisions = decRes.decisions || [];
+        window.AUDIT_STATE.actions = actRes.actions || [];
+        window.AUDIT_STATE.renderAiSourceCell = renderAiSourceCell;
+
+        if (!window._auditPaginationBound) {
+          window._auditPaginationBound = true;
+          if ($('audit-dec-prev')) $('audit-dec-prev').addEventListener('click', () => {
+            if (window.AUDIT_STATE.decPage > 1) { window.AUDIT_STATE.decPage--; renderAuditDecisionsPage(); }
+          });
+          if ($('audit-dec-next')) $('audit-dec-next').addEventListener('click', () => {
+            window.AUDIT_STATE.decPage++; renderAuditDecisionsPage();
+          });
+          if ($('audit-act-prev')) $('audit-act-prev').addEventListener('click', () => {
+            if (window.AUDIT_STATE.actPage > 1) { window.AUDIT_STATE.actPage--; renderAuditActionsPage(); }
+          });
+          if ($('audit-act-next')) $('audit-act-next').addEventListener('click', () => {
+            window.AUDIT_STATE.actPage++; renderAuditActionsPage();
+          });
+        }
+
+        function renderAuditDecisionsPage() {
+          const st = window.AUDIT_STATE;
+          const allDecs = st.decisions || [];
+          const totalPages = Math.max(1, Math.ceil(allDecs.length / st.perPage));
+          st.decPage = Math.max(1, Math.min(st.decPage, totalPages));
+          const start = (st.decPage - 1) * st.perPage;
+          const decs = allDecs.slice(start, start + st.perPage);
+          $('audit-dec-count').textContent = `${allDecs.length} mục`;
+          if ($('audit-dec-page-info')) $('audit-dec-page-info').textContent = `Trang ${st.decPage} / ${totalPages}`;
+          if ($('audit-dec-prev')) $('audit-dec-prev').disabled = st.decPage <= 1;
+          if ($('audit-dec-next')) $('audit-dec-next').disabled = st.decPage >= totalPages;
+          $('tbl-decisions').innerHTML = decs.map(d => {
           const rc = d.risk_level === 'high' || d.risk_level === 'critical' ? 'badge-red' : d.risk_level === 'medium' ? 'badge-amber' : 'badge-green';
           const cmdList = Array.isArray(d.actions) ? d.actions : [];
           let actBadge = '<span class="badge badge-muted">Giữ nguyên</span>';
@@ -4409,11 +4477,21 @@
             <td data-label="Hành động">${actBadge}</td>
             <td data-label="Nhận định" style="color:var(--text-primary);"><div>${esc(d.summary)}</div>${cmdHtml}</td>
           </tr>`;
-        }).join('') || '<tr><td colspan="6" style="color:var(--text-muted);">Chưa có quyết định nào.</td></tr>';
+          }).join('') || '<tr><td colspan="6" style="color:var(--text-muted);">Chưa có quyết định nào.</td></tr>';
+        }
 
-        const acts = actRes.actions || [];
-        $('audit-act-count').textContent = `${acts.length} mục`;
-        $('tbl-actions').innerHTML = acts.map(a => {
+        function renderAuditActionsPage() {
+          const st = window.AUDIT_STATE;
+          const allActs = st.actions || [];
+          const totalPages = Math.max(1, Math.ceil(allActs.length / st.perPage));
+          st.actPage = Math.max(1, Math.min(st.actPage, totalPages));
+          const start = (st.actPage - 1) * st.perPage;
+          const acts = allActs.slice(start, start + st.perPage);
+          $('audit-act-count').textContent = `${allActs.length} mục`;
+          if ($('audit-act-page-info')) $('audit-act-page-info').textContent = `Trang ${st.actPage} / ${totalPages}`;
+          if ($('audit-act-prev')) $('audit-act-prev').disabled = st.actPage <= 1;
+          if ($('audit-act-next')) $('audit-act-next').disabled = st.actPage >= totalPages;
+          $('tbl-actions').innerHTML = acts.map(a => {
           const devName = a.device_name || friendlyName(a.entity_id);
           const lbl = a.action_label || a.service;
           const trans = a.before_state && a.after_state && a.before_state !== a.after_state
@@ -4436,7 +4514,11 @@
             <td data-label="Xác minh">${a.verified ? '<span class="badge badge-green">Khớp</span>' : '<span class="badge badge-muted">-</span>'}</td>
             <td data-label="Trạng thái" style="color:var(--text-secondary);">${trans ? trans + (detailParts.length ? ' • ' : '') : ''}${esc(detailParts.join(' • '))}</td>
           </tr>`;
-        }).join('') || '<tr><td colspan="7" style="color:var(--text-muted);">Chưa có hành động nào.</td></tr>';
+          }).join('') || '<tr><td colspan="7" style="color:var(--text-muted);">Chưa có hành động nào.</td></tr>';
+        }
+
+        renderAuditDecisionsPage();
+        renderAuditActionsPage();
       } catch (e) {
         console.error('pollAll error:', e);
         $('sidebar-dot').className = 'pulse-dot err';
