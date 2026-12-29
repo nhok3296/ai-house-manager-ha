@@ -465,21 +465,34 @@ async def test_provenance_audit_episodic_vs_five_groups_and_build_identity(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_ws_state_update_prevents_false_stale_snapshot_after_300s(tmp_path: Path, monkeypatch: Any) -> None:
-    """When _last_full_sync is >300s old but WS state updates arrive, snapshot must stay fresh; if neither updates, it is stale."""
+async def test_live_ws_keeps_snapshot_fresh_and_disconnected_marks_stale(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify live WebSocket updates/messages prevent false stale-snapshot blocks while real disconnect/silence still fails closed."""
     sup, mem, _ = await _make_supervisor(tmp_path, monkeypatch)
     try:
+        sup._last_ha_sync_ok = True
         sup.context_engine.load_all_states([{"entity_id": "light.den_wc_nguyen", "state": "on", "attributes": {}}])
-        # Simulate >1 hour since startup REST sync with NO WS updates -> must be stale
-        sup.context_engine._last_full_sync = time.time() - 4800.0
-        sup.context_engine._last_ws_update = 0.0
-        hs_stale = sup.context_engine.build_home_state(ha_connected=True)
-        assert hs_stale["data_freshness"]["is_stale_snapshot"] is True
+        # Simulate 500s uptime without a full REST re-sync
+        sup.context_engine._last_full_sync = time.time() - 500.0
 
-        # Now a live WS state_changed arrives -> snapshot becomes fresh again
-        await sup.context_engine.update_state("light.den_wc_nguyen", {"entity_id": "light.den_wc_nguyen", "state": "on", "attributes": {}})
-        hs_fresh = sup.context_engine.build_home_state(ha_connected=True)
-        assert hs_fresh["data_freshness"]["is_stale_snapshot"] is False
-        assert hs_fresh["data_freshness"]["data_age_sec"] < 5.0
+        # 1. With live WS connected and recent message (2s ago) -> NOT stale
+        monkeypatch.setattr(type(sup.ha_ws), "connected", property(lambda _s: True))
+        monkeypatch.setattr(type(sup.ha_ws), "last_message_age_sec", property(lambda _s: 2.0))
+        hs_live = sup.get_home_state()
+        assert hs_live["data_freshness"]["is_stale_snapshot"] is False
+
+        # 2. With WS silent for 400s (> 300s) -> stale (fail-closed)
+        monkeypatch.setattr(type(sup.ha_ws), "last_message_age_sec", property(lambda _s: 400.0))
+        hs_silent = sup.get_home_state()
+        assert hs_silent["data_freshness"]["is_stale_snapshot"] is True
+
+        # 3. Live ContextEngine.update_state refreshes _last_full_sync
+        await sup.context_engine.update_state("light.den_wc_nguyen", {"entity_id": "light.den_wc_nguyen", "state": "off", "attributes": {}})
+        hs_updated = sup.get_home_state()
+        assert hs_updated["data_freshness"]["is_stale_snapshot"] is False
+
+        # 4. Disconnected WS -> always stale
+        monkeypatch.setattr(type(sup.ha_ws), "connected", property(lambda _s: False))
+        hs_disc = sup.get_home_state()
+        assert hs_disc["data_freshness"]["is_stale_snapshot"] is True
     finally:
         await mem.close()

@@ -1142,10 +1142,17 @@ class Supervisor:
     def get_home_state(self) -> dict[str, Any]:
         """Return deterministic full-house state computed in Python by HomeStateModel."""
         ha_connected = bool(self._last_ha_sync_ok and getattr(self.ha_ws, "connected", True))
+        sync_ts_override: float | None = None
+        if ha_connected and self.context_engine._last_full_sync > 0:
+            ws_age = getattr(self.ha_ws, "last_message_age_sec", None)
+            if ws_age is not None:
+                ws_ts = time.time() - max(0.0, float(ws_age))
+                sync_ts_override = max(self.context_engine._last_full_sync, ws_ts)
         return self.context_engine.build_home_state(
             room_guests=getattr(self.utilities, "_room_guests", None),
             ha_connected=ha_connected,
             energy_limits=self.config.settings.get("energy_limits"),
+            last_sync_ts_override=sync_ts_override,
         )
 
     def _extract_camera_keys_from_batch(self, batch: list[NormalizedEvent]) -> tuple[list[str], bool]:
@@ -2091,14 +2098,10 @@ class Supervisor:
             except asyncio.TimeoutError:
                 pass
 
-            # 1. Check HA WS freshness & keep context freshness alive during quiet periods
+            # 1. Check HA WS freshness
             age = self.ha_ws.last_message_age_sec
-            ctx_age = time.time() - max(
-                float(getattr(self.context_engine, "_last_full_sync", 0.0) or 0.0),
-                float(getattr(self.context_engine, "_last_ws_update", 0.0) or 0.0),
-            )
-            if self.ha_ws.connected and ((age is not None and age > stale_threshold) or ctx_age > 240.0):
-                logger.warning("HA WebSocket/context stale (ws_age=%s, ctx_age=%.0fs); triggering REST re-sync.", age, ctx_age)
+            if self.ha_ws.connected and age is not None and age > stale_threshold:
+                logger.warning("HA WebSocket stale (%.0fs); triggering REST re-sync.", age)
                 await self.sync_ha_states()
 
             # 2. Check AI Brain health periodically (every 3 min, skipped if a recent AI call already succeeded)
