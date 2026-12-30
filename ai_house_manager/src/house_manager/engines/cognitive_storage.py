@@ -1958,8 +1958,7 @@ class CognitiveStorageMixin:
                 (now, cutoff, cutoff),
             )
             cnt = max(0, cur.rowcount or 0)
-            if cnt > 0:
-                await self._conn.commit()
+            await self._conn.commit()
             return cnt
 
     async def list_reusable_lessons(

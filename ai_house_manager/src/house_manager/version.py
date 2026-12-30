@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "4.2.3"
+APP_VERSION = "4.2.4"
 _FALLBACK_COMMIT = "unknown"
 _CACHED_COMMIT: str | None = None
 _CACHED_BUILD_SOURCE: str | None = None

@@ -210,8 +210,8 @@ class ApprovalQueue:
                 (now, note),
             )
             count = max(0, cur.rowcount or 0)
+            await conn.commit()
             if count > 0:
-                await conn.commit()
                 logger.warning(
                     "ApprovalQueue recovered %d interrupted 'processing' item(s) as 'failed' "
                     "(resolution_code='interrupted_unknown', no auto-retry).",
@@ -237,8 +237,7 @@ class ApprovalQueue:
                 (now, now),
             )
             count = max(0, cur.rowcount or 0)
-            if count > 0:
-                await conn.commit()
+            await conn.commit()
             return count
 
     async def enqueue(

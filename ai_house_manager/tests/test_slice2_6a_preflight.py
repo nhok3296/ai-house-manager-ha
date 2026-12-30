@@ -263,6 +263,9 @@ async def test_26a_prune_old_records_does_not_leak_in_transaction_into_lifecycle
     try:
         deleted = await mem.prune_old_records()
         assert deleted == 0
+        await sup.approval_queue.recover_interrupted()
+        await sup.approval_queue.expire_stale()
+        await mem.mark_stale_lessons()
         assert mem._conn is not None
         assert mem._conn.in_transaction is False
 

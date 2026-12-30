@@ -5382,7 +5382,7 @@
         try {
           await api('/memory/owner-verification/verify', {
             method: 'POST',
-            body: JSON.stringify({ person_entity_id: pid, persist: false }),
+            body: JSON.stringify({ person_entity_id: pid, persist: true }),
           });
           showToast('Đã xác minh Owner.', 'ok');
           await loadOwnerCandidates();
@@ -5398,7 +5398,7 @@
         try {
           await api('/memory/owner-verification/remove', {
             method: 'POST',
-            body: JSON.stringify({ person_entity_id: pid, persist: false }),
+            body: JSON.stringify({ person_entity_id: pid, persist: true }),
           });
           showToast('Đã gỡ quyền Owner.', 'ok');
           await loadOwnerCandidates();

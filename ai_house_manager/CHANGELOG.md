@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.2.4 — Fix lưu bền Owner Verification & triệt để lỗi `connection_already_has_foreign_transaction`
+- **Owner Verification (`index.html`)**: Gửi `persist: true` khi bấm **Xác minh** hoặc **Gỡ quyền** để lưu vĩnh viễn `owner_ha_user_ids` vào `/data/config/settings.yaml` qua restart.
+- **SQLite Transaction (`approval_queue.py`, `cognitive_storage.py`)**: Sửa lỗi `recover_interrupted()`, `expire_stale()` và `mark_stale_lessons()` chỉ gọi `commit()` khi `count > 0`, vốn là nguyên nhân để lại transaction ngầm ngay lúc khởi động (`10:16:00`) khiến `MemoryLifecycleManager` báo `connection_already_has_foreign_transaction` sau 1 phút.
+
 ## 4.2.3 — Fix lỗi `connection_already_has_foreign_transaction` ở Vòng đời Trí nhớ
 - **SQLite Transaction (`memory_engine.py`, `cognitive_storage.py`)**:
   - Sửa lỗi `prune_old_records()` và `finalize_execution_attempt()` chỉ gọi `commit()` khi `deleted > 0` / `updated`, khiến SQLite giữ transaction ngầm (`in_transaction = True`) và làm `MemoryLifecycleManager.tick()` báo `connection_already_has_foreign_transaction` ở bước `rollup` và `seal_scan`.
