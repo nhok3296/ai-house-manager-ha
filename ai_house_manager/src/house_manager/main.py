@@ -215,6 +215,21 @@ def _check_request_auth(request: Request, configured_token: str) -> JSONResponse
     return denied
 
 
+def _iter_api_routes(routes: Any) -> list[APIRoute]:
+    """Recursively flatten APIRoute objects across FastAPI _IncludedRouter wrappers."""
+    out: list[APIRoute] = []
+    for r in routes or ():
+        if isinstance(r, APIRoute):
+            out.append(r)
+        else:
+            inner = getattr(r, "original_router", None) or getattr(r, "router", None)
+            if inner is not None and hasattr(inner, "routes"):
+                out.extend(_iter_api_routes(inner.routes))
+            elif hasattr(r, "routes"):
+                out.extend(_iter_api_routes(r.routes))
+    return out
+
+
 def create_app() -> FastAPI:
     config = AppConfig()
     setup_logging(config.log_dir, level=config.env.log_level)
@@ -280,10 +295,9 @@ def create_app() -> FastAPI:
                     or (req_path.startswith("/family/items/") and req_path.endswith("/complete"))
                 )
                 has_matching_write_route = any(
-                    isinstance(r, APIRoute)
-                    and request.method in (r.methods or set())
+                    request.method in (r.methods or set())
                     and r.matches(request.scope)[0] == Match.FULL
-                    for r in app.routes
+                    for r in _iter_api_routes(app.routes)
                 )
                 if has_matching_write_route and not is_documented_exception:
                     if (

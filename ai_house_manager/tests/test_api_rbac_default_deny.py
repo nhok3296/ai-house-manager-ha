@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+ADDON_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ADDON_ROOT / "src"))
+sys.path.insert(0, str(ADDON_ROOT))
+
 from house_manager.engines.memory_engine import MemoryEngine
 from house_manager.main import create_app
-
-ADDON_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _setup_rbac_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mem: MemoryEngine) -> Any:
@@ -88,11 +91,11 @@ async def test_all_mutating_routes_default_deny_for_reader_and_non_owner(
     try:
         app = _setup_rbac_app(tmp_path, monkeypatch, mem)
 
-        from house_manager.api.routes import router as _main_router
+        from house_manager.main import _iter_api_routes
 
         write_targets: list[tuple[str, str]] = []
         seen_targets: set[tuple[str, str]] = set()
-        for route in list(app.routes) + list(_main_router.routes):
+        for route in _iter_api_routes(app.routes):
             methods = set(getattr(route, "methods", set())) - {"GET", "HEAD", "OPTIONS"}
             path = getattr(route, "path", "")
             if not methods or not path:
@@ -184,5 +187,52 @@ async def test_sensitive_gets_require_admin_and_redact_secrets_while_health_open
             assert (
                 await ing_client.post("/ai/chat", json={"message": "hi"})
             ).status_code == 403
+    finally:
+        await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_api_secret_token_when_owner_ha_user_ids_empty_and_middleware_unprotected_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mem = MemoryEngine(db_path=str(tmp_path / "rbac_empty_owners.db"))
+    await mem.initialize()
+    try:
+        app = _setup_rbac_app(tmp_path, monkeypatch, mem)
+        app.state.provenance_settings = {
+            "trust_ingress_user_header": True,
+            "owner_ha_user_ids": [],
+        }
+
+        # Add an unprotected POST route directly to verify main.py middleware default-deny catches it
+        @app.post("/test/unprotected-write")
+        async def _unprotected_write() -> dict[str, bool]:
+            return {"ok": True}
+
+        # 1. Direct LAN with valid API_SECRET_TOKEN still works as token_owner
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("192.168.1.50", 50000)),
+            base_url="http://testserver",
+        ) as lan_client:
+            r_ok = await lan_client.post("/test/unprotected-write", headers={"Authorization": "Bearer owner-tok"})
+            assert r_ok.status_code == 200
+            r_reader = await lan_client.post("/test/unprotected-write", headers={"Authorization": "Bearer reader-tok"})
+            assert r_reader.status_code == 403
+
+        # 2. Ingress with X-Remote-User-Id + API_SECRET_TOKEN when owner_ha_user_ids is empty -> 403 conflict
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("172.30.32.2", 50000)),
+            base_url="http://testserver",
+        ) as ing_client:
+            r_conflict = await ing_client.post(
+                "/test/unprotected-write",
+                headers={"Authorization": "Bearer owner-tok", "X-Remote-User-Id": "someone"},
+            )
+            assert r_conflict.status_code == 403
+            r_no_auth = await ing_client.post(
+                "/test/unprotected-write",
+                headers={"X-Remote-User-Id": "someone"},
+            )
+            assert r_no_auth.status_code == 403
     finally:
         await mem.close()

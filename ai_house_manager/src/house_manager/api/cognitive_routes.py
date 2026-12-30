@@ -240,7 +240,7 @@ def resolve_request_auth(
         if trust_ingress_user_header and peer_ip == "172.30.32.2" and ha_user_id:
             conflict = False
             if principal.principal_id == "token_owner":
-                if owner_ha_user_ids and ha_user_id not in owner_ha_user_ids:
+                if ha_user_id not in owner_ha_user_ids:
                     conflict = True
             elif principal.human_id != ha_user_id:
                 conflict = True

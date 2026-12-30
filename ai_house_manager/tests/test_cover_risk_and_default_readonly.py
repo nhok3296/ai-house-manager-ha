@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
+ADDON_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ADDON_ROOT / "src"))
+sys.path.insert(0, str(ADDON_ROOT))
+
 from house_manager.engines.context_engine import ContextEngine
 from house_manager.engines.policy_engine import PolicyEngine, ProposedAction
 from tests.test_slice2_4a_physical_ingest_hook import _make_supervisor
-
-ADDON_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_default_mode_is_readonly_in_manifests() -> None:
