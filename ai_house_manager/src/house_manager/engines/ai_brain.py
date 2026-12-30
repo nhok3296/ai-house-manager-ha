@@ -189,7 +189,7 @@ class AIBrain:
                 "gemini/gemini-3.1-flash-lite",
             ]
         )
-        self.max_attempts_per_call: int = int(pool_cfg.get("max_attempts_per_call", 4))
+        self.max_attempts_per_call: int = int(pool_cfg.get("max_attempts_per_call", 8))
         self.quota_cooldown_sec: float = float(pool_cfg.get("quota_cooldown_sec", 900))
         self.error_cooldown_sec: float = float(pool_cfg.get("error_cooldown_sec", 300))
         self.invalid_model_cooldown_sec: float = float(pool_cfg.get("invalid_model_cooldown_sec", 3600))
@@ -685,18 +685,31 @@ class AIBrain:
         preferred = (self.ninerouter_vision_model if kind == "vision" else self.ninerouter_model).strip()
 
         catalog = await self._get_9r_catalog()
+        is_auto = (not preferred) or preferred.lower() == "auto"
+        excluded = ("tts", "transcribe", "lyria", "nano-banana", "live", "genie", "computer-use", "whisper", "embedding")
         if catalog:
-            filtered = [m for m in pool if m in catalog]
-            if filtered:
-                pool = filtered
-
-        if not pool and catalog:
-            # Fallback to live catalog excluding TTS/transcribe/image-gen/audio models
-            excluded = ("tts", "transcribe", "lyria", "nano-banana", "live", "genie", "computer-use")
-            pool = [m for m in sorted(catalog) if not any(x in m.lower() for x in excluded)][:12]
+            valid_catalog = [m for m in sorted(catalog) if not any(x in m.lower() for x in excluded)]
+            if is_auto:
+                # Use all healthy models exposed by 9Router (preferring 'auto' if exposed, then configured pool order, then all remaining catalog models)
+                merged: list[str] = []
+                if "auto" in catalog:
+                    merged.append("auto")
+                for m in pool:
+                    if m in valid_catalog and m not in merged:
+                        merged.append(m)
+                for m in valid_catalog:
+                    if m not in merged:
+                        merged.append(m)
+                if merged:
+                    pool = merged
+            else:
+                filtered = [m for m in pool if m in valid_catalog]
+                if filtered:
+                    pool = filtered
+                elif valid_catalog:
+                    pool = valid_catalog
 
         # Rotate starting position for round-robin quota spreading when in auto mode
-        is_auto = (not preferred) or preferred.lower() == "auto"
         if pool:
             if is_auto:
                 cursor = self._vision_rr_index if kind == "vision" else self._text_rr_index

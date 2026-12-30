@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+
+ADDON_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ADDON_ROOT / "src"))
+sys.path.insert(0, str(ADDON_ROOT))
 
 from house_manager.engines.ai_brain import AIBrain
 from house_manager.engines.policy_engine import ProposedAction
@@ -496,3 +501,27 @@ async def test_live_ws_keeps_snapshot_fresh_and_disconnected_marks_stale(tmp_pat
         assert hs_disc["data_freshness"]["is_stale_snapshot"] is True
     finally:
         await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_ninerouter_auto_uses_all_live_catalog_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    brain = AIBrain(provider="9router", ninerouter_model="auto")
+
+    async def _fake_catalog() -> set[str]:
+        return {
+            "auto",
+            "gemini/gemini-3.1-flash-lite",
+            "custom/new-fast-model",
+            "if/qwen3-coder",
+            "tts-1",
+            "whisper-large",
+        }
+
+    monkeypatch.setattr(brain, "_get_9r_catalog", _fake_catalog)
+    cands = await brain._pick_ninerouter_candidates("text")
+    assert cands[0] == "auto"
+    assert "custom/new-fast-model" in cands
+    assert "if/qwen3-coder" in cands
+    assert "gemini/gemini-3.1-flash-lite" in cands
+    assert "tts-1" not in cands
+    assert "whisper-large" not in cands
