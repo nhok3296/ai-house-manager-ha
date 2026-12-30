@@ -105,6 +105,10 @@ def main() -> None:
     _set_opt("OLLAMA_VISION_MODEL", "ollama_vision_model", "")
 
     _set_opt("ZALO_ENABLED", "zalo_enabled", "true")
+    raw_owners = opts.get("owner_ha_user_ids")
+    if isinstance(raw_owners, list):
+        clean_owners = [str(x).strip() for x in raw_owners if isinstance(x, str) and str(x).strip()]
+        os.environ["OWNER_HA_USER_IDS"] = json.dumps(clean_owners)
     _set_opt("API_SECRET_TOKEN", "api_secret_token", "")
     _set_opt("LOG_LEVEL", "log_level", "INFO")
 

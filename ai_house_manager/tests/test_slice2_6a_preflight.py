@@ -192,9 +192,10 @@ async def test_26a_preflight_status_api_warnings_and_no_id_leak(
 
 
 @pytest.mark.asyncio
-async def test_26a_ingress_admin_bootstrap_and_lifecycle_toggle(
+async def test_26a_ingress_strict_remote_user_id_and_no_spoof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Việc 2: Chỉ tin X-Remote-User-Id từ 172.30.32.2; bỏ X-Hass-User-ID, X-Ingress-Path & bootstrap rỗng."""
     sup, mem, ha = await _make_supervisor(tmp_path, monkeypatch)
     cfg_dir = Path(sup.config.config_dir)
     if not (cfg_dir / "settings.yaml").exists():
@@ -211,30 +212,64 @@ async def test_26a_ingress_admin_bootstrap_and_lifecycle_toggle(
             transport=httpx.ASGITransport(app=app, client=("172.30.32.2", 50000)),
             base_url="http://testserver",
         ) as client:
-            # 1. Service principal without user header -> read_only & 403 on toggle
+            # 1. Service principal without user header -> read_only & 403 on write
             r_svc = await client.get("/memory/governance/capabilities")
             assert r_svc.status_code == 200
             assert r_svc.json()["can_write"] is False
-            r_togg_403 = await client.post("/memory/lifecycle/toggle", json={"enabled": True})
-            assert r_togg_403.status_code == 403
+            assert (await client.post("/memory/lifecycle/toggle", json={"enabled": True})).status_code == 403
 
-            # 2b. Real HA Supervisor Ingress (172.30.32.2 + X-Ingress-Path, no user header) -> owner
-            r_ing_admin = await client.get(
+            # 2. X-Ingress-Path alone or empty owner_ha_user_ids -> MUST NOT elevate to owner!
+            r_ing = await client.get(
                 "/memory/governance/capabilities",
                 headers={"X-Ingress-Path": "/api/hassio_ingress/test_tok"},
             )
-            assert r_ing_admin.status_code == 200
-            assert r_ing_admin.json()["can_write"] is True
-            assert r_ing_admin.json()["mode"] == "human_admin"
+            assert r_ing.status_code == 200
+            assert r_ing.json()["can_write"] is False
+            assert (
+                await client.post(
+                    "/memory/lifecycle/toggle",
+                    json={"enabled": True},
+                    headers={"X-Ingress-Path": "/api/hassio_ingress/test_tok"},
+                )
+            ).status_code == 403
 
-            # 2. Ingress HA Admin (X-Remote-User-Id) when owner_ha_user_ids is empty -> bootstrap owner
-            admin_hdr = {"X-Remote-User-Id": "ha_admin_bootstrap_1"}
+            r_empty = await client.get(
+                "/memory/governance/capabilities",
+                headers={"X-Remote-User-Id": "ha_admin_1"},
+            )
+            assert r_empty.status_code == 200
+            assert r_empty.json()["can_write"] is False
+            assert (
+                await client.post(
+                    "/memory/lifecycle/toggle",
+                    json={"enabled": True},
+                    headers={"X-Remote-User-Id": "ha_admin_1"},
+                )
+            ).status_code == 403
+
+            # 3. Register owner_ha_user_ids, then test spoofed X-Hass-User-ID -> MUST be ignored / 403!
+            sup.config.settings["provenance"]["owner_ha_user_ids"] = ["ha_admin_1"]
+            r_spoof = await client.get(
+                "/memory/governance/capabilities",
+                headers={"X-Hass-User-ID": "ha_admin_1"},
+            )
+            assert r_spoof.status_code == 200
+            assert r_spoof.json()["can_write"] is False
+            assert (
+                await client.post(
+                    "/memory/lifecycle/toggle",
+                    json={"enabled": True},
+                    headers={"X-Hass-User-ID": "ha_admin_1"},
+                )
+            ).status_code == 403
+
+            # 4. Real X-Remote-User-Id matching owner_ha_user_ids from 172.30.32.2 -> owner can_write=True
+            admin_hdr = {"X-Remote-User-Id": "ha_admin_1"}
             r_cap = await client.get("/memory/governance/capabilities", headers=admin_hdr)
             assert r_cap.status_code == 200
             assert r_cap.json()["can_write"] is True
             assert r_cap.json()["mode"] == "human_admin"
 
-            # 3. Toggle memory_lifecycle enabled=True and persist to settings.yaml
             r_on = await client.post("/memory/lifecycle/toggle", json={"enabled": True, "persist": True}, headers=admin_hdr)
             assert r_on.status_code == 200
             assert r_on.json()["enabled"] is True
@@ -242,11 +277,17 @@ async def test_26a_ingress_admin_bootstrap_and_lifecycle_toggle(
             saved_yaml = yaml.safe_load((cfg_dir / "settings.yaml").read_text(encoding="utf-8"))
             assert saved_yaml["memory_lifecycle"]["enabled"] is True
 
-            # 4. Once owner_ha_user_ids is populated, another random user is read_only
-            sup.config.settings["provenance"]["owner_ha_user_ids"] = ["ha_admin_bootstrap_1"]
+            # 5. Another unverified user via X-Remote-User-Id -> read_only
             r_other = await client.get("/memory/governance/capabilities", headers={"X-Remote-User-Id": "other_user_2"})
             assert r_other.status_code == 200
             assert r_other.json()["can_write"] is False
+
+        # 6. OWNER_HA_USER_IDS env var (from add-on options.json) merges into AppConfig.settings
+        from house_manager.config import AppConfig
+
+        monkeypatch.setenv("OWNER_HA_USER_IDS", '["addon_owner_99"]')
+        loaded_cfg = AppConfig()
+        assert "addon_owner_99" in loaded_cfg.settings["provenance"]["owner_ha_user_ids"]
     finally:
         await sup.stop()
         await ha.close()

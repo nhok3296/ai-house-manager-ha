@@ -733,18 +733,19 @@ async def test_dual_identity_rbac_matrix_and_spoofing_protection(tmp_path: Path,
         ).status_code == 422
         assert (await ingress_client.delete("/learning/habits/habit:x", headers=own_hdr)).status_code == 200
 
-        # trust_ingress_user_header=True allows verified owner HA user from 172.30.32.2,
-        # but rejects Bearer vs Ingress identity conflict with HTTP 403
+        # trust_ingress_user_header=True allows verified owner HA user via X-Remote-User-Id from 172.30.32.2,
+        # ignores spoofed X-Hass-User-ID, and rejects Bearer vs Ingress identity conflict with HTTP 403
         app.state.provenance_settings = {
             "trust_ingress_user_header": True,
             "owner_ha_user_ids": ["owner_ha_1"],
         }
-        assert (await ingress_client.post("/learning/distill", headers={"X-Hass-User-ID": "owner_ha_1"})).status_code == 200
-        assert (await ingress_client.post("/learning/distill", headers={"X-Hass-User-ID": "random_user"})).status_code == 403
+        assert (await ingress_client.post("/learning/distill", headers={"X-Hass-User-ID": "owner_ha_1"})).status_code == 403
+        assert (await ingress_client.post("/learning/distill", headers={"X-Remote-User-Id": "owner_ha_1"})).status_code == 200
+        assert (await ingress_client.post("/learning/distill", headers={"X-Remote-User-Id": "random_user"})).status_code == 403
         assert (
             await ingress_client.post(
                 "/learning/distill",
-                headers={"Authorization": "Bearer owner-secret-token", "X-Hass-User-ID": "attacker_user"},
+                headers={"Authorization": "Bearer owner-secret-token", "X-Remote-User-Id": "attacker_user"},
             )
         ).status_code == 403
 

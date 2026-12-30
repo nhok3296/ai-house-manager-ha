@@ -5024,7 +5024,7 @@
           roBanner.style.display = 'none';
         } else {
           roBanner.style.display = 'block';
-          roBanner.textContent = 'Chế độ chỉ đọc: chỉ Human Admin đã xác minh mới có quyền thao tác ghi' + (MG_STATE.reason ? ` (${MG_STATE.reason})` : '.');
+          roBanner.textContent = 'Chế độ chỉ đọc: chưa xác nhận chủ nhà (' + (MG_STATE.reason || 'read_only') + '). Hãy khai báo User ID của bạn vào tùy chọn owner_ha_user_ids trong Cấu hình Add-on (Settings → People → Users để lấy ID) rồi khởi động lại.';
         }
       }
       if (form) form.style.display = MG_STATE.canWrite ? 'block' : 'none';

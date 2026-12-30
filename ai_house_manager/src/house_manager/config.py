@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -84,9 +85,37 @@ class AppConfig:
 
         cfg_dir = self.config_dir
         self.settings = load_yaml(cfg_dir / "settings.yaml")
+        self._merge_owner_ha_user_ids_env()
         self.policies = load_yaml(cfg_dir / "policies.yaml")
         self.entities = load_yaml(cfg_dir / "entities.yaml")
         self.house_profile = load_yaml(cfg_dir / "house_profile.yaml")
+
+    def _merge_owner_ha_user_ids_env(self) -> None:
+        raw_env = os.getenv("OWNER_HA_USER_IDS", "").strip()
+        prov = self.settings.get("provenance")
+        if not isinstance(prov, dict):
+            prov = {}
+            self.settings["provenance"] = prov
+        if self.is_ha_addon and "trust_ingress_user_header" not in prov:
+            prov["trust_ingress_user_header"] = True
+        if not raw_env:
+            return
+        parsed: list[str] = []
+        try:
+            loaded = json.loads(raw_env) if raw_env.startswith("[") else raw_env.split(",")
+            if isinstance(loaded, list):
+                parsed = [str(x).strip() for x in loaded if isinstance(x, str) and str(x).strip()]
+        except Exception:
+            parsed = [x.strip() for x in raw_env.split(",") if x.strip()]
+        if not parsed:
+            return
+        existing = prov.get("owner_ha_user_ids")
+        merged = [str(x).strip() for x in existing if isinstance(x, str) and str(x).strip()] if isinstance(existing, list) else []
+        for uid in parsed:
+            if uid not in merged:
+                merged.append(uid)
+        prov["owner_ha_user_ids"] = merged
+        prov["trust_ingress_user_header"] = True
 
     @property
     def is_ha_addon(self) -> bool:

@@ -39,6 +39,7 @@ options:
   ha_url_override: ""
   ha_token_override: ""
   zalo_enabled: true
+  owner_ha_user_ids: []
   api_secret_token: ""
   log_level: "INFO"
   timezone: "Asia/Ho_Chi_Minh"
@@ -60,6 +61,8 @@ schema:
   ha_url_override: "str?"
   ha_token_override: "password?"
   zalo_enabled: "bool"
+  owner_ha_user_ids:
+    - "str"
   api_secret_token: "password?"
   log_level: "list(DEBUG|INFO|WARNING|ERROR)"
   timezone: "str"
