@@ -696,11 +696,11 @@ async def test_dual_identity_rbac_matrix_and_spoofing_protection(tmp_path: Path,
     transport = httpx.ASGITransport(app=app, client=("172.30.32.2", 50000))
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ingress_client:
         # Local Ingress peer without Bearer = Service Principal:
-        # Allowed: cognitive:read + service:chat_ui; Denied: human admin / learning mutations
+        # Allowed: cognitive:read; Denied: /ai/chat (now requires verified human SCOPE_PROCESS) & admin mutations
         assert (await ingress_client.get("/overrides")).status_code == 200
         assert (await ingress_client.get("/memory/search?q=ac")).status_code == 200
         assert (await ingress_client.get("/learning/summary")).status_code == 200
-        assert (await ingress_client.post("/ai/chat", json={"message": "hi"})).status_code == 200
+        assert (await ingress_client.post("/ai/chat", json={"message": "hi"})).status_code == 403
 
         # Even with spoofed X-Hass-User-ID when trust_ingress_user_header=False -> 403!
         spoof = {"X-Hass-User-ID": "owner_ha_1"}

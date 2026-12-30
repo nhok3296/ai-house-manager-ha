@@ -12,9 +12,12 @@ import time
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from starlette.routing import Match
 
 from house_manager.api.cognitive_routes import (
     LocalPeerCapability,
+    SCOPE_LESSONS_ADMIN,
     TRUSTED_LOCAL_PEERS as _TRUSTED_LOCAL_PEERS,
     resolve_request_auth as _resolve_request_auth,
 )
@@ -265,6 +268,35 @@ def create_app() -> FastAPI:
                 return denied
             if principal is not None:
                 request.state.auth_principal = principal
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                # Default-deny for all mutating routes; explicit non-admin exceptions require
+                # their own route-level human/operator scope checks (e.g. /ai/chat, /family/items).
+                p_obj = getattr(request.state, "auth_principal", None)
+                req_path = request.url.path
+                is_documented_exception = (
+                    req_path in ("/ai/chat", "/predictions/generate", "/plans/structured", "/family/items", "/cognitive/process")
+                    or (req_path.startswith("/predictions/") and req_path.endswith("/actual"))
+                    or (req_path.startswith("/plans/structured/") and req_path.endswith("/recalculate"))
+                    or (req_path.startswith("/family/items/") and req_path.endswith("/complete"))
+                )
+                has_matching_write_route = any(
+                    isinstance(r, APIRoute)
+                    and request.method in (r.methods or set())
+                    and r.matches(request.scope)[0] == Match.FULL
+                    for r in app.routes
+                )
+                if has_matching_write_route and not is_documented_exception:
+                    if (
+                        p_obj is None
+                        or p_obj.principal_kind == "service"
+                        or not p_obj.human_verified
+                        or not p_obj.has_scope(SCOPE_LESSONS_ADMIN)
+                    ):
+                        return JSONResponse(
+                            status_code=403,
+                            headers={"X-Correlation-ID": get_correlation_id()},
+                            content={"detail": "Mặc định từ chối: thao tác ghi yêu cầu quyền Human Admin đã xác minh."},
+                        )
             limiter: _APIRateLimiter | None = getattr(app.state, "api_rate_limiter", None)
             if limiter is not None and request.url.path != "/":
                 peer_ip = (request.client.host if request.client else "").strip()

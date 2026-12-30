@@ -280,7 +280,24 @@ async def test_entity_filter_event_drop_api_persistence_and_live_ui(tmp_path: Pa
     sup = _make_sup(mem)
     sup.context_engine.load_all_states(all_states)
 
+    from house_manager.api.cognitive_routes import AuthPrincipal, ROLE_SCOPES
+
     app = FastAPI()
+
+    @app.middleware("http")
+    async def _test_owner_mw(request, call_next):
+        request.state.auth_principal = AuthPrincipal(
+            principal_id="test_owner",
+            role="owner",
+            scopes=ROLE_SCOPES["owner"],
+            auth_method="test",
+            principal_kind="human",
+            human_verified=True,
+            human_id="test_owner",
+            human_role="owner",
+        )
+        return await call_next(request)
+
     app.include_router(router)
     app.state.supervisor = sup
 

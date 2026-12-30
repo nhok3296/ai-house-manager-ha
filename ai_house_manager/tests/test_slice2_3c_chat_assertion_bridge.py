@@ -236,14 +236,12 @@ async def test_23c_http_chat_service_principal_cannot_create_owner_assertion(tmp
             transport=httpx.ASGITransport(app=app, client=("172.30.32.2", 50000)),
             base_url="http://testserver",
         ) as client:
-            # 1. Ingress Service Principal without Bearer -> chat succeeds, assertion_bridge REJECTED!
+            # 1. Ingress Service Principal without Bearer -> /ai/chat itself now returns 403 (Việc 1)!
             r_svc = await client.post(
                 "/ai/chat",
                 json={"message": "Từ nay buổi tối luôn đặt điều hòa phòng ngủ 26.5 độ"},
             )
-            assert r_svc.status_code == 200
-            assert r_svc.json()["assertion_bridge"]["captured"] is False
-            assert r_svc.json()["assertion_bridge"]["rejected"] is True
+            assert r_svc.status_code == 403
 
             # 2. Owner Bearer -> assertion created in owner_assertions!
             r_own = await client.post(

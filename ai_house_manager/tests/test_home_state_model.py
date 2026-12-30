@@ -635,23 +635,32 @@ async def test_integration_chat_multi_action_auth_killswitch_ha_disconnect_and_w
         )
         assert r_det_off[0].allowed and r_det_off[0].executed
 
-        # 2. Real FastAPI API auth middleware + Kill Switch toggle
-        monkeypatch.delenv("API_SECRET_TOKEN", raising=False)
+        # 2. Real FastAPI API auth middleware + Kill Switch toggle (requires verified owner on Ingress or Bearer)
+        monkeypatch.setenv("API_SECRET_TOKEN", "owner-tok-hm")
         app = create_app()
         app.state.supervisor = sup
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, client=("192.168.1.99", 50000)),
             base_url="http://testserver",
         ) as lan_client:
-            assert (await lan_client.get("/home-state")).status_code == 403
-            assert (await lan_client.post("/safety/kill-switch", json={"enabled": True})).status_code == 403
+            assert (await lan_client.get("/home-state")).status_code == 401
+            assert (await lan_client.post("/safety/kill-switch", json={"enabled": True})).status_code == 401
 
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, client=("172.30.32.2", 50000)),
             base_url="http://testserver",
         ) as ingress_client:
-            assert (await ingress_client.post("/safety/kill-switch", json={"enabled": True, "reason": "Bảo trì"})).status_code == 200
+            # Unauthenticated Ingress service principal -> 403 on Kill Switch, 200 on read-only /home-state
+            assert (await ingress_client.post("/safety/kill-switch", json={"enabled": True, "reason": "Bảo trì"})).status_code == 403
             assert (await ingress_client.get("/home-state")).status_code == 200
+            # Verified owner Bearer -> 200 on Kill Switch
+            assert (
+                await ingress_client.post(
+                    "/safety/kill-switch",
+                    json={"enabled": True, "reason": "Bảo trì"},
+                    headers={"Authorization": "Bearer owner-tok-hm"},
+                )
+            ).status_code == 200
 
         # 3. Chat multi-action ALL BLOCKED by Kill Switch -> honest refusal, never says "đã tắt"!
         async def _fake_chat_all_blocked(msg, hctx, history=None):

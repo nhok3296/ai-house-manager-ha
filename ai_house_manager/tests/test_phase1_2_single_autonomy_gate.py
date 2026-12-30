@@ -1278,9 +1278,9 @@ async def test_server_origin_anti_spoofing_blocks_unauthorized_privilege_escalat
         assert ai_out["exec_results"] == []
         assert len(calls) == 0
 
-        # 8h. HTTP POST /actions/execute: LAN unauthenticated -> 403; authenticated Ingress cannot spoof auto_confirm
-        #     on SENSITIVE_CONFIRM switch (must still enter ApprovalQueue!)
-        monkeypatch.delenv("API_SECRET_TOKEN", raising=False)
+        # 8h. HTTP POST /actions/execute: LAN unauthenticated -> 401/403; Ingress without owner -> 403;
+        #     authenticated owner cannot spoof auto_confirm on SENSITIVE_CONFIRM switch (must still enter ApprovalQueue!)
+        monkeypatch.setenv("API_SECRET_TOKEN", "owner-tok-gate")
         app = create_app()
         app.state.supervisor = sup
         async with httpx.AsyncClient(
@@ -1291,7 +1291,7 @@ async def test_server_origin_anti_spoofing_blocks_unauthorized_privilege_escalat
                 "/actions/execute",
                 json={"domain": "light", "service": "turn_off", "entity_id": "light.pk"},
             )
-            assert r_lan.status_code == 403
+            assert r_lan.status_code in (401, 403)
             assert len(calls) == 0
 
         async with httpx.AsyncClient(
@@ -1306,6 +1306,7 @@ async def test_server_origin_anti_spoofing_blocks_unauthorized_privilege_escalat
                     "entity_id": "switch.bom_nuoc",
                     "data": {"_auto_confirm": True, "_origin": "user_preset_rule"},
                 },
+                headers={"Authorization": "Bearer owner-tok-gate"},
             )
             assert r_sens.status_code == 200
             body = r_sens.json()

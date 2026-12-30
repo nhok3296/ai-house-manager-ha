@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Literal
@@ -39,6 +40,29 @@ from house_manager.gui.windows_startup import (
 
 router = APIRouter()
 router.include_router(cognitive_router)
+
+_LOG_SECRET_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-/+:=]{6,}|sk-[A-Za-z0-9._\-]{6,}|bot\d+:[A-Za-z0-9._\-]{6,})",
+    re.IGNORECASE,
+)
+
+
+def _redact_log_line(line: str) -> str:
+    return _LOG_SECRET_RE.sub("[REDACTED]", line)
+
+
+def _require_human_process():
+    """Require verified human (owner or human_roles_map operator) with SCOPE_PROCESS."""
+    async def _dep(request: Request) -> AuthPrincipal:
+        p = getattr(request.state, "auth_principal", None)
+        if p is None:
+            raise HTTPException(status_code=401, detail="Thiếu xác thực.")
+        if p.principal_kind == "service" or not p.human_verified:
+            raise HTTPException(status_code=403, detail="Chỉ chủ nhà hoặc thành viên được cấp quyền mới được chat điều khiển.")
+        if not p.has_scope(SCOPE_PROCESS):
+            raise HTTPException(status_code=403, detail="Thiếu quyền SCOPE_PROCESS.")
+        return p
+    return _dep
 
 
 def _resolve_web_index() -> Path:
@@ -273,7 +297,7 @@ async def gui_meta(request: Request) -> dict[str, Any]:
     }
 
 
-@router.post("/gui/autostart")
+@router.post("/gui/autostart", dependencies=[Depends(_require_human_admin())])
 async def gui_autostart(body: AutostartRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -283,7 +307,7 @@ async def gui_autostart(body: AutostartRequest, request: Request) -> dict[str, A
     return {"enabled": body.enabled, "minimized": body.minimized, "command": cmd}
 
 
-@router.post("/gui/open-logs")
+@router.post("/gui/open-logs", dependencies=[Depends(_require_human_admin())])
 async def gui_open_logs(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     log_dir = sup.config.log_dir
@@ -293,17 +317,17 @@ async def gui_open_logs(request: Request) -> dict[str, Any]:
     return {"opened": str(log_dir)}
 
 
-@router.get("/logs/tail")
+@router.get("/logs/tail", dependencies=[Depends(_require_human_admin())])
 async def get_logs_tail(request: Request, limit: int = 200) -> dict[str, Any]:
     sup = request.app.state.supervisor
     log_file = sup.config.log_dir / "house_manager.log"
     if not log_file.exists():
         return {"lines": []}
     lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    return {"lines": lines[-max(1, min(limit, 1000)) :]}
+    return {"lines": [_redact_log_line(ln) for ln in lines[-max(1, min(limit, 1000)) :]]}
 
 
-@router.get("/camera/snapshot/{camera_key}")
+@router.get("/camera/snapshot/{camera_key}", dependencies=[Depends(_require_human_admin())])
 async def get_camera_snapshot_proxy(camera_key: str, request: Request) -> Response:
     sup = request.app.state.supervisor
     cam_map = sup.config.settings.get("security_vision", {}).get("camera_map", {})
@@ -627,13 +651,13 @@ async def get_kill_switch(request: Request) -> dict[str, Any]:
     return sup.get_kill_switch_state()
 
 
-@router.post("/safety/kill-switch")
+@router.post("/safety/kill-switch", dependencies=[Depends(_require_human_admin())])
 async def set_kill_switch(body: KillSwitchRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     return await sup.set_kill_switch(body.enabled, reason=body.reason)
 
 
-@router.post("/mode")
+@router.post("/mode", dependencies=[Depends(_require_human_admin())])
 async def set_mode(body: ModeSwitchRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -653,7 +677,7 @@ async def set_mode(body: ModeSwitchRequest, request: Request) -> dict[str, Any]:
     return {"mode": sup.current_mode, "autonomy_mode": sup.autonomy_mode}
 
 
-@router.post("/actions/execute")
+@router.post("/actions/execute", dependencies=[Depends(_require_human_admin())])
 async def execute_action(body: ActionRequest, request: Request) -> dict[str, Any]:
     """Execute a single direct UI action strictly through Autonomy Matrix + PolicyEngine + ActionGateway."""
     sup = request.app.state.supervisor
@@ -682,7 +706,7 @@ async def execute_action(body: ActionRequest, request: Request) -> dict[str, Any
     }
 
 
-@router.post("/actions/rollback/{entity_id}")
+@router.post("/actions/rollback/{entity_id}", dependencies=[Depends(_require_human_admin())])
 async def rollback_action(entity_id: str, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     res = await sup.autonomy_gate.execute_rollback(entity_id=entity_id, mode=sup.current_mode)
@@ -698,14 +722,14 @@ async def get_home_state(request: Request) -> dict[str, Any]:
     return sup.get_home_state()
 
 
-@router.get("/ai/chat/history")
+@router.get("/ai/chat/history", dependencies=[Depends(_require_human_admin())])
 async def get_chat_history(request: Request, session_id: str = "default", limit: int = 30) -> dict[str, Any]:
     sup = request.app.state.supervisor
     msgs = await sup.memory_engine.get_chat_history(session_id=session_id, limit=max(1, min(limit, 100)))
     return {"session_id": session_id, "messages": msgs}
 
 
-@router.delete("/ai/chat/history")
+@router.delete("/ai/chat/history", dependencies=[Depends(_require_human_admin())])
 async def clear_chat_history(request: Request, session_id: str = "default") -> dict[str, Any]:
     sup = request.app.state.supervisor
     deleted = await sup.memory_engine.clear_chat_history(session_id=session_id)
@@ -944,7 +968,7 @@ async def get_logs_by_correlation_api(correlation_id: str, request: Request, lim
     return redact_sensitive_payload({"correlation_id": correlation_id, "count": len(events), "events": events})
 
 
-@router.get("/diagnostics/bundle", dependencies=[Depends(_require_scope(SCOPE_READ))])
+@router.get("/diagnostics/bundle", dependencies=[Depends(_require_human_admin())])
 async def get_diagnostic_bundle_api(
     request: Request, correlation_id: str | None = None, window_hours: int = 24
 ) -> dict[str, Any]:
@@ -1006,7 +1030,7 @@ async def list_family_items_api(
 async def create_family_item_api(
     body: FamilyItemCreateRequest,
     request: Request,
-    principal: AuthPrincipal = Depends(_require_scope(SCOPE_READ)),
+    principal: AuthPrincipal = Depends(_require_human_process()),
 ) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -1033,7 +1057,7 @@ async def complete_family_item_api(
     item_id: str,
     body: FamilyItemCompleteRequest,
     request: Request,
-    principal: AuthPrincipal = Depends(_require_scope(SCOPE_READ)),
+    principal: AuthPrincipal = Depends(_require_human_process()),
 ) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2259,7 +2283,7 @@ class ReasonRequest(BaseModel):
     tier: str = "reasoning"
 
 
-@router.post("/ai/reason")
+@router.post("/ai/reason", dependencies=[Depends(_require_human_admin())])
 async def run_reasoning(body: ReasonRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     result = await sup.reasoning_engine.analyze(
@@ -2292,7 +2316,7 @@ async def list_approvals(request: Request, status: str | None = None, limit: int
     return {"items": items, "pending_count": pending_count}
 
 
-@router.post("/approvals/{approval_id}/approve")
+@router.post("/approvals/{approval_id}/approve", dependencies=[Depends(_require_human_admin())])
 async def approve_pending_action(approval_id: str, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     expected_hash: str | None = None
@@ -2312,7 +2336,7 @@ async def approve_pending_action(approval_id: str, request: Request) -> dict[str
     )
 
 
-@router.post("/approvals/{approval_id}/reject")
+@router.post("/approvals/{approval_id}/reject", dependencies=[Depends(_require_human_admin())])
 async def reject_pending_action(approval_id: str, body: ApprovalRejectRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     return await sup.approval_queue.reject(approval_id, reason=body.reason, resolved_by="web_ui")
@@ -2324,7 +2348,7 @@ async def get_proactive_status(request: Request) -> dict[str, Any]:
     return sup.proactive_engine.get_status()
 
 
-@router.post("/proactive/scan")
+@router.post("/proactive/scan", dependencies=[Depends(_require_human_admin())])
 async def run_proactive_scan(request: Request, allow_llm: bool = True) -> dict[str, Any]:
     sup = request.app.state.supervisor
     return await sup.proactive_engine.scan_and_act(allow_llm_reasoning=allow_llm)
@@ -2336,13 +2360,13 @@ async def list_plans(request: Request, limit: int = 20) -> dict[str, Any]:
     return {"plans": await sup.planning_engine.list_plans(limit=max(1, min(limit, 50)))}
 
 
-@router.post("/plans/optimize-energy")
+@router.post("/plans/optimize-energy", dependencies=[Depends(_require_human_admin())])
 async def run_energy_plan(request: Request, execute: bool = True) -> dict[str, Any]:
     sup = request.app.state.supervisor
     return await sup.planning_engine.build_and_run_energy_optimization_plan(execute=execute)
 
 
-@router.post("/plans/{plan_id}/rollback")
+@router.post("/plans/{plan_id}/rollback", dependencies=[Depends(_require_human_admin())])
 async def rollback_plan_endpoint(plan_id: str, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     return await sup.planning_engine.rollback_plan(plan_id)
@@ -2392,14 +2416,14 @@ async def delete_learned_habit(mem_key: str, request: Request) -> dict[str, Any]
     return {"deleted": True, "mem_key": mem_key}
 
 
-@router.post("/sync")
+@router.post("/sync", dependencies=[Depends(_require_human_admin())])
 async def sync_states(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     ok = await sup.sync_ha_states()
     return {"synced": ok, "entity_count": sup.context_engine.entity_count}
 
 
-@router.post("/managers/{manager_name}/evaluate")
+@router.post("/managers/{manager_name}/evaluate", dependencies=[Depends(_require_human_admin())])
 async def evaluate_manager(manager_name: str, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     if manager_name not in sup.managers:
@@ -2410,7 +2434,7 @@ async def evaluate_manager(manager_name: str, request: Request) -> dict[str, Any
     return out
 
 
-@router.post("/security/verify-camera/{camera_key}")
+@router.post("/security/verify-camera/{camera_key}", dependencies=[Depends(_require_human_admin())])
 async def verify_camera(camera_key: str, request: Request, trigger_alert: bool = False) -> dict[str, Any]:
     """Capture snapshot from camera and verify via AI Vision (default dry-run trigger_alert=false)."""
     sup = request.app.state.supervisor
@@ -2429,7 +2453,7 @@ async def list_models(request: Request, provider: str | None = None) -> dict[str
     return {"provider": target, "models": models, "ai_status": sup.ai_brain.get_status()}
 
 
-@router.post("/model/retry-primary")
+@router.post("/model/retry-primary", dependencies=[Depends(_require_human_admin())])
 async def retry_primary_model(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     sup.ai_brain.reset_fallback()
@@ -2437,7 +2461,7 @@ async def retry_primary_model(request: Request) -> dict[str, Any]:
     return {"ai_healthy": healthy, "ai_status": sup.ai_brain.get_status()}
 
 
-@router.post("/model/switch")
+@router.post("/model/switch", dependencies=[Depends(_require_human_admin())])
 async def switch_model(body: ModelSwitchRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     prov = body.provider.lower().strip()
@@ -2471,7 +2495,7 @@ async def switch_model(body: ModelSwitchRequest, request: Request) -> dict[str, 
     return sup.ai_brain.get_status()
 
 
-@router.post("/model/config")
+@router.post("/model/config", dependencies=[Depends(_require_human_admin())])
 async def configure_provider(body: ProviderConfigRequest, request: Request) -> dict[str, Any]:
     """Update provider endpoint, API key (optional), text/vision model & fallback hot without restarting Add-on."""
     sup = request.app.state.supervisor
@@ -2525,13 +2549,13 @@ async def configure_provider(body: ProviderConfigRequest, request: Request) -> d
     return sup.ai_brain.get_status()
 
 
-@router.post("/model/test")
+@router.post("/model/test", dependencies=[Depends(_require_human_admin())])
 async def test_provider_connection(body: ProviderTestRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     return await sup.ai_brain.test_provider_connection(body.provider)
 
 
-@router.post("/ai/chat", dependencies=[Depends(_require_any_scope(SCOPE_PROCESS, SCOPE_SERVICE_CHAT_UI))])
+@router.post("/ai/chat", dependencies=[Depends(_require_human_process())])
 async def butler_chat(body: ButlerChatRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     from house_manager.engines.chat_assertion_bridge import use_caller_principal
@@ -2576,7 +2600,7 @@ async def get_ai_insights(request: Request) -> dict[str, Any]:
     )
 
 
-@router.post("/notify/zalo/toggle")
+@router.post("/notify/zalo/toggle", dependencies=[Depends(_require_human_admin())])
 async def toggle_zalo(body: ZaloToggleRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     if sup.notifier is None:
@@ -2589,7 +2613,7 @@ async def toggle_zalo(body: ZaloToggleRequest, request: Request) -> dict[str, An
     return {"zalo_enabled": sup.notifier.enabled}
 
 
-@router.post("/notify/zalo/test")
+@router.post("/notify/zalo/test", dependencies=[Depends(_require_human_admin())])
 async def test_zalo(body: ZaloTestRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     if sup.notifier is None:
@@ -2607,7 +2631,7 @@ async def get_voice_status(request: Request) -> dict[str, Any]:
     return sup.voice_engine.get_status()
 
 
-@router.post("/voice/config")
+@router.post("/voice/config", dependencies=[Depends(_require_human_admin())])
 async def update_voice_config(body: VoiceConfigRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2627,7 +2651,7 @@ async def update_voice_config(body: VoiceConfigRequest, request: Request) -> dic
     return st
 
 
-@router.post("/voice/preview")
+@router.post("/voice/preview", dependencies=[Depends(_require_human_admin())])
 async def preview_voice(body: VoicePreviewRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     spec = PREVIEW_SCENARIOS.get(body.scenario)
@@ -2667,7 +2691,7 @@ async def get_utilities_status(request: Request) -> dict[str, Any]:
     return sup.utilities.get_status()
 
 
-@router.post("/utilities/toggle")
+@router.post("/utilities/toggle", dependencies=[Depends(_require_human_admin())])
 async def toggle_utility(body: UtilityToggleRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     valid = set(ALL_UTILITY_KEYS)
@@ -2677,7 +2701,7 @@ async def toggle_utility(body: UtilityToggleRequest, request: Request) -> dict[s
     return sup.utilities.get_status()
 
 
-@router.post("/utilities/builtin/config")
+@router.post("/utilities/builtin/config", dependencies=[Depends(_require_human_admin())])
 async def update_builtin_utility_config(body: BuiltinUtilityConfigRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     if body.feature not in set(ALL_UTILITY_KEYS):
@@ -2707,7 +2731,7 @@ async def list_custom_utilities(request: Request) -> dict[str, Any]:
     return {"items": sup.utilities.list_custom_utilities()}
 
 
-@router.post("/utilities/custom")
+@router.post("/utilities/custom", dependencies=[Depends(_require_human_admin())])
 async def create_custom_utility(body: CustomUtilityRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2718,7 +2742,7 @@ async def create_custom_utility(body: CustomUtilityRequest, request: Request) ->
     return {"item": item, "status": sup.utilities.get_status()}
 
 
-@router.put("/utilities/custom/{uid}")
+@router.put("/utilities/custom/{uid}", dependencies=[Depends(_require_human_admin())])
 async def update_custom_utility(uid: str, body: CustomUtilityRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2729,7 +2753,7 @@ async def update_custom_utility(uid: str, body: CustomUtilityRequest, request: R
     return {"item": item, "status": sup.utilities.get_status()}
 
 
-@router.post("/utilities/custom/{uid}/toggle")
+@router.post("/utilities/custom/{uid}/toggle", dependencies=[Depends(_require_human_admin())])
 async def toggle_custom_utility(uid: str, body: CustomUtilityToggleRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2739,7 +2763,7 @@ async def toggle_custom_utility(uid: str, body: CustomUtilityToggleRequest, requ
     return {"item": item, "status": sup.utilities.get_status()}
 
 
-@router.post("/utilities/custom/{uid}/test")
+@router.post("/utilities/custom/{uid}/test", dependencies=[Depends(_require_human_admin())])
 async def test_custom_utility(uid: str, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2749,7 +2773,7 @@ async def test_custom_utility(uid: str, request: Request) -> dict[str, Any]:
     return {"result": result, "status": sup.utilities.get_status()}
 
 
-@router.delete("/utilities/custom/{uid}")
+@router.delete("/utilities/custom/{uid}", dependencies=[Depends(_require_human_admin())])
 async def delete_custom_utility(uid: str, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2760,7 +2784,7 @@ async def delete_custom_utility(uid: str, request: Request) -> dict[str, Any]:
     return {"deleted": uid, "status": sup.utilities.get_status()}
 
 
-@router.post("/utilities/room-guest")
+@router.post("/utilities/room-guest", dependencies=[Depends(_require_human_admin())])
 async def set_room_guest(body: RoomGuestRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2776,7 +2800,7 @@ async def list_camera_occupancy_zones(request: Request) -> dict[str, Any]:
     return {"zones": sup.utilities.get_camera_occupancy_status()}
 
 
-@router.post("/utilities/camera-occupancy/zone")
+@router.post("/utilities/camera-occupancy/zone", dependencies=[Depends(_require_human_admin())])
 async def upsert_camera_occupancy_zone(body: CameraOccupancyZoneRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2787,7 +2811,7 @@ async def upsert_camera_occupancy_zone(body: CameraOccupancyZoneRequest, request
     return {"zone": zone, "status": sup.utilities.get_status()}
 
 
-@router.delete("/utilities/camera-occupancy/zone/{zone_id}")
+@router.delete("/utilities/camera-occupancy/zone/{zone_id}", dependencies=[Depends(_require_human_admin())])
 async def delete_camera_occupancy_zone(zone_id: str, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2798,7 +2822,7 @@ async def delete_camera_occupancy_zone(zone_id: str, request: Request) -> dict[s
     return {"deleted": zone_id, "status": sup.utilities.get_status()}
 
 
-@router.post("/utilities/camera-occupancy/zone/{zone_id}/check")
+@router.post("/utilities/camera-occupancy/zone/{zone_id}/check", dependencies=[Depends(_require_human_admin())])
 async def check_camera_occupancy_zone(zone_id: str, body: CameraOccupancyCheckRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2810,7 +2834,7 @@ async def check_camera_occupancy_zone(zone_id: str, body: CameraOccupancyCheckRe
     return {"result": res, "status": sup.utilities.get_status()}
 
 
-@router.post("/utilities/maintenance/mark")
+@router.post("/utilities/maintenance/mark", dependencies=[Depends(_require_human_admin())])
 async def mark_maintenance_done(body: MaintenanceMarkRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     try:
@@ -2819,7 +2843,7 @@ async def mark_maintenance_done(body: MaintenanceMarkRequest, request: Request) 
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/utilities/solar-summary/send")
+@router.post("/utilities/solar-summary/send", dependencies=[Depends(_require_human_admin())])
 async def trigger_solar_summary(body: BriefingTriggerRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     if body.send_zalo:
@@ -2827,7 +2851,7 @@ async def trigger_solar_summary(body: BriefingTriggerRequest, request: Request) 
     return {"sent": False, "message": sup.utilities.build_solar_summary_text()}
 
 
-@router.post("/utilities/briefing/send")
+@router.post("/utilities/briefing/send", dependencies=[Depends(_require_human_admin())])
 async def trigger_daily_briefing(body: BriefingTriggerRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     if body.send_zalo:
@@ -2835,7 +2859,7 @@ async def trigger_daily_briefing(body: BriefingTriggerRequest, request: Request)
     return {"sent": False, "message": sup.utilities.build_daily_briefing_text()}
 
 
-@router.post("/utilities/weather-briefing/send")
+@router.post("/utilities/weather-briefing/send", dependencies=[Depends(_require_human_admin())])
 async def trigger_weather_briefing(body: WeatherBriefingTriggerRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     return await sup.utilities.send_weather_briefing(
@@ -2845,7 +2869,7 @@ async def trigger_weather_briefing(body: WeatherBriefingTriggerRequest, request:
     )
 
 
-@router.post("/utilities/tts/test")
+@router.post("/utilities/tts/test", dependencies=[Depends(_require_human_admin())])
 async def test_google_home_tts(body: TTSTestRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     msg = body.message
@@ -3000,7 +3024,7 @@ async def get_entity_filter_overview(
     )
 
 
-@router.post("/entities/filter")
+@router.post("/entities/filter", dependencies=[Depends(_require_human_admin())])
 async def update_entity_filter(body: EntityFilterUpdateRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     cur = sup.context_engine.entity_filter.config
@@ -3010,7 +3034,7 @@ async def update_entity_filter(body: EntityFilterUpdateRequest, request: Request
     return sup.context_engine.get_entity_filter_overview(limit=150)
 
 
-@router.post("/entities/filter/bulk")
+@router.post("/entities/filter/bulk", dependencies=[Depends(_require_human_admin())])
 async def bulk_update_entity_filter(body: EntityFilterBulkRequest, request: Request) -> dict[str, Any]:
     from house_manager.engines.entity_filter import DEFAULT_ENTITY_FILTER_CONFIG
 
@@ -3090,18 +3114,20 @@ async def bulk_update_entity_filter(body: EntityFilterBulkRequest, request: Requ
     return sup.context_engine.get_entity_filter_overview(limit=150)
 
 
-@router.get("/setup/config")
+@router.get("/setup/config", dependencies=[Depends(_require_human_admin())])
 async def setup_get_config(request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
-    return {
-        "house_profile": sup.config.house_profile,
-        "settings": sup.config.settings,
-        "policies": sup.config.policies,
-        "custom_utilities": sup.utilities.list_custom_utilities(),
-    }
+    return redact_sensitive_payload(
+        {
+            "house_profile": sup.config.house_profile,
+            "settings": sup.config.settings,
+            "policies": sup.config.policies,
+            "custom_utilities": sup.utilities.list_custom_utilities(),
+        }
+    )
 
 
-@router.post("/setup/config")
+@router.post("/setup/config", dependencies=[Depends(_require_human_admin())])
 async def setup_save_config(body: HouseSetupSaveRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
     cfg_dir = sup.config.config_dir
@@ -3145,7 +3171,7 @@ async def setup_save_config(body: HouseSetupSaveRequest, request: Request) -> di
     }
 
 
-@router.post("/setup/auto-generate")
+@router.post("/setup/auto-generate", dependencies=[Depends(_require_human_admin())])
 async def setup_auto_generate(request: Request) -> dict[str, Any]:
     """Auto-build a working starter house_profile & settings from live HA entities for any new home."""
     sup = request.app.state.supervisor

@@ -201,7 +201,24 @@ async def test_weather_briefing_wind_storm_aqi_plant_advice_and_auto_detect(tmp_
         assert len(zalo_calls) == 1 and "AQI 165" in zalo_calls[0]["message"]
 
         # API POST /utilities/weather-briefing/send + /setup/discover finds AQI/PM2.5/UV sensors
+        from house_manager.api.cognitive_routes import AuthPrincipal, ROLE_SCOPES
+
         app = FastAPI()
+
+        @app.middleware("http")
+        async def _test_owner_mw(request, call_next):
+            request.state.auth_principal = AuthPrincipal(
+                principal_id="test_owner",
+                role="owner",
+                scopes=ROLE_SCOPES["owner"],
+                auth_method="test",
+                principal_kind="human",
+                human_verified=True,
+                human_id="test_owner",
+                human_role="owner",
+            )
+            return await call_next(request)
+
         app.include_router(router)
         app.state.supervisor = sup
         with TestClient(app) as client:

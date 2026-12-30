@@ -176,7 +176,24 @@ async def test_multi_home_setup_discover_autogenerate_import_and_toggle_persiste
     notifier.attach_context(ctx)
     sup = Supervisor(cfg, _DummyHA(), _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem, notifier=notifier)  # type: ignore[arg-type]
 
+    from house_manager.api.cognitive_routes import AuthPrincipal, ROLE_SCOPES
+
     app = FastAPI()
+
+    @app.middleware("http")
+    async def _test_owner_mw(request, call_next):
+        request.state.auth_principal = AuthPrincipal(
+            principal_id="test_owner",
+            role="owner",
+            scopes=ROLE_SCOPES["owner"],
+            auth_method="test",
+            principal_kind="human",
+            human_verified=True,
+            human_id="test_owner",
+            human_role="owner",
+        )
+        return await call_next(request)
+
     app.include_router(router)
     app.state.supervisor = sup
 
@@ -326,8 +343,25 @@ async def test_v202_runtime_override_persistence_hot_reload_and_auto_discover_ba
     mem = MemoryEngine(tmp_path / "v202.db")
     await mem.initialize()
     try:
+        from house_manager.api.cognitive_routes import AuthPrincipal, ROLE_SCOPES
+
         sup1 = _make_sup(mem)
         app = FastAPI()
+
+        @app.middleware("http")
+        async def _test_owner_mw(request, call_next):
+            request.state.auth_principal = AuthPrincipal(
+                principal_id="test_owner",
+                role="owner",
+                scopes=ROLE_SCOPES["owner"],
+                auth_method="test",
+                principal_kind="human",
+                human_verified=True,
+                human_id="test_owner",
+                human_role="owner",
+            )
+            return await call_next(request)
+
         app.include_router(router)
         app.state.supervisor = sup1
 
@@ -1040,7 +1074,24 @@ async def test_v210_butler_voice_ai_generation_fact_guard_tts_clean_and_api(tmp_
         sup = Supervisor(cfg, _DummyHA(), _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem, notifier=notifier)  # type: ignore[arg-type]
         sup.voice_engine._ai_brain = _FakeBrain(["Dạ nắng sớm dịu quá, em vừa mở Rèm phòng Nguyễn cho phòng sáng sủa rồi ạ!"])
 
+        from house_manager.api.cognitive_routes import AuthPrincipal, ROLE_SCOPES
+
         app = FastAPI()
+
+        @app.middleware("http")
+        async def _test_owner_mw(request, call_next):
+            request.state.auth_principal = AuthPrincipal(
+                principal_id="test_owner",
+                role="owner",
+                scopes=ROLE_SCOPES["owner"],
+                auth_method="test",
+                principal_kind="human",
+                human_verified=True,
+                human_id="test_owner",
+                human_role="owner",
+            )
+            return await call_next(request)
+
         app.include_router(router)
         app.state.supervisor = sup
 
@@ -1598,7 +1649,24 @@ async def test_v230_ai_proxy_router_provider_and_reject_openai(tmp_path: Path, m
     mem = MemoryEngine(tmp_path / "proxy_api.db")
     await mem.initialize()
     sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw, mem)  # type: ignore[arg-type]
+    from house_manager.api.cognitive_routes import AuthPrincipal, ROLE_SCOPES
+
     app = FastAPI()
+
+    @app.middleware("http")
+    async def _test_owner_mw(request, call_next):
+        request.state.auth_principal = AuthPrincipal(
+            principal_id="test_owner",
+            role="owner",
+            scopes=ROLE_SCOPES["owner"],
+            auth_method="test",
+            principal_kind="human",
+            human_verified=True,
+            human_id="test_owner",
+            human_role="owner",
+        )
+        return await call_next(request)
+
     app.state.supervisor = sup
     app.include_router(router)
     client = TestClient(app)
@@ -1678,7 +1746,24 @@ async def test_v230_custom_utilities_crud_execution_persistence_and_builtin_filt
     sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, AIBrain(), gw, mem, notifier=notifier)  # type: ignore[arg-type]
     sup.set_mode("full_auto")
 
+    from house_manager.api.cognitive_routes import AuthPrincipal, ROLE_SCOPES
+
     app = FastAPI()
+
+    @app.middleware("http")
+    async def _test_owner_mw(request, call_next):
+        request.state.auth_principal = AuthPrincipal(
+            principal_id="test_owner",
+            role="owner",
+            scopes=ROLE_SCOPES["owner"],
+            auth_method="test",
+            principal_kind="human",
+            human_verified=True,
+            human_id="test_owner",
+            human_role="owner",
+        )
+        return await call_next(request)
+
     app.state.supervisor = sup
     app.include_router(router)
     client = TestClient(app)
@@ -1856,7 +1941,24 @@ async def test_v240_butler_chat_learned_preferences_and_live_provider_config(tmp
     sup = Supervisor(cfg, ha, _DummyWS(), EventEngine(), ctx, brain, gw, mem)  # type: ignore[arg-type]
     sup.set_mode("full_auto")
 
+    from house_manager.api.cognitive_routes import AuthPrincipal, ROLE_SCOPES
+
     app = FastAPI()
+
+    @app.middleware("http")
+    async def _test_owner_mw(request, call_next):
+        request.state.auth_principal = AuthPrincipal(
+            principal_id="test_owner",
+            role="owner",
+            scopes=ROLE_SCOPES["owner"],
+            auth_method="test",
+            principal_kind="human",
+            human_verified=True,
+            human_id="test_owner",
+            human_role="owner",
+        )
+        return await call_next(request)
+
     app.state.supervisor = sup
     app.include_router(router)
     client = TestClient(app)
@@ -2874,20 +2976,28 @@ async def test_v262_security_hotfix_invariants_auth_killswitch_pacing_and_locks(
         app.state.supervisor = sup
         try:
             # Verify POST /safety/kill-switch via REAL FastAPI api_auth_middleware:
-            # LAN without token -> 403; HA Ingress (172.30.32.2) -> 200 & activates Kill Switch!
+            # LAN without token -> 401/403; Ingress without owner -> 403; verified owner -> 200!
+            monkeypatch.setenv("API_SECRET_TOKEN", "v262-owner-tok")
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app, client=("192.168.1.50", 50000)),
                 base_url="http://testserver",
             ) as lan_client:
                 r_ks_denied = await lan_client.post("/safety/kill-switch", json={"enabled": True, "reason": "LAN hack"})
-                assert r_ks_denied.status_code == 403
+                assert r_ks_denied.status_code in (401, 403)
                 assert sup.kill_switch_active is False
 
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app, client=("172.30.32.2", 50000)),
                 base_url="http://testserver",
             ) as ingress_client:
-                r_ks_on = await ingress_client.post("/safety/kill-switch", json={"enabled": True, "reason": "Kiểm tra khẩn"})
+                assert (
+                    await ingress_client.post("/safety/kill-switch", json={"enabled": True, "reason": "No owner"})
+                ).status_code == 403
+                r_ks_on = await ingress_client.post(
+                    "/safety/kill-switch",
+                    json={"enabled": True, "reason": "Kiểm tra khẩn"},
+                    headers={"Authorization": "Bearer v262-owner-tok"},
+                )
                 assert r_ks_on.status_code == 200 and r_ks_on.json()["enabled"] is True
                 r_ks_get = await ingress_client.get("/safety/kill-switch")
                 assert r_ks_get.status_code == 200 and r_ks_get.json()["enabled"] is True
