@@ -19,6 +19,8 @@ and single `_write_lock` with strict V3.1.2 guarantees:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import datetime
 import json
 import logging
@@ -1238,8 +1240,7 @@ class CognitiveStorageMixin:
                 ),
             )
             updated = (cur.rowcount or 0) == 1
-            if updated:
-                await self._conn.commit()
+            await self._conn.commit()
             return updated
 
     async def get_execution_attempt(self, attempt_id: str) -> dict[str, Any] | None:
@@ -2171,7 +2172,8 @@ class CognitiveStorageMixin:
                     )
 
             # 3. Emergency disk cap (>100 MB) — early pruning logged explicitly into storage_retention_events
-            db_size = self._db_path.stat().st_size if self._db_path.exists() else 0
+            db_p = Path(self._db_path)
+            db_size = db_p.stat().st_size if db_p.exists() else 0
             if emergency_db_cap_bytes > 0 and db_size > emergency_db_cap_bytes:
                 emergency_triggered = True
                 frac = max(0.05, min(0.5, float(emergency_prune_fraction)))

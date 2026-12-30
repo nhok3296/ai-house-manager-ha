@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.2.3 — Fix lỗi `connection_already_has_foreign_transaction` ở Vòng đời Trí nhớ
+- **SQLite Transaction (`memory_engine.py`, `cognitive_storage.py`)**:
+  - Sửa lỗi `prune_old_records()` và `finalize_execution_attempt()` chỉ gọi `commit()` khi `deleted > 0` / `updated`, khiến SQLite giữ transaction ngầm (`in_transaction = True`) và làm `MemoryLifecycleManager.tick()` báo `connection_already_has_foreign_transaction` ở bước `rollup` và `seal_scan`.
+  - Chuẩn hóa `Path(self._db_path)` trong `enforce_cognitive_retention()` để tránh lỗi `AttributeError` khi `_db_path` là `str`.
+
 ## 4.2.2 — Fix Race Condition Nút Bật Trí Nhớ & Ingress Admin Auth
 - **UI (`index.html`)**: Đồng bộ hiển thị `#btn-ml-toggle` ngay trong `_mgApplyCapabilitiesUI()` để tránh race condition khi `loadMemoryLifecycleStatus()` chạy xong trước `loadGovernanceCapabilities()`.
 - **Auth (`cognitive_routes.py`)**: Nhận quyền `owner` cho HA Supervisor Ingress (`172.30.32.2` + `X-Ingress-Path`) bất kể `/data/config/settings.yaml` cũ có `trust_ingress_user_header` hay không và có kèm `X-Remote-User-Id` hay không.

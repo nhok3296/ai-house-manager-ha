@@ -1300,8 +1300,7 @@ class MemoryEngine(CognitiveStorageMixin):
             # Clean old rollback snapshots (> 24h)
             cur_rb = await self._conn.execute("DELETE FROM rollback_snapshots WHERE ts < ?", (now - 86400.0,))
             deleted += max(0, cur_rb.rowcount or 0)
-            if deleted > 0:
-                await self._conn.commit()
+            await self._conn.commit()
         cog_ret = await self.enforce_cognitive_retention()
         deleted += sum(int(v) for v in (cog_ret.get("deleted") or {}).values())
         return deleted

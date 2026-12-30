@@ -251,3 +251,26 @@ async def test_26a_ingress_admin_bootstrap_and_lifecycle_toggle(
         await sup.stop()
         await ha.close()
         await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_26a_prune_old_records_does_not_leak_in_transaction_into_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time as _time
+
+    sup, mem, ha = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        deleted = await mem.prune_old_records()
+        assert deleted == 0
+        assert mem._conn is not None
+        assert mem._conn.in_transaction is False
+
+        sup.memory_lifecycle.enabled = True
+        report = await sup.memory_lifecycle.tick(now_ts=_time.time() + 120.0)
+        assert report["status"] == "ok"
+        assert report["errors"] == []
+    finally:
+        await sup.stop()
+        await ha.close()
+        await mem.close()
