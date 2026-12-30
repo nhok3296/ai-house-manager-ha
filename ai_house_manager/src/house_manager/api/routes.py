@@ -1245,6 +1245,54 @@ async def resume_memory_lifecycle_api(
     return redact_sensitive_payload(res)
 
 
+class LifecycleToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    persist: bool = True
+
+
+@router.post("/memory/lifecycle/toggle")
+async def toggle_memory_lifecycle_api(
+    body: LifecycleToggleRequest,
+    request: Request,
+    principal: AuthPrincipal = Depends(_require_human_admin()),
+) -> dict[str, Any]:
+    """Human-Admin-only toggle for MemoryLifecycleManager.enabled (persisted to settings.yaml)."""
+    sup = request.app.state.supervisor
+    ml = getattr(sup, "memory_lifecycle", None)
+    if ml is None:
+        raise HTTPException(status_code=503, detail="MemoryLifecycleManager chưa sẵn sàng.")
+
+    new_enabled = bool(body.enabled)
+    ml.enabled = new_enabled
+
+    cfg = getattr(sup, "config", None)
+    settings = getattr(cfg, "settings", None) if cfg is not None else None
+    if isinstance(settings, dict):
+        ml_cfg = settings.get("memory_lifecycle")
+        if not isinstance(ml_cfg, dict):
+            ml_cfg = {}
+            settings["memory_lifecycle"] = ml_cfg
+        ml_cfg["enabled"] = new_enabled
+
+    if body.persist:
+        _update_settings_yaml(sup, "memory_lifecycle", "enabled", new_enabled)
+
+    if new_enabled and hasattr(sup, "_trigger_memory_lifecycle_task"):
+        sup._trigger_memory_lifecycle_task()
+
+    preflight = sup.get_memory_lifecycle_preflight() if hasattr(sup, "get_memory_lifecycle_preflight") else {}
+    return redact_sensitive_payload(
+        {
+            "ok": True,
+            "enabled": new_enabled,
+            "updated_by": principal.human_id,
+            "preflight": preflight,
+        }
+    )
+
+
 
 @router.get("/memory/lifecycle/runs", dependencies=[Depends(_require_scope(SCOPE_READ))])
 async def list_memory_lifecycle_runs(
@@ -1823,7 +1871,8 @@ class OwnerVerifyRequest(BaseModel):
     persist: bool = False
 
 
-def _persist_owner_ids_to_settings(sup: Any, owner_ids: list[str]) -> None:
+def _update_settings_yaml(sup: Any, section: str, key: str, value: Any) -> None:
+    """Atomically update a single section/key in settings.yaml when config_dir is present."""
     cfg_dir = getattr(getattr(sup, "config", None), "config_dir", None)
     if cfg_dir is None:
         return
@@ -1833,14 +1882,18 @@ def _persist_owner_ids_to_settings(sup: Any, owner_ids: list[str]) -> None:
     data = yaml.safe_load(settings_path.read_text(encoding="utf-8")) or {}
     if not isinstance(data, dict):
         data = {}
-    prov = data.get("provenance")
-    if not isinstance(prov, dict):
-        prov = {}
-    prov["owner_ha_user_ids"] = list(owner_ids)
-    data["provenance"] = prov
+    sec = data.get(section)
+    if not isinstance(sec, dict):
+        sec = {}
+    sec[key] = value
+    data[section] = sec
     tmp_path = settings_path.with_suffix(".yaml.tmp")
     tmp_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
     tmp_path.replace(settings_path)
+
+
+def _persist_owner_ids_to_settings(sup: Any, owner_ids: list[str]) -> None:
+    _update_settings_yaml(sup, "provenance", "owner_ha_user_ids", list(owner_ids))
 
 
 @router.get("/memory/owner-verification/candidates", dependencies=[Depends(_require_scope(SCOPE_READ))])

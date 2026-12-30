@@ -1729,6 +1729,7 @@
                 </span>
                 <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                   <span class="badge badge-muted" id="ml-enabled-badge">Đang tải...</span>
+                  <button class="btn btn-sm btn-primary" id="btn-ml-toggle" type="button" style="display:none;">Bật trí nhớ</button>
                   <button class="btn btn-sm" id="btn-ml-refresh" type="button">Làm mới</button>
                 </div>
               </div>
@@ -5662,6 +5663,13 @@
           enBadge.className = 'badge ' + (rt.enabled ? 'badge-ok' : 'badge-muted');
           enBadge.textContent = rt.enabled ? 'Đang bật (Enabled)' : 'Đang tắt (Disabled)';
         }
+        const toggleBtn = $('btn-ml-toggle');
+        if (toggleBtn) {
+          toggleBtn.style.display = MG_STATE.canWrite ? 'inline-flex' : 'none';
+          toggleBtn.dataset.enabled = rt.enabled ? '1' : '0';
+          toggleBtn.textContent = rt.enabled ? 'Tắt trí nhớ' : 'Bật trí nhớ';
+          toggleBtn.className = 'btn btn-sm ' + (rt.enabled ? 'btn-danger' : 'btn-primary');
+        }
 
         const [tickText, tickCls] = _mlTickLabel(rt.last_tick_status);
         const errsHtml = (rt.last_tick_errors || []).length
@@ -5787,6 +5795,24 @@
     }
 
     $('btn-ml-refresh')?.addEventListener('click', () => refreshMemoryLifecycle(true));
+    $('btn-ml-toggle')?.addEventListener('click', async () => {
+      const btn = $('btn-ml-toggle');
+      if (!btn || !MG_STATE.canWrite) return;
+      const curEnabled = btn.dataset.enabled === '1';
+      btn.disabled = true;
+      try {
+        await api('/memory/lifecycle/toggle', {
+          method: 'POST',
+          body: JSON.stringify({ enabled: !curEnabled, persist: true }),
+        });
+        showToast(!curEnabled ? 'Đã bật vòng đời trí nhớ.' : 'Đã tắt vòng đời trí nhớ.', 'ok');
+        await Promise.all([loadMemoryLifecycleStatus(), loadOwnerCandidates(), loadAIInsights()]);
+      } catch (err) {
+        _mgHandlePostError(err, 'Bật/tắt vòng đời trí nhớ');
+      } finally {
+        btn.disabled = false;
+      }
+    });
     $('ml-runs-filter')?.addEventListener('change', (e) => {
       ML_STATE.runsFilter = e.target.value || '';
       ML_STATE.runsOffset = 0;

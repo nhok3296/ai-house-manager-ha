@@ -189,3 +189,56 @@ async def test_26a_preflight_status_api_warnings_and_no_id_leak(
         await sup.stop()
         await ha.close()
         await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_26a_ingress_admin_bootstrap_and_lifecycle_toggle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sup, mem, ha = await _make_supervisor(tmp_path, monkeypatch)
+    cfg_dir = Path(sup.config.config_dir)
+    if not (cfg_dir / "settings.yaml").exists():
+        (cfg_dir / "settings.yaml").write_text(
+            (ADDON_ROOT / "config" / "settings.yaml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    sup.config.settings["provenance"] = {"trust_ingress_user_header": True, "owner_ha_user_ids": []}
+    monkeypatch.setenv("API_SECRET_TOKEN", "owner-tok")
+    app = create_app()
+    app.state.supervisor = sup
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("172.30.32.2", 50000)),
+            base_url="http://testserver",
+        ) as client:
+            # 1. Service principal without user header -> read_only & 403 on toggle
+            r_svc = await client.get("/memory/governance/capabilities")
+            assert r_svc.status_code == 200
+            assert r_svc.json()["can_write"] is False
+            r_togg_403 = await client.post("/memory/lifecycle/toggle", json={"enabled": True})
+            assert r_togg_403.status_code == 403
+
+            # 2. Ingress HA Admin (X-Remote-User-Id) when owner_ha_user_ids is empty -> bootstrap owner
+            admin_hdr = {"X-Remote-User-Id": "ha_admin_bootstrap_1"}
+            r_cap = await client.get("/memory/governance/capabilities", headers=admin_hdr)
+            assert r_cap.status_code == 200
+            assert r_cap.json()["can_write"] is True
+            assert r_cap.json()["mode"] == "human_admin"
+
+            # 3. Toggle memory_lifecycle enabled=True and persist to settings.yaml
+            r_on = await client.post("/memory/lifecycle/toggle", json={"enabled": True, "persist": True}, headers=admin_hdr)
+            assert r_on.status_code == 200
+            assert r_on.json()["enabled"] is True
+            assert sup.memory_lifecycle.enabled is True
+            saved_yaml = yaml.safe_load((cfg_dir / "settings.yaml").read_text(encoding="utf-8"))
+            assert saved_yaml["memory_lifecycle"]["enabled"] is True
+
+            # 4. Once owner_ha_user_ids is populated, another random user is read_only
+            sup.config.settings["provenance"]["owner_ha_user_ids"] = ["ha_admin_bootstrap_1"]
+            r_other = await client.get("/memory/governance/capabilities", headers={"X-Remote-User-Id": "other_user_2"})
+            assert r_other.status_code == 200
+            assert r_other.json()["can_write"] is False
+    finally:
+        await sup.stop()
+        await ha.close()
+        await mem.close()

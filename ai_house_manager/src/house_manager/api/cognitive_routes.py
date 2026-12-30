@@ -154,7 +154,11 @@ def resolve_request_auth(
         if isinstance(raw_roles_map, Mapping)
         else {}
     )
-    ha_user_id = (request.headers.get("x-hass-user-id") or "").strip()
+    ha_user_id = (
+        request.headers.get("x-hass-user-id")
+        or request.headers.get("x-remote-user-id")
+        or ""
+    ).strip()
 
     peer_ip = (request.client.host if request.client else "").strip()
     primary_token = (configured_token or "").strip()
@@ -263,6 +267,10 @@ def resolve_request_auth(
                 h_role = "owner"
             elif ha_user_id in human_roles_map:
                 h_role = human_roles_map[ha_user_id]
+            elif not owner_ha_user_ids:
+                # Bootstrap: add-on uses panel_admin: true in HA Ingress, so an HA Admin
+                # accessing via Ingress before any owner is registered is treated as owner.
+                h_role = "owner"
             else:
                 h_role = "reader"
             human_scopes = ROLE_SCOPES.get(h_role, ROLE_SCOPES["reader"])
