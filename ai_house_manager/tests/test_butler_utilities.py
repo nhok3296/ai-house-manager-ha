@@ -634,7 +634,7 @@ async def test_battery_alerts_full_low_critical_evening_and_persistence(tmp_path
 @pytest.mark.asyncio
 async def test_migrated_ha_routines_curtain_morning_ac_weather_holiday_medicine_robot_pump(tmp_path: Path) -> None:
     states = _base_states() + [
-        {"entity_id": "cover.master_curtain", "state": "closed", "attributes": {}},
+        {"entity_id": "cover.master_curtain", "state": "closed", "attributes": {"device_class": "curtain"}},
         {"entity_id": "media_player.master_projector", "state": "off", "attributes": {}},
         {"entity_id": "media_player.living_speaker", "state": "idle", "attributes": {}},
         {"entity_id": "climate.master_ac", "state": "cool", "attributes": {"temperature": 26}},

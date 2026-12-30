@@ -362,7 +362,7 @@ async def test_all_9_production_flows_route_through_single_autonomy_gate(
         "light.living_ceiling": {"entity_id": "light.living_ceiling", "state": "on", "attributes": {}},
         "light.garage_light": {"entity_id": "light.garage_light", "state": "on", "attributes": {}},
         "climate.master_ac": {"entity_id": "climate.master_ac", "state": "cool", "attributes": {"temperature": 26.0, "current_temperature": 26.5}},
-        "cover.rem_pk": {"entity_id": "cover.rem_pk", "state": "closed", "attributes": {"current_position": 0}},
+        "cover.rem_pk": {"entity_id": "cover.rem_pk", "state": "closed", "attributes": {"current_position": 0, "device_class": "curtain"}},
         "vacuum.home_robot": {"entity_id": "vacuum.home_robot", "state": "docked", "attributes": {}},
         "binary_sensor.master_wc_presence": {"entity_id": "binary_sensor.master_wc_presence", "state": "off", "attributes": {}},
         "camera.truoc_cong": {"entity_id": "camera.truoc_cong", "state": "idle", "attributes": {}},

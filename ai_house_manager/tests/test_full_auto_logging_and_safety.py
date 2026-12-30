@@ -33,10 +33,11 @@ class _MockFullAutoHA:
         return self.states.get(entity_id)
 
 
-def test_production_settings_full_auto_with_safe_defaults() -> None:
+def test_production_settings_readonly_with_safe_defaults() -> None:
+    """Việc 3: chế độ mặc định an toàn là readonly (bản cài sẵn giữ nguyên chế độ cũ)."""
     cfg_dir = Path(__file__).resolve().parents[1] / "config"
     cfg = AppConfig(base_dir=cfg_dir.parent)
-    assert cfg.settings["app"]["default_mode"] == "full_auto"
+    assert cfg.settings["app"]["default_mode"] == "readonly"
     assert cfg.settings["memory_lifecycle"]["enabled"] is False
     assert cfg.settings["provenance"]["owner_ha_user_ids"] == []
     forbidden = set(cfg.policies["safety_invariants"]["forbidden_domains"])

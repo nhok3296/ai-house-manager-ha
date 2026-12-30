@@ -362,7 +362,7 @@ async def test_cover_and_climate_unverified_never_marked_verified_and_health_fil
         sup.action_gateway._ha = _MockUnverifiedHA()
         sup.context_engine.load_all_states(
             [
-                {"entity_id": "cover.rem_nguyen", "state": "closed", "attributes": {}},
+                {"entity_id": "cover.rem_nguyen", "state": "closed", "attributes": {"device_class": "curtain"}},
                 {"entity_id": "climate.daikin_ac_bep", "state": "cool", "attributes": {}},
                 {"entity_id": "sensor.ignored_noise", "state": "1", "attributes": {}},
             ]
@@ -376,7 +376,7 @@ async def test_cover_and_climate_unverified_never_marked_verified_and_health_fil
         sup.context_engine.update_house_profile({"energy": {"enabled": True, "battery_soc": "sensor.soc", "pv_power": "sensor.pv"}})
         sup.context_engine.load_all_states(
             [
-                {"entity_id": "cover.rem_nguyen", "state": "closed", "attributes": {}},
+                {"entity_id": "cover.rem_nguyen", "state": "closed", "attributes": {"device_class": "curtain"}},
                 {"entity_id": "climate.daikin_ac_bep", "state": "cool", "attributes": {}},
                 {"entity_id": "sensor.soc", "state": "80", "attributes": {"unit_of_measurement": "%"}},
                 {"entity_id": "sensor.pv", "state": "1000", "attributes": {"unit_of_measurement": "W"}},

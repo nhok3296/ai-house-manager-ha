@@ -372,7 +372,31 @@ class PolicyEngine:
                     return "COMFORT_CONDITIONAL"
             return "SENSITIVE_CONFIRM"
 
-        if domain in ("cover", "vacuum") or (domain == "climate" and service == "set_hvac_mode"):
+        if domain == "cover":
+            approved_curtains = {
+                str(x).strip()
+                for x in ((self._policies.get("approved_entities") or {}).get("curtains") or [])
+                if str(x).strip()
+            }
+            if entity_id in approved_curtains:
+                return "COMFORT_CONDITIONAL"
+            safe_curtain_classes = {"curtain", "blind", "shade", "awning"}
+            if context_snapshot:
+                cdc = context_snapshot.get("cover_device_classes") or {}
+                if isinstance(cdc, dict) and entity_id in cdc:
+                    dc = str(cdc.get(entity_id) or "").strip().lower()
+                    if dc in safe_curtain_classes:
+                        return "COMFORT_CONDITIONAL"
+                covers_list = (context_snapshot.get("devices") or {}).get("covers") or []
+                for cov in covers_list:
+                    if isinstance(cov, dict) and cov.get("entity_id") == entity_id:
+                        dc = str(cov.get("device_class") or "").strip().lower()
+                        if dc in safe_curtain_classes:
+                            return "COMFORT_CONDITIONAL"
+                        break
+            return "SENSITIVE_CONFIRM"
+
+        if domain == "vacuum" or (domain == "climate" and service == "set_hvac_mode"):
             return "COMFORT_CONDITIONAL"
         if domain == "light" and service == "turn_on" and (action.manager or "").strip().lower() == "security_vision_deterrent":
             return "COMFORT_CONDITIONAL"

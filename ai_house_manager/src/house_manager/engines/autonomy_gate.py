@@ -438,6 +438,17 @@ class SingleAutonomyGate:
         self._origin_counts[eff_origin] = self._origin_counts.get(eff_origin, 0) + 1
 
         hs = self._live_home_state(home_state, context_overrides=context_overrides)
+        ctx_eng = getattr(self._gateway, "_context", None) or getattr(self._gateway, "_ctx", None)
+        if ctx_eng is not None and any((a.domain or "").strip().lower() == "cover" for a in actions):
+            cdc = hs.setdefault("cover_device_classes", {})
+            if isinstance(cdc, dict):
+                for a in actions:
+                    if (a.domain or "").strip().lower() == "cover" and a.entity_id:
+                        st_obj = ctx_eng.get_state(a.entity_id)
+                        if isinstance(st_obj, dict):
+                            dc = (st_obj.get("attributes") or {}).get("device_class")
+                            if dc is not None:
+                                cdc[a.entity_id] = str(dc).strip().lower()
         sit_ctx = self._live_situational_context(hs)
         cm = getattr(self._sup, "context_model", None) if self._sup is not None else None
         policy = self._gateway._policy

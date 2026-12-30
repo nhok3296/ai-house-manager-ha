@@ -442,8 +442,8 @@ async def test_v202_camera_labels_daytime_skip_cover_verify_and_away_batching(tm
             self.capture_calls = 0
             self.service_calls: list[tuple[str, str, dict[str, Any]]] = []
             self.states: dict[str, dict[str, Any]] = {
-                "cover.curtain_1": {"entity_id": "cover.curtain_1", "state": "closed", "attributes": {}},
-                "cover.curtain_2": {"entity_id": "cover.curtain_2", "state": "closed", "attributes": {}},
+                "cover.curtain_1": {"entity_id": "cover.curtain_1", "state": "closed", "attributes": {"device_class": "curtain"}},
+                "cover.curtain_2": {"entity_id": "cover.curtain_2", "state": "closed", "attributes": {"device_class": "curtain"}},
             }
             for i in range(1, 8):
                 self.states[f"light.room_{i}"] = {"entity_id": f"light.room_{i}", "state": "on", "attributes": {}}
@@ -772,7 +772,7 @@ async def test_v204_cover_position_verify_and_vision_only_security_no_text_repea
 
     cov_ha = _CoverPosHA()
     cov_ctx = ContextEngine()
-    cov_ctx.load_all_states([{"entity_id": "cover.rem_nguyen", "state": "closed", "attributes": {"current_position": 0}}])
+    cov_ctx.load_all_states([{"entity_id": "cover.rem_nguyen", "state": "closed", "attributes": {"current_position": 0, "device_class": "curtain"}}])
     from tests.helpers_gate import bind_test_gate, gate_execute
 
     cov_gw = ActionGateway(cov_ha, PolicyEngine(policies), cov_ctx, verify_timeout_sec=0.3, verify_poll_interval_sec=0.02, verify_cover_timeout_sec=0.5)  # type: ignore[arg-type]

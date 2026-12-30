@@ -565,7 +565,7 @@ async def test_checks_10_11_12_13_security_electrical_automation_and_action_gate
         "person.nguyen": {"entity_id": "person.nguyen", "state": "home", "attributes": {}},
         "light.pk": {"entity_id": "light.pk", "state": "on", "attributes": {"friendly_name": "Đèn phòng khách"}},
         "light.den_cong": {"entity_id": "light.den_cong", "state": "off", "attributes": {"friendly_name": "Đèn cổng"}},
-        "cover.rem_pk": {"entity_id": "cover.rem_pk", "state": "closed", "attributes": {"friendly_name": "Rèm phòng khách"}},
+        "cover.rem_pk": {"entity_id": "cover.rem_pk", "state": "closed", "attributes": {"friendly_name": "Rèm phòng khách", "device_class": "curtain"}},
         "binary_sensor.tu_lanh_door": {"entity_id": "binary_sensor.tu_lanh_door", "state": "on", "attributes": {"device_class": "door"}},
         "lock.main_door": {"entity_id": "lock.main_door", "state": "locked", "attributes": {}},
         "sensor.inverter_fault_code": {"entity_id": "sensor.inverter_fault_code", "state": "F56_DC_BUS_OVER_VOLTAGE", "attributes": {"friendly_name": "Mã lỗi Inverter"}},

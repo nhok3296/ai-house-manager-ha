@@ -85,7 +85,7 @@ def main() -> None:
             if s or env_key not in os.environ:
                 os.environ[env_key] = s
 
-    _set_opt("ORCHESTRATOR_MODE", "mode", "full_auto")
+    _set_opt("ORCHESTRATOR_MODE", "mode", "readonly")
     _set_opt("LLM_PROVIDER", "llm_provider", "9router")
     fb = str(opts.get("llm_fallback_provider") or "").strip()
     os.environ["LLM_FALLBACK_PROVIDER"] = "" if fb.lower() in ("none", "off", "false") else fb
