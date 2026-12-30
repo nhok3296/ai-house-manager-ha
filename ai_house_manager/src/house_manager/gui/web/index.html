@@ -5119,6 +5119,8 @@
       }
       if (form) form.style.display = MG_STATE.canWrite ? 'block' : 'none';
       if (!MG_STATE.canWrite && $('mg-merge-box')) $('mg-merge-box').style.display = 'none';
+      const mlToggle = $('btn-ml-toggle');
+      if (mlToggle) mlToggle.style.display = MG_STATE.canWrite ? 'inline-flex' : 'none';
     }
 
     function _mgHandlePostError(err, actionLabel) {

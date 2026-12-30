@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.2.2 — Fix Race Condition Nút Bật Trí Nhớ & Ingress Admin Auth
+- **UI (`index.html`)**: Đồng bộ hiển thị `#btn-ml-toggle` ngay trong `_mgApplyCapabilitiesUI()` để tránh race condition khi `loadMemoryLifecycleStatus()` chạy xong trước `loadGovernanceCapabilities()`.
+- **Auth (`cognitive_routes.py`)**: Nhận quyền `owner` cho HA Supervisor Ingress (`172.30.32.2` + `X-Ingress-Path`) bất kể `/data/config/settings.yaml` cũ có `trust_ingress_user_header` hay không và có kèm `X-Remote-User-Id` hay không.
+
 ## 4.2.1 — Nhận quyền Admin qua HA Supervisor Ingress (`X-Ingress-Path`)
 - **HA Supervisor Ingress Admin (`cognitive_routes.py`)**:
   - Hỗ trợ nhận diện phiên HA Admin khi truy cập qua HA Supervisor Ingress (`172.30.32.2` kèm header `X-Ingress-Path`) ngay cả khi Supervisor không gửi kèm `X-Remote-User-Id` và `/data/config/settings.yaml` chưa có `trust_ingress_user_header`.
