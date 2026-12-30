@@ -1,5 +1,8 @@
 # Changelog
 
+## 4.2.7 — Hiển thị đầy đủ giá trị ở badge Behavioral Evidence
+- **UI (`index.html`)**: Bổ sung fallback `it.value` (kèm `it.period`) trong `itemBadge()` để mục **3. Behavioral evidence — chưa xác nhận** hiển thị rõ trạng thái và khung giờ thay vì bị trống giá trị.
+
 ## 4.2.6 — Ghi nhận hành vi Template Fan khi bấm công tắc vật lý qua Automation đồng bộ
 - **Behavioral Ingest (`supervisor.py`)**: Theo dõi chuỗi `context.id -> parent_id` ngắn hạn (15 giây) bắt nguồn từ thao tác tay/vật lý (`user_manual_confirmed`, `parent_id=None`) để ghi nhận đúng trạng thái/tốc độ của `template fan` (`fan.*`) được đồng bộ qua automation, trong khi vẫn chặn các automation hẹn giờ/cảm biến không có nguồn gốc tay.
 

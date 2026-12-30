@@ -2992,7 +2992,7 @@
 
         const itemBadge = (it, cls, extraLabel = '') => {
           const label = it.entity_id ? friendlyName(it.entity_id) : (it.subject || it.memory_id || 'Chung');
-          const content = it.content || it.desired_value || it.summary || '';
+          const content = it.content || it.desired_value || it.summary || (it.value ? `${it.value}${it.period ? ` (${it.period})` : ''}` : '');
           const prov = it.provenance_source ? ` · ${it.provenance_source}` : '';
           const staleTag = it.is_stale ? ' [Cần rà soát]' : '';
           return `<span class="badge ${cls}">${esc(label)}: ${esc(content)}${esc(extraLabel)}${esc(prov)}${esc(staleTag)}</span>`;
