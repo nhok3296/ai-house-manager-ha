@@ -1418,6 +1418,9 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
             <span class="btn-mobile-hide">Test Zalo</span>
           </button>
+          <button class="btn btn-sm btn-danger" id="btn-test-hazard" title="Thử cảnh báo khẩn cấp (Khói/Gas/CO/Nước)">
+            <span class="btn-mobile-hide">Thử cảnh báo khẩn</span>
+          </button>
         </div>
       </header>
 
@@ -4109,6 +4112,15 @@
 
     if ($('btn-kill-switch')) $('btn-kill-switch').addEventListener('click', () => toggleKillSwitch(!_killSwitchActive));
     if ($('btn-kill-switch-resume')) $('btn-kill-switch-resume').addEventListener('click', () => toggleKillSwitch(false));
+    if ($('btn-test-hazard')) $('btn-test-hazard').addEventListener('click', async () => {
+      try {
+        const res = await api('/safety/hazards/test', { method: 'POST' });
+        const ch = (res && res.channels) || {};
+        showToast(`Đã gửi thử cảnh báo khẩn (Zalo=${!!ch.zalo}, Mobile=${(ch.mobile_app || []).length}, Loa=${!!ch.tts})`, 'ok');
+      } catch (e) {
+        showToast('Lỗi thử cảnh báo khẩn: ' + e.message, 'err');
+      }
+    });
 
     // Main Polling Loop
     async function pollAll(force = false) {

@@ -38,6 +38,7 @@ from house_manager.engines.model_router import ModelRouter
 from house_manager.engines.notifier import CAMERA_LABELS, ZaloNotifier
 from house_manager.version import APP_VERSION, get_build_commit, get_build_info
 from house_manager.engines.planning_engine import PlanningEngine
+from house_manager.engines.hazard_monitor import HazardMonitor
 from house_manager.engines.policy_engine import (
     ProposedAction,
     normalize_autonomy_mode,
@@ -193,6 +194,14 @@ class Supervisor:
         self.decision_explainer = DecisionExplainer(self.memory_engine)
         self.planning_engine = PlanningEngine(self)
         self.proactive_engine = ProactiveEngine(self)
+        self.hazard_monitor = HazardMonitor(
+            ha_rest=self.ha_rest,
+            context_engine=self.context_engine,
+            notifier=self.notifier,
+            utilities=getattr(self, "utilities", None),
+            memory_engine=self.memory_engine,
+            settings=self.config.settings,
+        )
         # Phase 1.5: Selective Cognitive Router, Epistemic Chat Context Builder & Thin Orchestrator
         self.cognitive_router = CognitiveRouter()
         self.chat_context_builder = ChatContextBuilder(self)
@@ -634,6 +643,11 @@ class Supervisor:
         """Update ContextEngine, classify 6-source provenance, and run delayed causal reflection."""
         prev_obj = self.context_engine.get_state(entity_id)
         await self.context_engine.update_state(entity_id, state_obj)
+        if hasattr(self, "hazard_monitor"):
+            try:
+                await self.hazard_monitor.handle_state_change(entity_id, state_obj)
+            except Exception:
+                logger.exception("Error in HazardMonitor.handle_state_change for %s", entity_id)
         if hasattr(self, "context_model"):
             self.context_model.observe_state_change(entity_id, prev_obj, state_obj)
         old_state_l = str((prev_obj or {}).get("state") or "").strip().lower()
@@ -1199,6 +1213,11 @@ class Supervisor:
             self.context_engine.load_all_states(states)
             self._last_ha_sync_ok = True
             self._ha_sync_failed = False
+            if hasattr(self, "hazard_monitor"):
+                try:
+                    await self.hazard_monitor.scan_all()
+                except Exception:
+                    logger.exception("Error in HazardMonitor.scan_all during sync_ha_states")
             ef_stats = self.context_engine.get_entity_filter_stats()
             if ef_stats.get("excluded_count", 0) > 0:
                 logger.info(
@@ -2225,6 +2244,11 @@ class Supervisor:
                 self._trigger_memory_lifecycle_task()
 
             # 2c. Periodic 0-LLM Proactive Intelligence scan (escalates complex faults to Reasoning/Planning/Zalo)
+            if hasattr(self, "hazard_monitor") and self._last_ha_sync_ok:
+                try:
+                    await self.hazard_monitor.tick()
+                except Exception:
+                    logger.exception("Error in HazardMonitor.tick")
             if (time.time() - last_proactive_scan) >= proactive_interval and self._last_ha_sync_ok:
                 last_proactive_scan = time.time()
                 try:

@@ -319,6 +319,12 @@ class EntityFilter:
         if not eid_l or "." not in eid_l:
             return False, "invalid_entity_id"
 
+        # 0. Safety-critical hazard sensors (smoke, gas, CO, moisture) are NEVER filtered out
+        if eid_l.startswith("binary_sensor.") and isinstance(state_obj, dict):
+            dc = str((state_obj.get("attributes") or {}).get("device_class") or "").strip().lower()
+            if dc in ("smoke", "gas", "carbon_monoxide", "moisture"):
+                return True, "hazard_sensor_protected"
+
         # 1. Explicit user single-entity exclusion always wins
         if eid_l in self._excluded_entities:
             return False, "excluded_entity"

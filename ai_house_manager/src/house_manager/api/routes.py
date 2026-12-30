@@ -657,6 +657,30 @@ async def set_kill_switch(body: KillSwitchRequest, request: Request) -> dict[str
     return await sup.set_kill_switch(body.enabled, reason=body.reason)
 
 
+@router.get("/safety/hazards")
+async def get_hazards_status(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    if not hasattr(sup, "hazard_monitor"):
+        return {"monitored_sensors": [], "active_hazards": [], "mobile_services": []}
+    return sup.hazard_monitor.get_status()
+
+
+@router.post("/safety/hazards/ack", dependencies=[Depends(_require_human_admin())])
+async def ack_hazard(request: Request, entity_id: str | None = None) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    auth = getattr(request.state, "auth", None)
+    actor = str(getattr(auth, "user_id", None) or "owner")
+    return await sup.hazard_monitor.acknowledge(entity_id, actor=actor)
+
+
+@router.post("/safety/hazards/test", dependencies=[Depends(_require_human_admin())])
+async def test_hazard_alert(request: Request) -> dict[str, Any]:
+    sup = request.app.state.supervisor
+    auth = getattr(request.state, "auth", None)
+    actor = str(getattr(auth, "user_id", None) or "owner")
+    return await sup.hazard_monitor.send_test_alert(actor=actor)
+
+
 @router.post("/mode", dependencies=[Depends(_require_human_admin())])
 async def set_mode(body: ModeSwitchRequest, request: Request) -> dict[str, Any]:
     sup = request.app.state.supervisor
@@ -2901,6 +2925,7 @@ def _discover_ha_entities(states: dict[str, dict[str, Any]]) -> dict[str, list[d
         "wind_sensors": [],
         "door_sensors": [],
         "presence_sensors": [],
+        "hazard_sensors": [],
         "switches": [],
         "energy_sensors": [],
         "maintenance_buttons": [],
@@ -2942,6 +2967,8 @@ def _discover_ha_entities(states: dict[str, dict[str, Any]]) -> dict[str, list[d
         elif domain in ("input_button", "input_datetime"):
             buckets["maintenance_buttons"].append(item)
         elif domain == "binary_sensor":
+            if dc in ("smoke", "gas", "carbon_monoxide", "moisture"):
+                buckets["hazard_sensors"].append({**item, "device_class": dc})
             if dc in ("door", "window", "opening") or "door" in el or "cua_" in el:
                 buckets["door_sensors"].append(item)
             if dc in ("occupancy", "presence", "motion") or any(k in el for k in ("presence", "occupancy", "motion")):
