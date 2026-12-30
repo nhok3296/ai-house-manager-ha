@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.2.1 — Nhận quyền Admin qua HA Supervisor Ingress (`X-Ingress-Path`)
+- **HA Supervisor Ingress Admin (`cognitive_routes.py`)**:
+  - Hỗ trợ nhận diện phiên HA Admin khi truy cập qua HA Supervisor Ingress (`172.30.32.2` kèm header `X-Ingress-Path`) ngay cả khi Supervisor không gửi kèm `X-Remote-User-Id` và `/data/config/settings.yaml` chưa có `trust_ingress_user_header`.
+
 ## 4.2.0 — Memory Lifecycle Toggle UI/API & HA Ingress Admin Bootstrap
 - **Nút Bật/Tắt Vòng đời Trí nhớ (`index.html`, `routes.py`)**:
   - Thêm API `POST /memory/lifecycle/toggle` (chỉ `Human Admin`) và nút **Bật trí nhớ / Tắt trí nhớ** ngay trên giao diện Giám sát Vòng đời Trí nhớ, lưu bền vững `memory_lifecycle.enabled` vào `settings.yaml`.

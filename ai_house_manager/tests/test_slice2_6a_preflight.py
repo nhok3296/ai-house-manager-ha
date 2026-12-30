@@ -218,6 +218,15 @@ async def test_26a_ingress_admin_bootstrap_and_lifecycle_toggle(
             r_togg_403 = await client.post("/memory/lifecycle/toggle", json={"enabled": True})
             assert r_togg_403.status_code == 403
 
+            # 2b. Real HA Supervisor Ingress (172.30.32.2 + X-Ingress-Path, no user header) -> owner
+            r_ing_admin = await client.get(
+                "/memory/governance/capabilities",
+                headers={"X-Ingress-Path": "/api/hassio_ingress/test_tok"},
+            )
+            assert r_ing_admin.status_code == 200
+            assert r_ing_admin.json()["can_write"] is True
+            assert r_ing_admin.json()["mode"] == "human_admin"
+
             # 2. Ingress HA Admin (X-Remote-User-Id) when owner_ha_user_ids is empty -> bootstrap owner
             admin_hdr = {"X-Remote-User-Id": "ha_admin_bootstrap_1"}
             r_cap = await client.get("/memory/governance/capabilities", headers=admin_hdr)

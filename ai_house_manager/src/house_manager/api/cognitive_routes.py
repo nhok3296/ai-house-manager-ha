@@ -288,6 +288,24 @@ def resolve_request_auth(
                     human_role=h_role,
                 ),
             )
+        ingress_path = (request.headers.get("x-ingress-path") or "").strip()
+        if peer_ip == "172.30.32.2" and ingress_path and not ha_user_id:
+            # HA Supervisor Ingress (panel_admin: true) only permits HA Admins and injects
+            # X-Ingress-Path from 172.30.32.2, without always forwarding X-Remote-User-Id.
+            return (
+                None,
+                AuthPrincipal(
+                    principal_id="ha_ingress_admin",
+                    role="owner",
+                    scopes=base_scopes | ROLE_SCOPES["owner"],
+                    auth_method="trusted_ingress_admin",
+                    principal_kind="hybrid",
+                    service_verified=True,
+                    human_verified=True,
+                    human_id="ha_ingress_admin",
+                    human_role="owner",
+                ),
+            )
         return (
             None,
             AuthPrincipal(
