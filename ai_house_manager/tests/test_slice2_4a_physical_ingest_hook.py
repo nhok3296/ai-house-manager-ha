@@ -238,3 +238,77 @@ async def test_24a_sqlite_busy_and_queue_full_do_not_crash_ws_handler(tmp_path: 
         await sup.stop()
         await ha.close()
         await mem.close()
+
+
+@pytest.mark.asyncio
+async def test_24a_template_fan_sync_from_physical_switch_is_ingested(tmp_path: Path, monkeypatch) -> None:
+    sup, mem, ha = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        await sup.context_engine.update_state("switch.ct_phongngunguyen_left", _mk_state("switch.ct_phongngunguyen_left", "off"))
+        await sup.context_engine.update_state("input_boolean.phongnguyen_fan_power", _mk_state("input_boolean.phongnguyen_fan_power", "off"))
+        await sup.context_engine.update_state("fan.phongnguyen_fan", _mk_state("fan.phongnguyen_fan", "off", attrs={"percentage": 0}))
+
+        # 1. Physical wall switch pressed (parent_id=None, ctx_id=sw_ctx_1) -> triggers automation chain
+        await sup._on_state_changed(
+            "switch.ct_phongngunguyen_left",
+            _mk_state(
+                "switch.ct_phongngunguyen_left",
+                "on",
+                user_id=None,
+                parent_id=None,
+                ctx_id="sw_ctx_1",
+                last_updated="2026-07-10T15:01:00+00:00",
+                physical_confirmed=True,
+            ),
+        )
+        # 2. Intermediate input_boolean synced by HA automation (parent_id=sw_ctx_1 -> ctx_id=ib_ctx_2)
+        await sup._on_state_changed(
+            "input_boolean.phongnguyen_fan_power",
+            _mk_state(
+                "input_boolean.phongnguyen_fan_power",
+                "on",
+                user_id=None,
+                parent_id="sw_ctx_1",
+                ctx_id="ib_ctx_2",
+                last_updated="2026-07-10T15:01:01+00:00",
+            ),
+        )
+        # 3. Template fan updates (parent_id=ib_ctx_2 -> ctx_id=fan_ctx_3) -> MUST be ingested as physical!
+        await sup._on_state_changed(
+            "fan.phongnguyen_fan",
+            _mk_state(
+                "fan.phongnguyen_fan",
+                "on",
+                attrs={"percentage": 33},
+                user_id=None,
+                parent_id="ib_ctx_2",
+                ctx_id="fan_ctx_3",
+                last_updated="2026-07-10T15:01:02+00:00",
+            ),
+        )
+        # 4. Standalone scheduled automation fan change without manual root -> MUST be rejected!
+        await sup._on_state_changed(
+            "fan.phongnguyen_fan",
+            _mk_state(
+                "fan.phongnguyen_fan",
+                "on",
+                attrs={"percentage": 66},
+                user_id=None,
+                parent_id="sched_auto_99",
+                ctx_id="fan_ctx_4",
+                last_updated="2026-07-10T15:02:00+00:00",
+            ),
+        )
+        await sup.flush_behavioral_ingest_queue()
+
+        async with mem._conn.execute(
+            "SELECT entity_id, session_final_state, provenance_source FROM behavioral_daily_observations"
+        ) as cur:
+            rows = await cur.fetchall()
+        entities_states = [(r[0], r[1], r[2]) for r in rows]
+        assert ("fan.phongnguyen_fan", "33%", "user_manual_confirmed") in entities_states
+        assert ("fan.phongnguyen_fan", "66%", "user_manual_confirmed") not in entities_states
+    finally:
+        await sup.stop()
+        await ha.close()
+        await mem.close()

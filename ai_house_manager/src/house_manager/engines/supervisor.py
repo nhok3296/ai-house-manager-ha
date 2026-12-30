@@ -205,6 +205,7 @@ class Supervisor:
         self._behavioral_ingest_worker_task: asyncio.Task[None] | None = None
         self._behavioral_ingest_dropped: int = 0
         self._behavioral_ingest_stopping: bool = False
+        self._manual_root_contexts: dict[str, tuple[float, str | None]] = {}
         self._memory_lifecycle_task: asyncio.Task[None] | None = None
         from house_manager.engines.memory_lifecycle import MemoryLifecycleManager
 
@@ -669,6 +670,11 @@ class Supervisor:
         )
         if src_cls.source == PROVENANCE_AI_SELF:
             return
+        manual_chain_ok, manual_root_uid = self._track_manual_context_chain(
+            src_cls=src_cls,
+            ctx_meta=ctx_meta,
+            strictly_in_flight=strictly_in_flight,
+        )
         self._enqueue_behavioral_ingest(
             entity_id=entity_id,
             prev_obj=prev_obj,
@@ -676,6 +682,8 @@ class Supervisor:
             src_cls=src_cls,
             ctx_meta=ctx_meta,
             strictly_in_flight=strictly_in_flight,
+            manual_chain_ok=manual_chain_ok,
+            manual_root_uid=manual_root_uid,
         )
 
         # Detect manual temperature or HVAC mode adjustment on climate.* entities
@@ -952,6 +960,70 @@ class Supervisor:
             "ready_for_activation": bool(owner_count > 0 and integrity_ok),
         }
 
+    def _is_verified_manual_root(
+        self,
+        *,
+        src_cls: Any,
+        ctx_meta: dict[str, Any],
+        strictly_in_flight: bool,
+    ) -> bool:
+        """True for genuine HA owner UI actions or physical device actions without automation parent."""
+        if strictly_in_flight:
+            return False
+        parent_id = (ctx_meta.get("parent_id") or "").strip()
+        if parent_id:
+            return False
+        src_source = getattr(src_cls, "source", None)
+        if src_source == "user_manual_confirmed":
+            return True
+        ha_uid = (ctx_meta.get("user_id") or "").strip() or None
+        if ha_uid is not None:
+            return src_source == "user_origin_unverified" and ha_uid in self.get_owner_ha_user_ids()
+        return src_source == "unknown"
+
+    def _track_manual_context_chain(
+        self,
+        *,
+        src_cls: Any,
+        ctx_meta: dict[str, Any],
+        strictly_in_flight: bool,
+    ) -> tuple[bool, str | None]:
+        """Track short-lived (15s) context chains from genuine manual/physical switches to template fans."""
+        now_m = time.monotonic()
+        expired = [k for k, (ts_m, _) in self._manual_root_contexts.items() if (now_m - ts_m) > 15.0]
+        for k in expired:
+            self._manual_root_contexts.pop(k, None)
+
+        if strictly_in_flight:
+            return False, None
+
+        ctx_id = (ctx_meta.get("id") or "").strip()
+        parent_id = (ctx_meta.get("parent_id") or "").strip()
+        ha_uid = (ctx_meta.get("user_id") or "").strip() or None
+
+        if self._is_verified_manual_root(
+            src_cls=src_cls,
+            ctx_meta=ctx_meta,
+            strictly_in_flight=strictly_in_flight,
+        ):
+            if ctx_id:
+                if len(self._manual_root_contexts) >= 256:
+                    oldest_k = next(iter(self._manual_root_contexts))
+                    self._manual_root_contexts.pop(oldest_k, None)
+                self._manual_root_contexts[ctx_id] = (now_m, ha_uid)
+            return True, ha_uid
+
+        if parent_id and parent_id in self._manual_root_contexts:
+            root_ts, root_uid = self._manual_root_contexts[parent_id]
+            if (now_m - root_ts) <= 15.0:
+                if ctx_id:
+                    if len(self._manual_root_contexts) >= 256:
+                        oldest_k = next(iter(self._manual_root_contexts))
+                        self._manual_root_contexts.pop(oldest_k, None)
+                    self._manual_root_contexts[ctx_id] = (root_ts, root_uid)
+                return True, root_uid
+        return False, None
+
     def _enqueue_behavioral_ingest(
         self,
         *,
@@ -961,6 +1033,8 @@ class Supervisor:
         src_cls: Any,
         ctx_meta: dict[str, Any],
         strictly_in_flight: bool,
+        manual_chain_ok: bool = False,
+        manual_root_uid: str | None = None,
     ) -> None:
         """Bounded, fail-safe enqueue into BehavioralIngestEngine for verified user_manual_confirmed events."""
         import datetime as _dt
@@ -974,11 +1048,16 @@ class Supervisor:
         domain = entity_id.split(".", 1)[0].strip().lower() if "." in entity_id else ""
         if domain not in ALLOWED_BEHAVIORAL_DOMAINS:
             return
-        if getattr(src_cls, "source", None) != "user_manual_confirmed":
-            return
         if strictly_in_flight or self.action_gateway.is_ai_action_in_flight(entity_id, grace_sec=12.0):
             return
-        if (ctx_meta.get("parent_id") or "").strip():
+        parent_id = (ctx_meta.get("parent_id") or "").strip()
+        is_direct_manual = self._is_verified_manual_root(
+            src_cls=src_cls,
+            ctx_meta=ctx_meta,
+            strictly_in_flight=strictly_in_flight,
+        )
+        is_template_fan_sync = domain == "fan" and manual_chain_ok and bool(parent_id)
+        if not is_direct_manual and not is_template_fan_sync:
             return
 
         new_state = state_obj.get("state")
@@ -1008,7 +1087,7 @@ class Supervisor:
         if not to_val.strip() or (from_val is not None and from_val == to_val):
             return
 
-        ha_uid = (ctx_meta.get("user_id") or "").strip() or None
+        ha_uid = manual_root_uid if is_template_fan_sync else ((ctx_meta.get("user_id") or "").strip() or None)
         ha_cid = (ctx_meta.get("id") or "").strip() or None
         channel = "ha_ui" if ha_uid else "ha_physical"
         actor_id = ha_uid if ha_uid else f"ha_physical:{entity_id}"

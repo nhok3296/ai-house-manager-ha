@@ -1,5 +1,8 @@
 # Changelog
 
+## 4.2.6 — Ghi nhận hành vi Template Fan khi bấm công tắc vật lý qua Automation đồng bộ
+- **Behavioral Ingest (`supervisor.py`)**: Theo dõi chuỗi `context.id -> parent_id` ngắn hạn (15 giây) bắt nguồn từ thao tác tay/vật lý (`user_manual_confirmed`, `parent_id=None`) để ghi nhận đúng trạng thái/tốc độ của `template fan` (`fan.*`) được đồng bộ qua automation, trong khi vẫn chặn các automation hẹn giờ/cảm biến không có nguồn gốc tay.
+
 ## 4.2.5 — Gỡ bỏ Biểu đồ Công suất Thời gian thực khỏi Dashboard
 - **UI (`index.html`)**: Gỡ card `Biểu đồ Công suất Thời gian thực` (và logic vẽ SVG `renderChart()`) cho giao diện gọn hơn, mở rộng card `Phân tích nhanh theo Bộ phận` toàn chiều ngang.
 
