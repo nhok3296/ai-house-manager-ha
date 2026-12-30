@@ -2583,6 +2583,11 @@ class ButlerUtilitiesEngine:
                 vision_desc=vision_desc,
                 vision_meta=vision_res,
             )
+            if not turned_off and self._sup.current_mode == "full_auto":
+                # Blocked by policy/context guard (e.g. recently_occupied grace window):
+                # recheck after recheck_sec instead of locking out forever
+                self._cam_occ_handled[zid] = False
+                self._cam_occ_empty_since[zid] = now_ts - max(0.0, delay_sec - recheck_sec)
             results_by_zone[zid] = turned_off or active_eids
 
         return results_by_zone

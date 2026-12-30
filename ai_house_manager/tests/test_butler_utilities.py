@@ -734,3 +734,62 @@ async def test_migrated_ha_routines_curtain_morning_ac_weather_holiday_medicine_
         assert "heater_on" in (res_ph.get("pump_heater_notify") or [])
     finally:
         await sup.memory_engine.close()
+
+
+@pytest.mark.asyncio
+async def test_camera_occupancy_rechecks_after_context_protection_block(tmp_path: Path) -> None:
+    states = _base_states() + [
+        {"entity_id": "light.den_downlight_san_xe", "state": "on", "attributes": {"friendly_name": "Đèn trần sân xe"}},
+        {"entity_id": "binary_sensor.san_xe_person_occupancy", "state": "off", "attributes": {"device_class": "occupancy"}},
+        {"entity_id": "camera.san_xe", "state": "idle", "attributes": {"friendly_name": "Camera sân xe"}},
+    ]
+    sup, ha = await _make_supervisor(tmp_path, states)
+    try:
+        sup.config.house_profile.setdefault("rooms", {})["san_xe"] = {
+            "name": "Ngoại thất & Sân xe",
+            "lights": ["light.den_downlight_san_xe"],
+            "sensors": ["binary_sensor.san_xe_person_occupancy"],
+        }
+        sup.context_engine.load_all_states(states)
+        sup.utilities._cfg["camera_occupancy_auto_off"] = {
+            "enabled": True,
+            "recheck_if_occupied_minutes": 5,
+            "zones": [
+                {
+                    "id": "san_xe",
+                    "name": "Sân xe",
+                    "enabled": True,
+                    "camera_entity": "camera.san_xe",
+                    "target_entities": ["light.den_downlight_san_xe"],
+                    "occupancy_sensors": ["binary_sensor.san_xe_person_occupancy"],
+                    "confirm_empty_minutes": 8,
+                    "vision_verify": False,
+                }
+            ],
+        }
+        # Simulate recent occupancy -> off (509s ago) so ContextModel blocks turn_off at 8m mark
+        import time as _time
+        now_real = _time.time()
+        sup.context_model.observe_state_change(
+            "binary_sensor.san_xe_person_occupancy",
+            {"entity_id": "binary_sensor.san_xe_person_occupancy", "state": "on", "attributes": {"device_class": "occupancy"}},
+            {"entity_id": "binary_sensor.san_xe_person_occupancy", "state": "off", "attributes": {"device_class": "occupancy"}},
+            now_ts=now_real - 509.0,
+        )
+
+        # First tick starts empty timer at t=1000, second tick at t=1490 (>8m) triggers turn_off -> blocked by context protection
+        await sup.utilities._check_camera_occupancy_auto_off(now_ts=1000.0)
+        await sup.utilities._check_camera_occupancy_auto_off(now_ts=1490.0)
+        assert ha.states["light.den_downlight_san_xe"]["state"] == "on"
+        assert sup.utilities._cam_occ_handled.get("san_xe") is False
+
+        # Before recheck_sec (300s) -> still not rechecked
+        await sup.utilities._check_camera_occupancy_auto_off(now_ts=1600.0)
+        assert ha.states["light.den_downlight_san_xe"]["state"] == "on"
+
+        # Clear/expire the recent-occupancy assertion (person did not return) and tick after 300s -> turns off!
+        sup.context_model.remove_assertion("room_recently_occupied:san_xe")
+        await sup.utilities._check_camera_occupancy_auto_off(now_ts=1800.0)
+        assert ha.states["light.den_downlight_san_xe"]["state"] == "off"
+    finally:
+        await sup.memory_engine.close()
