@@ -1513,48 +1513,8 @@
             </div>
           </div>
 
-          <!-- Middle Row: Live Energy Streaming Chart + Quick AI Dispatch -->
-          <div class="split-grid">
-            <div class="card">
-              <div class="card-head">
-                <span class="card-label">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-                  Biểu đồ Công suất Thời gian thực
-                </span>
-                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-                  <div class="chart-legend">
-                    <span><i class="legend-dot" style="background:#f59e0b;"></i>PV (W)</span>
-                    <span><i class="legend-dot" style="background:#38bdf8;"></i>Tải nhà (W)</span>
-                  </div>
-                  <button class="btn btn-sm" id="btn-pause-chart">Tạm dừng</button>
-                </div>
-              </div>
-              <div class="chart-box">
-                <svg id="energy-chart" viewBox="0 0 600 185" width="100%" height="100%" preserveAspectRatio="none" aria-label="Biểu đồ PV và Tải nhà theo thời gian thực">
-                  <defs>
-                    <linearGradient id="grad-pv" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.32"/>
-                      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.01"/>
-                    </linearGradient>
-                    <linearGradient id="grad-load" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
-                      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.01"/>
-                    </linearGradient>
-                  </defs>
-                  <g id="chart-grid"></g>
-                  <path id="area-pv" fill="url(#grad-pv)" d=""/>
-                  <path id="line-pv" fill="none" stroke="#f59e0b" stroke-width="2.2" d=""/>
-                  <path id="area-load" fill="url(#grad-load)" d=""/>
-                  <path id="line-load" fill="none" stroke="#38bdf8" stroke-width="2.2" d=""/>
-                </svg>
-              </div>
-              <div class="kpi-sub">
-                <span id="chart-inv-lbl">Cập nhật mỗi 3 giây từ Home Assistant</span>
-                <span class="mono" id="chart-max-lbl">Thang đo: 0 – 3000 W</span>
-              </div>
-            </div>
-
-            <div class="card">
+          <!-- Quick AI Dispatch -->
+          <div class="card">
               <div class="card-head">
                 <span class="card-label">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
@@ -1590,7 +1550,6 @@
               <div class="result-box" id="quick-eval-result">
                 Bấm một bộ phận phía trên để Quản gia phân tích tình hình thực tế của ngôi nhà ngay lập tức.
               </div>
-            </div>
           </div>
 
           <!-- Interactive 2-Way AI Butler Chat Card -->
@@ -2851,12 +2810,6 @@
       } finally { this.disabled = false; }
     });
 
-    // Pause chart
-    $('btn-pause-chart').addEventListener('click', function() {
-      STATE.chartPaused = !STATE.chartPaused;
-      this.textContent = STATE.chartPaused ? 'Tiếp tục' : 'Tạm dừng';
-    });
-
     // Quick manager evaluations
     document.querySelectorAll('.dispatch-btn').forEach(btn => {
       btn.addEventListener('click', async () => {
@@ -4035,41 +3988,6 @@
       } finally { if (btn) btn.disabled = false; }
     };
 
-    // Real-time SVG Energy Chart
-    function renderChart() {
-      if (!STATE.history.length) return;
-      const W = 600, H = 185, padL = 6, padR = 6, padT = 12, padB = 18;
-      const maxVal = Math.max(3000, ...STATE.history.flatMap(p => [p.pv, p.load]));
-      const ceilMax = Math.ceil(maxVal / 500) * 500;
-      $('chart-max-lbl').textContent = `Thang đo: 0 – ${ceilMax} W`;
-
-      // Horizontal grid lines
-      let gridHtml = '';
-      for (let i = 0; i <= 3; i++) {
-        const y = padT + ((H - padT - padB) * i) / 3;
-        gridHtml += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.1)" stroke-dasharray="3 4"/>`;
-      }
-      $('chart-grid').innerHTML = gridHtml;
-
-      const pts = STATE.history;
-      const xStep = pts.length > 1 ? (W - padL - padR) / (pts.length - 1) : 0;
-      const toY = val => H - padB - (Math.max(0, val) / ceilMax) * (H - padT - padB);
-
-      function buildPaths(key) {
-        const coords = pts.map((p, i) => [padL + i * xStep, toY(p[key])]);
-        if (coords.length === 1) coords.push([W - padR, coords[0][1]]);
-        const line = coords.map((c, i) => (i === 0 ? 'M' : 'L') + c[0].toFixed(1) + ',' + c[1].toFixed(1)).join(' ');
-        const area = `${line} L${coords[coords.length-1][0].toFixed(1)},${H-padB} L${coords[0][0].toFixed(1)},${H-padB} Z`;
-        return { line, area };
-      }
-      const pvP = buildPaths('pv');
-      const loadP = buildPaths('load');
-      $('line-pv').setAttribute('d', pvP.line);
-      $('area-pv').setAttribute('d', pvP.area);
-      $('line-load').setAttribute('d', loadP.line);
-      $('area-load').setAttribute('d', loadP.area);
-    }
-
     // Render Rooms
     function renderRooms(ctx) {
       const membersCfg = STATE.meta.members || {};
@@ -4280,7 +4198,6 @@
         if (eSys.pv_panels) $('kpi-pv-spec').textContent = eSys.pv_panels;
         if (eSys.battery_kwh) $('kpi-bat-title').textContent = `Pin Lưu Trữ (${eSys.battery_kwh} kWh)`;
         if (eSys.max_discharge_w) $('kpi-bat-max').textContent = `Max xả ${(Number(eSys.max_discharge_w)/1000).toFixed(1).replace(/\.0$/, '')}kW`;
-        if (eSys.inverter) $('chart-inv-lbl').textContent = `Cập nhật mỗi 3 giây từ ${eSys.inverter}`;
 
         const arc = $('soc-arc');
         const C = 201.06;
@@ -4334,13 +4251,6 @@
         zBadge.textContent = h.zalo_enabled ? 'Zalo ON' : 'Zalo OFF';
         zBadge.className = 'badge ' + (h.zalo_enabled ? 'badge-green' : 'badge-muted');
         $('chk-zalo').checked = Boolean(h.zalo_enabled);
-
-        // Chart update
-        if (!STATE.chartPaused) {
-          STATE.history.push({ pv, load });
-          if (STATE.history.length > STATE.maxPoints) STATE.history.shift();
-          renderChart();
-        }
 
         // AI Pool summary
         const aiSt = h.ai_status || {};
