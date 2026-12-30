@@ -21,6 +21,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _MOBILE_ACTION_RE = re.compile(r"^(APPROVE|REJECT)_(apr_[a-f0-9]+)_([a-f0-9]{8,64})$")
+_HAZARD_ACK_RE = re.compile(r"^ACK_HAZARD_(binary_sensor\.[a-z0-9_]+)$")
 _ZALO_APPROVE_RE = re.compile(
     r"^(?:/?(approve|reject)|duyệt|duyet|từ\s*chối|tu\s*choi)\s+(apr_[a-f0-9]+)\b",
     re.IGNORECASE,
@@ -74,6 +75,15 @@ class TwoWayCommsEngine:
 
         data = ha_event.get("data") or {}
         action_str = str(data.get("action") or "").strip() if isinstance(data, dict) else ""
+
+        m_haz = _HAZARD_ACK_RE.match(action_str)
+        if m_haz:
+            hazard_eid = m_haz.group(1)
+            if hasattr(self._sup, "hazard_monitor"):
+                res = await self._sup.hazard_monitor.acknowledge(hazard_eid, actor=f"mobile_app:{user_id}")
+                logger.info("Mobile hazard ack on %s by %s -> %s", hazard_eid, user_id, res)
+            return
+
         m = _MOBILE_ACTION_RE.match(action_str)
         if not m:
             return

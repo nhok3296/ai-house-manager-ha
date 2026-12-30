@@ -51,6 +51,7 @@ class HazardMonitor:
         settings: dict[str, Any] | None = None,
         repeat_interval_sec: float = 90.0,
         max_repeats: int = 10,
+        slow_repeat_interval_sec: float = 300.0,
         low_battery_threshold: float = 20.0,
         health_dedup_sec: float = 21600.0,
     ) -> None:
@@ -62,6 +63,7 @@ class HazardMonitor:
         self._settings = settings or {}
         self.repeat_interval_sec = max(60.0, float(repeat_interval_sec))
         self.max_repeats = max(1, int(max_repeats))
+        self.slow_repeat_interval_sec = max(60.0, float(slow_repeat_interval_sec))
         self.low_battery_threshold = float(low_battery_threshold)
         self.health_dedup_sec = float(health_dedup_sec)
 
@@ -138,6 +140,7 @@ class HazardMonitor:
         spoken_text: str,
         tag: str,
         scenario: str = "hazard_alert",
+        hazard_entity_id: str | None = None,
     ) -> dict[str, Any]:
         """Send emergency alert across Zalo, notify.mobile_app_*, and TTS speaker with zero LLM."""
         results: dict[str, Any] = {"zalo": False, "mobile_app": [], "tts": False}
@@ -162,6 +165,18 @@ class HazardMonitor:
         # 2. Mobile App critical push notifications
         if not self._mobile_services:
             await self._discover_mobile_services()
+        mobile_data: dict[str, Any] = {
+            "push": {"sound": {"name": "default", "critical": 1, "volume": 1.0}},
+            "ttl": 0,
+            "priority": "high",
+            "importance": "high",
+            "channel": "alarm_stream",
+            "tag": tag,
+        }
+        if hazard_entity_id:
+            mobile_data["actions"] = [
+                {"action": f"ACK_HAZARD_{hazard_entity_id}", "title": "Đã xử lý / Xác nhận"}
+            ]
         for srv in list(self._mobile_services):
             try:
                 await self._ha.call_service(
@@ -170,14 +185,7 @@ class HazardMonitor:
                     {
                         "title": title,
                         "message": message,
-                        "data": {
-                            "push": {"sound": {"name": "default", "critical": 1, "volume": 1.0}},
-                            "ttl": 0,
-                            "priority": "high",
-                            "importance": "high",
-                            "channel": "alarm_stream",
-                            "tag": tag,
-                        },
+                        "data": mobile_data,
                     },
                 )
                 results["mobile_app"].append(srv)
@@ -230,16 +238,23 @@ class HazardMonitor:
 
         if entry["acknowledged"]:
             return False
-        if entry["alert_count"] >= self.max_repeats:
-            return False
-        if entry["last_alert_ts"] > 0 and (now_ts - entry["last_alert_ts"]) < self.repeat_interval_sec:
+        eff_interval = (
+            self.slow_repeat_interval_sec
+            if entry["alert_count"] >= self.max_repeats
+            else self.repeat_interval_sec
+        )
+        if entry["last_alert_ts"] > 0 and (now_ts - entry["last_alert_ts"]) < eff_interval:
             return False
 
         title, detail = _HAZARD_LABELS_VI.get(
             dc, ("🚨 CẢNH BÁO NGUY HIỂM", "Phát hiện cảm biến nguy hiểm đang kích hoạt!")
         )
         attempt = entry["alert_count"] + 1
-        msg = f"[{name}] ({entity_id}): {detail} (Lần báo #{attempt}/{self.max_repeats})"
+        if attempt <= self.max_repeats:
+            suffix = f"(Lần báo #{attempt}/{self.max_repeats})"
+        else:
+            suffix = f"(Nhắc lại định kỳ 5 phút - Lần #{attempt})"
+        msg = f"[{name}] ({entity_id}): {detail} {suffix}"
         spoken = f"Khẩn cấp! {name}. {detail}"
 
         await self._dispatch_emergency(
@@ -248,6 +263,7 @@ class HazardMonitor:
             spoken_text=spoken,
             tag=f"hazard_{entity_id}",
             scenario=f"hazard_{dc}",
+            hazard_entity_id=entity_id,
         )
         entry["last_alert_ts"] = now_ts
         entry["alert_count"] = attempt
@@ -437,6 +453,7 @@ class HazardMonitor:
             "active_hazards": list(self._active_hazards.values()),
             "mobile_services": list(self._mobile_services),
             "repeat_interval_sec": self.repeat_interval_sec,
+            "slow_repeat_interval_sec": self.slow_repeat_interval_sec,
             "max_repeats": self.max_repeats,
             "last_scan_ts": self._last_scan_ts,
             "last_test_ts": self._last_test_ts,

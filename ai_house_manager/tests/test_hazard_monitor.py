@@ -198,22 +198,86 @@ async def test_hazard_repeat_bounded_and_stops_on_ack_or_clear(tmp_path: Path, m
     await sup.hazard_monitor.tick(now_ts=1200.0)
     assert len([c for c in calls if c[0] == "zalo_bot"]) == 2
 
-    # Clear & re-trigger alerts again, bounded by max_repeats
+    # Clear & re-trigger: fast repeats up to max_repeats (3), then switches to 5-min (300s) reminders
     await sup.hazard_monitor.handle_state_change(
         "binary_sensor.co_gara",
         {"entity_id": "binary_sensor.co_gara", "state": "off", "attributes": {"device_class": "carbon_monoxide"}},
         now_ts=1250.0,
     )
     calls.clear()
-    for t in (1300.0, 1370.0, 1440.0, 1510.0, 1580.0):
-        await sup.hazard_monitor.scan_all(now_ts=t) if t == 1300.0 else await sup.hazard_monitor.tick(now_ts=t)
-        if t == 1300.0:
-            await sup.hazard_monitor.handle_state_change(
-                "binary_sensor.co_gara",
-                {"entity_id": "binary_sensor.co_gara", "state": "on", "attributes": {"device_class": "carbon_monoxide"}},
-                now_ts=t,
-            )
+    await sup.hazard_monitor.handle_state_change(
+        "binary_sensor.co_gara",
+        {"entity_id": "binary_sensor.co_gara", "state": "on", "attributes": {"device_class": "carbon_monoxide"}},
+        now_ts=1300.0,
+    )
+    await sup.hazard_monitor.tick(now_ts=1370.0)
+    await sup.hazard_monitor.tick(now_ts=1440.0)
+    # 3 fast alerts sent
     assert len([c for c in calls if c[0] == "zalo_bot"]) == 3
+
+    # After 3 fast alerts, 90s later is < 300s so NO alert yet
+    await sup.hazard_monitor.tick(now_ts=1530.0)
+    assert len([c for c in calls if c[0] == "zalo_bot"]) == 3
+
+    # At +305s (5 minutes), slow reminder fires!
+    await sup.hazard_monitor.tick(now_ts=1745.0)
+    assert len([c for c in calls if c[0] == "zalo_bot"]) == 4
+
+    # Another +305s -> fires again until off or ack
+    await sup.hazard_monitor.tick(now_ts=2050.0)
+    assert len([c for c in calls if c[0] == "zalo_bot"]) == 5
+
+    # Sensor goes off -> stops reminding
+    await sup.hazard_monitor.handle_state_change(
+        "binary_sensor.co_gara",
+        {"entity_id": "binary_sensor.co_gara", "state": "off", "attributes": {"device_class": "carbon_monoxide"}},
+        now_ts=2100.0,
+    )
+    await sup.hazard_monitor.tick(now_ts=2500.0)
+    assert len([c for c in calls if c[0] == "zalo_bot"]) == 5
+    await sup.ha_rest.close()
+    await sup.memory_engine.close()
+
+
+@pytest.mark.asyncio
+async def test_hazard_ack_from_mobile_app_notification(tmp_path: Path, monkeypatch) -> None:
+    states = [
+        {
+            "entity_id": "binary_sensor.bep_gas",
+            "state": "on",
+            "attributes": {"device_class": "gas", "friendly_name": "Cảm biến gas bếp"},
+        }
+    ]
+    sup, calls = _build_hazard_supervisor(tmp_path, monkeypatch, states)
+    sup.config.settings["provenance"]["owner_ha_user_ids"] = ["owner_1"]
+    await sup.memory_engine.initialize()
+    await sup.approval_queue.initialize()
+    sup.context_engine.load_all_states(states)
+
+    await sup.hazard_monitor.scan_all(now_ts=1000.0)
+    mobile_calls = [c for c in calls if c[0] == "notify" and c[1] == "mobile_app_iphone_nguyen"]
+    assert len(mobile_calls) == 1
+    actions = mobile_calls[0][2]["data"]["actions"]
+    ack_action = next(a["action"] for a in actions if a["action"].startswith("ACK_HAZARD_"))
+    assert ack_action == "ACK_HAZARD_binary_sensor.bep_gas"
+
+    # Non-owner / missing user_id cannot ack
+    await sup.event_engine.process_raw_event(
+        {"event_type": "mobile_app_notification_action", "data": {"action": ack_action}, "context": {"user_id": "guest_2"}}
+    )
+    assert sup.hazard_monitor.get_status()["active_hazards"][0]["acknowledged"] is False
+
+    # Owner acks via phone notification -> acknowledged=True & stops future ticks
+    await sup.event_engine.process_raw_event(
+        {"event_type": "mobile_app_notification_action", "data": {"action": ack_action}, "context": {"user_id": "owner_1"}}
+    )
+    st = sup.hazard_monitor.get_status()["active_hazards"][0]
+    assert st["acknowledged"] is True
+    assert st["ack_by"] == "mobile_app:owner_1"
+
+    prev_cnt = len([c for c in calls if c[0] == "zalo_bot"])
+    await sup.hazard_monitor.tick(now_ts=2000.0)
+    assert len([c for c in calls if c[0] == "zalo_bot"]) == prev_cnt
     await sup.ha_rest.close()
     await sup.memory_engine.close()
 
