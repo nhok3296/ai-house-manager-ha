@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 _MOBILE_ACTION_RE = re.compile(r"^(APPROVE|REJECT)_(apr_[a-f0-9]+)_([a-f0-9]{8,64})$")
 _HAZARD_ACK_RE = re.compile(r"^ACK_HAZARD_(binary_sensor\.[a-z0-9_]+)$")
 _ZALO_APPROVE_RE = re.compile(
-    r"^(?:/?(approve|reject)|duyệt|duyet|từ\s*chối|tu\s*choi)\s+(apr_[a-f0-9]+)\b",
+    r"^/?(?P<verb>approve|reject|duyệt|duyet|từ\s*chối|tu\s*choi)\s+(?P<id>apr_[a-f0-9]+)\s*$",
     re.IGNORECASE,
 )
 
@@ -168,13 +168,18 @@ class TwoWayCommsEngine:
         # Check explicit approval/rejection command
         m_apr = _ZALO_APPROVE_RE.match(text)
         if m_apr:
-            raw_verb = m_apr.group(0).split()[0].lower().lstrip("/")
-            approval_id = m_apr.group(2)
+            verb_norm = re.sub(r"\s+", "", m_apr.group("verb")).lower()
+            approval_id = m_apr.group("id")
+            if verb_norm in ("duyệt", "duyet", "approve"):
+                is_reject = False
+            elif verb_norm in ("reject", "từchối", "tuchoi"):
+                is_reject = True
+            else:
+                return
             if chat_id not in owners:
                 logger.warning("Non-owner Zalo chat_id=%s attempted approval %s", chat_id, approval_id)
                 await self._send_zalo_reply(chat_id, "Chỉ chủ nhà mới có quyền duyệt hoặc từ chối đề xuất ạ.")
                 return
-            is_reject = raw_verb in ("reject", "từ", "tu") or "từ chối" in text.lower() or "tu choi" in text.lower()
             actor = f"zalo:{chat_id}"
             if is_reject:
                 res = await self._sup.approval_queue.reject(approval_id, resolved_by=actor, reason="Từ chối qua Zalo")

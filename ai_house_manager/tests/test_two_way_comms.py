@@ -126,6 +126,15 @@ def test_ws_client_subscribes_to_multi_events() -> None:
         "ai_house_manager_command",
     ):
         assert ev in ws._event_types
+    assert ws._event_types[-1] == "state_changed"
+
+    ws_reordered = HAWebSocketClient(
+        "http://ha.local:8123",
+        "tok",
+        on_event=lambda _e: None,  # type: ignore[arg-type]
+        event_types=["state_changed", "zalo_bot_message"],
+    )
+    assert ws_reordered._event_types == ("zalo_bot_message", "state_changed")
 
 
 @pytest.mark.asyncio
@@ -133,6 +142,7 @@ async def test_5a_mobile_app_approval_owner_only_and_hash_verified(tmp_path: Pat
     sup, calls, _ = _build_comms_supervisor(tmp_path, monkeypatch, owner_ids=["owner_1"])
     await sup.memory_engine.initialize()
     await sup.approval_queue.initialize()
+    sup.two_way_comms._zalo_rate_limit = 50
 
     item = await sup.approval_queue.enqueue(
         [ProposedAction(domain="cover", service="open_cover", entity_id="cover.cong_chinh", reason="Mở cổng")],
@@ -219,6 +229,7 @@ async def test_5b_zalo_two_way_allowlist_dedup_and_owner_only_approve(tmp_path: 
     )
     await sup.memory_engine.initialize()
     await sup.approval_queue.initialize()
+    sup.two_way_comms._zalo_rate_limit = 50
 
     async def _fake_chat(msg: str, house_ctx: Any, history: Any = None) -> dict[str, Any]:
         return {
@@ -283,6 +294,7 @@ async def test_5c_assist_voice_command_anonymous_queues_sensitive_and_replies_wi
     sup, calls, fired = _build_comms_supervisor(tmp_path, monkeypatch)
     await sup.memory_engine.initialize()
     await sup.approval_queue.initialize()
+    sup.two_way_comms._zalo_rate_limit = 50
 
     async def _fake_chat(msg: str, house_ctx: Any, history: Any = None) -> dict[str, Any]:
         return {
@@ -311,6 +323,114 @@ async def test_5c_assist_voice_command_anonymous_queues_sensitive_and_replies_wi
     assert len(replies) == 1
     assert replies[0][1]["request_id"] == "req_voice_123"
     assert "hàng đợi" in replies[0][1]["reply"].lower() or pending[0]["id"] in str(replies[0][1])
+
+    await sup.ha_rest.close()
+    await sup.memory_engine.close()
+
+
+@pytest.mark.asyncio
+async def test_ws_subscribe_events_waits_for_matching_id_beyond_5_messages_and_times_out() -> None:
+    import asyncio as _asyncio
+
+    class _FakeWS:
+        def __init__(self, frames: list[str], *, hang: bool = False) -> None:
+            self.sent: list[dict[str, Any]] = []
+            self._frames = list(frames)
+            self._hang = hang
+
+        async def send(self, payload: str) -> None:
+            self.sent.append(json.loads(payload))
+
+        async def recv(self) -> str:
+            if self._frames:
+                return self._frames.pop(0)
+            if self._hang:
+                await _asyncio.sleep(5.0)
+            raise RuntimeError("eof")
+
+    ws = HAWebSocketClient("http://ha.local:8123", "tok", on_event=lambda _e: None)  # type: ignore[arg-type]
+    frames = [json.dumps({"type": "event", "event": {"i": i}}) for i in range(7)]
+    frames.append(json.dumps({"id": 999, "type": "result", "success": False}))
+    frames.append(json.dumps({"id": 1, "type": "result", "success": True}))
+    fake_ws = _FakeWS(frames)
+    await ws._subscribe_events(fake_ws, "zalo_bot_message", timeout_sec=1.0)
+    assert fake_ws.sent[0]["event_type"] == "zalo_bot_message"
+
+    fake_hang = _FakeWS([], hang=True)
+    with pytest.raises(RuntimeError, match="Timed out"):
+        await ws._subscribe_events(fake_hang, "state_changed", timeout_sec=0.05)
+
+
+@pytest.mark.asyncio
+async def test_5b_zalo_strict_approve_vs_reject_variants(tmp_path: Path, monkeypatch) -> None:
+    sup, _calls, _ = _build_comms_supervisor(
+        tmp_path,
+        monkeypatch,
+        zalo_allowed=["chat_owner"],
+        zalo_owners=["chat_owner"],
+    )
+    await sup.memory_engine.initialize()
+    await sup.approval_queue.initialize()
+    sup.two_way_comms._zalo_rate_limit = 50
+
+    async def _no_chat(msg: str, house_ctx: Any, history: Any = None) -> dict[str, Any]:
+        return {"reply": "ok", "actions": [], "provider_used": "mock", "model_used": "mock"}
+
+    monkeypatch.setattr(sup.ai_brain, "chat_butler", _no_chat)
+
+    for idx, reject_txt in enumerate(("từchối", "tuchoi", "từ chối", "/reject")):
+        item = await sup.approval_queue.enqueue(
+            [ProposedAction(domain="cover", service="open_cover", entity_id="cover.cong_chinh", reason="Mở cổng")],
+            command_origin="chat_ai_extracted",
+            risk_tier="SENSITIVE_CONFIRM",
+            summary=f"Mở cổng {idx}",
+        )
+        await sup.event_engine.process_raw_event(
+            {
+                "event_type": "zalo_bot_message",
+                "data": {"chat_id": "chat_owner", "message_id": f"rej_{idx}", "text": f"{reject_txt} {item['id']}"},
+            }
+        )
+        assert (await sup.approval_queue.get_item(item["id"]))["status"] == "rejected"
+
+    item_amb = await sup.approval_queue.enqueue(
+        [ProposedAction(domain="cover", service="open_cover", entity_id="cover.cong_chinh", reason="Mở cổng")],
+        command_origin="chat_ai_extracted",
+        risk_tier="SENSITIVE_CONFIRM",
+        summary="Mở cổng mơ hồ",
+    )
+    for idx, amb_txt in enumerate(
+        (f"duyệt {item_amb['id']} nhưng chờ chút", f"không duyệt {item_amb['id']}", f"ok {item_amb['id']}")
+    ):
+        await sup.event_engine.process_raw_event(
+            {
+                "event_type": "zalo_bot_message",
+                "data": {"chat_id": "chat_owner", "message_id": f"amb_{idx}", "text": amb_txt},
+            }
+        )
+        assert (await sup.approval_queue.get_item(item_amb["id"]))["status"] == "pending"
+
+    await sup.event_engine.process_raw_event(
+        {
+            "event_type": "zalo_bot_message",
+            "data": {"chat_id": "chat_owner", "message_id": "ok_1", "text": f"duyet {item_amb['id']}"},
+        }
+    )
+    assert (await sup.approval_queue.get_item(item_amb["id"]))["status"] == "approved"
+
+    item_app = await sup.approval_queue.enqueue(
+        [ProposedAction(domain="cover", service="close_cover", entity_id="cover.cong_chinh", reason="Đóng cổng")],
+        command_origin="chat_ai_extracted",
+        risk_tier="SENSITIVE_CONFIRM",
+        summary="Đóng cổng approve",
+    )
+    await sup.event_engine.process_raw_event(
+        {
+            "event_type": "zalo_bot_message",
+            "data": {"chat_id": "chat_owner", "message_id": "ok_2", "text": f"approve {item_app['id']}"},
+        }
+    )
+    assert (await sup.approval_queue.get_item(item_app["id"]))["status"] == "approved"
 
     await sup.ha_rest.close()
     await sup.memory_engine.close()

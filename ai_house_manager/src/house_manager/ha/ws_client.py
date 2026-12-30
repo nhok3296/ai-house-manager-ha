@@ -29,12 +29,13 @@ class HAWebSocketClient:
         reconnect_max_sec: float = 60.0,
         heartbeat_sec: float = 30.0,
         event_types: tuple[str, ...] | list[str] = (
-            "state_changed",
             "mobile_app_notification_action",
             "zalo_bot_message",
             "zalo_bot_message_received",
             "ai_house_manager_command",
+            "state_changed",
         ),
+        subscribe_timeout_sec: float = 15.0,
     ) -> None:
         self.ws_url = self._to_ws_url(base_url)
         self._token = token
@@ -43,7 +44,13 @@ class HAWebSocketClient:
         self._reconnect_min = reconnect_min_sec
         self._reconnect_max = reconnect_max_sec
         self._heartbeat_sec = heartbeat_sec
-        self._event_types = tuple(str(e).strip() for e in event_types if str(e).strip()) or ("state_changed",)
+        self._subscribe_timeout_sec = max(1.0, float(subscribe_timeout_sec))
+        raw_types = [str(e).strip() for e in event_types if str(e).strip()]
+        if not raw_types:
+            raw_types = ["state_changed"]
+        # Always subscribe to state_changed LAST so high-volume state events don't flood earlier acks
+        non_state = [e for e in raw_types if e != "state_changed"]
+        self._event_types = tuple(non_state + (["state_changed"] if "state_changed" in raw_types else []))
 
         self._stop_event = asyncio.Event()
         self._connected = False
@@ -160,7 +167,12 @@ class HAWebSocketClient:
         if auth_resp.get("type") != "auth_ok":
             raise RuntimeError(f"HA WebSocket authentication failed: {auth_resp}")
 
-    async def _subscribe_events(self, ws: Any, event_type: str) -> None:
+    async def _subscribe_events(
+        self,
+        ws: Any,
+        event_type: str,
+        timeout_sec: float | None = None,
+    ) -> None:
         sub_id = self._next_id()
         await ws.send(
             json.dumps(
@@ -171,13 +183,21 @@ class HAWebSocketClient:
                 }
             )
         )
-        for _ in range(5):
-            ack = json.loads(await ws.recv())
-            if ack.get("id") == sub_id or ack.get("type") == "result":
+        eff_timeout = float(timeout_sec) if timeout_sec is not None else self._subscribe_timeout_sec
+        deadline = time.monotonic() + eff_timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"Timed out waiting for subscribe ack for {event_type}")
+            try:
+                raw_msg = await asyncio.wait_for(ws.recv(), timeout=remaining)
+            except asyncio.TimeoutError as exc:
+                raise RuntimeError(f"Timed out waiting for subscribe ack for {event_type}") from exc
+            ack = json.loads(raw_msg)
+            if ack.get("type") == "result" and ack.get("id") == sub_id:
                 if not ack.get("success", False):
                     raise RuntimeError(f"Failed to subscribe to {event_type}: {ack}")
                 return
-        raise RuntimeError(f"Did not receive subscribe ack for {event_type}")
 
     async def _app_ping_loop(self, ws: Any) -> None:
         """Send periodic HA application-level ping so quiet nights never trigger false stale-WS warnings."""
