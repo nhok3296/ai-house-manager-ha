@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.2.0 — Memory Lifecycle Toggle UI/API & HA Ingress Admin Bootstrap
+- **Nút Bật/Tắt Vòng đời Trí nhớ (`index.html`, `routes.py`)**:
+  - Thêm API `POST /memory/lifecycle/toggle` (chỉ `Human Admin`) và nút **Bật trí nhớ / Tắt trí nhớ** ngay trên giao diện Giám sát Vòng đời Trí nhớ, lưu bền vững `memory_lifecycle.enabled` vào `settings.yaml`.
+- **Tự nhận HA Admin qua Ingress làm Chủ nhà khởi tạo (`cognitive_routes.py`, `settings.yaml`)**:
+  - Bật `provenance.trust_ingress_user_header: true`, hỗ trợ cả `X-Hass-User-ID` và `X-Remote-User-Id` từ HA Supervisor Ingress.
+  - Khi `owner_ha_user_ids` còn trống, tài khoản HA Admin truy cập qua Ingress được cấp quyền `owner` để sử dụng nút **Xác minh** và **Bật trí nhớ** ngay từ đầu.
+- **UI Phân trang (`index.html`)**:
+  - Hiển thị phân trang client-side cho các bảng Quyết định, Lệnh điều khiển, và Nhật ký (10 dòng/trang).
+
 ## 4.1.0 — LLM Quota/503/Cooldown/Failover & Emergency Kill Switch Fail-Safe
 - **LLM Quota, Cooldown, Failover & Degraded State (`ai_brain.py`, `supervisor.py`)**:
   - Phân tích cả response body của `HTTP 503` để nhận diện lỗi quota bị upstream bọc trong 503 (tách biệt với 503 upstream tạm thời), `402`/`429` quota cooldown, và dừng xoay vòng model ngay khi gặp `401`/`403` auth error.
