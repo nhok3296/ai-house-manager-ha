@@ -5608,6 +5608,24 @@
         _mgHandlePostError(err, 'Tạo assertion');
       }
     });
+    $('btn-ml-toggle')?.addEventListener('click', async () => {
+      const btn = $('btn-ml-toggle');
+      if (!btn || !MG_STATE.canWrite) return;
+      const curEnabled = btn.dataset.enabled === '1';
+      btn.disabled = true;
+      try {
+        await api('/memory/lifecycle/toggle', {
+          method: 'POST',
+          body: JSON.stringify({ enabled: !curEnabled, persist: true }),
+        });
+        showToast(!curEnabled ? 'Đã bật vòng đời trí nhớ.' : 'Đã tắt vòng đời trí nhớ.', 'ok');
+        await Promise.all([loadMemoryLifecycleStatus(), loadOwnerCandidates(), loadAIInsights()]);
+      } catch (err) {
+        _mgHandlePostError(err, 'Bật/tắt vòng đời trí nhớ');
+      } finally {
+        btn.disabled = false;
+      }
+    });
     // Read-Only Memory Lifecycle Observability (Slice 2.4D-B)
     const ML_STATE = {
       runsOffset: 0,
@@ -5797,24 +5815,6 @@
     }
 
     $('btn-ml-refresh')?.addEventListener('click', () => refreshMemoryLifecycle(true));
-    $('btn-ml-toggle')?.addEventListener('click', async () => {
-      const btn = $('btn-ml-toggle');
-      if (!btn || !MG_STATE.canWrite) return;
-      const curEnabled = btn.dataset.enabled === '1';
-      btn.disabled = true;
-      try {
-        await api('/memory/lifecycle/toggle', {
-          method: 'POST',
-          body: JSON.stringify({ enabled: !curEnabled, persist: true }),
-        });
-        showToast(!curEnabled ? 'Đã bật vòng đời trí nhớ.' : 'Đã tắt vòng đời trí nhớ.', 'ok');
-        await Promise.all([loadMemoryLifecycleStatus(), loadOwnerCandidates(), loadAIInsights()]);
-      } catch (err) {
-        _mgHandlePostError(err, 'Bật/tắt vòng đời trí nhớ');
-      } finally {
-        btn.disabled = false;
-      }
-    });
     $('ml-runs-filter')?.addEventListener('change', (e) => {
       ML_STATE.runsFilter = e.target.value || '';
       ML_STATE.runsOffset = 0;

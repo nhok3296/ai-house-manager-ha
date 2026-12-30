@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,8 @@ def _is_valid_commit_value(val: str) -> bool:
         return False
     low = s.lower()
     if low in ("unknown", "none", f"v{APP_VERSION.lower()}", APP_VERSION.lower()):
+        return False
+    if re.fullmatch(r"v?\d+\.\d+\.\d+(?:[-+].+)?", low):
         return False
     return True
 
