@@ -1,0 +1,48 @@
+# Automation mẫu ra lệnh bằng giọng nói tiếng Việt qua Home Assistant Assist
+# Dán vào file automations.yaml hoặc tạo Automation mới trong Home Assistant.
+# Lưu ý: Cần bật Assist pipeline tiếng Việt (STT/TTS) trên Home Assistant trước khi sử dụng.
+
+alias: "Quản gia AI - Ra lệnh giọng nói qua Assist"
+description: "Nhận câu lệnh 'quản gia ...', gửi tới AI House Manager và đọc lại câu trả lời."
+mode: parallel
+max: 5
+triggers:
+  - trigger: conversation
+    command:
+      - "quản gia {yeu_cau}"
+      - "quản gia ơi {yeu_cau}"
+actions:
+  - variables:
+      req_id: "{{ context.id }}"
+      yeu_cau_text: "{{ trigger.slots.yeu_cau | default('') | trim }}"
+  - if:
+      - condition: template
+        value_template: "{{ yeu_cau_text | length == 0 }}"
+    then:
+      - set_conversation_response: "Dạ, chủ nhà cần quản gia giúp việc gì ạ?"
+      - stop: "Empty command"
+  # Dùng parallel để đảm bảo wait_for_trigger đã lắng nghe trước khi event trả lời bay về
+  - parallel:
+      - sequence:
+          - delay:
+              milliseconds: 100
+          - event: ai_house_manager_command
+            event_data:
+              request_id: "{{ req_id }}"
+              text: "{{ yeu_cau_text }}"
+      - sequence:
+          - wait_for_trigger:
+              - trigger: event
+                event_type: ai_house_manager_reply
+                event_data:
+                  request_id: "{{ req_id }}"
+            timeout:
+              seconds: 20
+            continue_on_timeout: true
+          - if:
+              - condition: template
+                value_template: "{{ wait.trigger is none }}"
+            then:
+              - set_conversation_response: "Xin lỗi, quản gia AI phản hồi quá thời gian chờ. Vui lòng thử lại sau ạ."
+            else:
+              - set_conversation_response: "{{ wait.trigger.event.data.reply | default('Đã xử lý xong ạ.') }}"

@@ -82,6 +82,7 @@ class EventEngine:
         self._batch_task: asyncio.Task[None] | None = None
         self._batch_callbacks: list[BatchCallback] = []
         self._state_listeners: list[Callable[[str, dict[str, Any]], Awaitable[None]]] = []
+        self._custom_event_handlers: dict[str, list[Callable[[dict[str, Any]], Awaitable[None]]]] = {}
         self._entity_filter_checker: Callable[[str, dict[str, Any]], bool] | None = None
         self._raw_state_recorder: Callable[[str, dict[str, Any]], None] | None = None
 
@@ -180,10 +181,28 @@ class EventEngine:
         items = list(self._recent_events)[-limit:]
         return [e.to_dict() for e in reversed(items)]
 
+    def register_event_handler(
+        self,
+        event_type: str,
+        callback: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        """Register an async handler for non-state_changed HA WebSocket events."""
+        key = str(event_type or "").strip()
+        if not key:
+            return
+        self._custom_event_handlers.setdefault(key, []).append(callback)
+
     async def process_raw_event(self, ha_event: dict[str, Any]) -> NormalizedEvent | None:
         """Process a raw HA WebSocket event payload."""
         self.stats["received"] += 1
         ev_type = ha_event.get("event_type")
+        if ev_type in self._custom_event_handlers:
+            for cb in self._custom_event_handlers[ev_type]:
+                try:
+                    await cb(ha_event)
+                except Exception:
+                    logger.exception("Error in custom event handler for %s", ev_type)
+            return None
         if ev_type in ("automation_triggered", "script_started"):
             ev_ctx = ha_event.get("context")
             if isinstance(ev_ctx, dict):

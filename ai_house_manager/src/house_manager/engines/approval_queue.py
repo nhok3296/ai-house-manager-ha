@@ -354,6 +354,40 @@ class ApprovalQueue:
             except Exception as exc:
                 logger.debug("Could not send Zalo reminder for approval %s: %s", item_id, exc)
 
+        # 5a: Send actionable Mobile App push notification with ID + payload hash prefix
+        ha_client = getattr(self._gateway, "_ha", None) or getattr(self._notifier, "_ha", None)
+        if ha_client is not None and hasattr(ha_client, "get_services") and hasattr(ha_client, "call_service"):
+            try:
+                services = await ha_client.get_services()
+                mobile_srvs: list[str] = []
+                for svc_entry in services or []:
+                    if isinstance(svc_entry, dict) and str(svc_entry.get("domain") or "").lower() == "notify":
+                        srvs = svc_entry.get("services")
+                        if isinstance(srvs, dict):
+                            for sname in srvs.keys():
+                                s = str(sname or "").strip()
+                                if s.startswith("mobile_app_") and s not in mobile_srvs:
+                                    mobile_srvs.append(s)
+                hash_prefix = payload_hash[:12]
+                for msrv in mobile_srvs:
+                    await ha_client.call_service(
+                        "notify",
+                        msrv,
+                        {
+                            "title": "🟡 Quản gia có đề xuất chờ duyệt",
+                            "message": f"{summary} ({risk_tier})",
+                            "data": {
+                                "tag": f"approval_{item_id}",
+                                "actions": [
+                                    {"action": f"APPROVE_{item_id}_{hash_prefix}", "title": "Duyệt"},
+                                    {"action": f"REJECT_{item_id}_{hash_prefix}", "title": "Từ chối"},
+                                ],
+                            },
+                        },
+                    )
+            except Exception as exc:
+                logger.debug("Could not send mobile_app approval push for %s: %s", item_id, exc)
+
         return item
 
     async def get_item(self, approval_id: str, *, now_ts: float | None = None) -> dict[str, Any] | None:

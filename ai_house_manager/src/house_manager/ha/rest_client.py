@@ -207,6 +207,22 @@ class HARestClient:
                 raise
         return []
 
+    async def fire_event(
+        self,
+        event_type: str,
+        event_data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Fire a Home Assistant event via POST /api/events/{event_type}."""
+        client = await self._get_client()
+        resp = await client.post(
+            f"/api/events/{event_type}",
+            json=event_data or {},
+            timeout=max(float(self._timeout), 15.0),
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, dict) else {"result": data}
+
     async def get_camera_snapshot(self, camera_entity_id: str) -> bytes:
         """Fetch raw JPEG bytes from Home Assistant camera_proxy with stale-socket retry."""
         for attempt in range(2):

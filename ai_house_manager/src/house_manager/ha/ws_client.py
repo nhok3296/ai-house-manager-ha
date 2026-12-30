@@ -28,6 +28,13 @@ class HAWebSocketClient:
         reconnect_min_sec: float = 2.0,
         reconnect_max_sec: float = 60.0,
         heartbeat_sec: float = 30.0,
+        event_types: tuple[str, ...] | list[str] = (
+            "state_changed",
+            "mobile_app_notification_action",
+            "zalo_bot_message",
+            "zalo_bot_message_received",
+            "ai_house_manager_command",
+        ),
     ) -> None:
         self.ws_url = self._to_ws_url(base_url)
         self._token = token
@@ -36,6 +43,7 @@ class HAWebSocketClient:
         self._reconnect_min = reconnect_min_sec
         self._reconnect_max = reconnect_max_sec
         self._heartbeat_sec = heartbeat_sec
+        self._event_types = tuple(str(e).strip() for e in event_types if str(e).strip()) or ("state_changed",)
 
         self._stop_event = asyncio.Event()
         self._connected = False
@@ -98,7 +106,8 @@ class HAWebSocketClient:
                     max_size=10 * 1024 * 1024,
                 ) as ws:
                     await self._authenticate(ws)
-                    await self._subscribe_events(ws, "state_changed")
+                    for ev_type in self._event_types:
+                        await self._subscribe_events(ws, ev_type)
                     self._connected = True
                     self._last_message_ts = time.time()
                     backoff = self._reconnect_min

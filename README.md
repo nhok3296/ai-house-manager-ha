@@ -67,3 +67,13 @@ Repository Add-on chính thức cho **Home Assistant OS / Supervised**, giúp ch
 
 ## Lưu trữ bền vững & Sao lưu
 - Database SQLite lưu tại `/data/house_manager.db` và cấu hình nhà lưu tại `/data/config/` (`house_profile.yaml`, `settings.yaml`, `policies.yaml`) — tự động đi kèm **Home Assistant Backup** và không bị ghi đè khi cập nhật Add-on.
+
+## Giao tiếp hai chiều & Giọng nói (v4.3+)
+- **Duyệt trên điện thoại (`mobile_app_notification_action`)**: Thông báo đề xuất chờ duyệt gửi kèm nút **Duyệt / Từ chối** có ID và mã băm SHA-256. Chỉ chấp nhận hành động từ `context.user_id` nằm trong `owner_ha_user_ids`.
+- **Nhắn Zalo hai chiều (`zalo_bot_message` / `zalo_bot_message_received`)**:
+  - Khai báo `zalo_allowed_chat_ids` trong cấu hình Add-on để cho phép chat với quản gia (để trống = từ chối tất cả).
+  - Khai báo `zalo_owner_chat_ids` để cho phép duyệt/từ chối đề xuất qua tin nhắn Zalo (`duyệt apr_...`, `từ chối apr_...`).
+- **Ra lệnh bằng giọng nói qua Assist**:
+  - File automation mẫu đặt tại [`ai_house_manager/docs/assist_voice_automation.yaml`](ai_house_manager/docs/assist_voice_automation.yaml) (dùng sentence trigger `quản gia {yeu_cau}` → `ai_house_manager_command` → chờ `ai_house_manager_reply` theo `request_id`).
+  - Lệnh giọng nói được xử lý ở chế độ ẩn danh (`chat_ai_extracted`), không có quyền tự duyệt; mọi hành động nhạy cảm đều vào hàng đợi duyệt.
+  - **Lưu ý pipeline tiếng Việt**: Chưa kiểm chứng thực tế trên pipeline STT/TTS tiếng Việt thật (như Whisper / Google Cloud / FPT / Viettel STT + TTS) trong môi trường dev; cần kiểm tra trực tiếp trên Home Assistant Assist của gia đình sau khi cài automation mẫu.

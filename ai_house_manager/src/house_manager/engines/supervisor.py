@@ -39,6 +39,7 @@ from house_manager.engines.notifier import CAMERA_LABELS, ZaloNotifier
 from house_manager.version import APP_VERSION, get_build_commit, get_build_info
 from house_manager.engines.planning_engine import PlanningEngine
 from house_manager.engines.hazard_monitor import HazardMonitor
+from house_manager.engines.two_way_comms import TwoWayCommsEngine
 from house_manager.engines.policy_engine import (
     ProposedAction,
     normalize_autonomy_mode,
@@ -202,6 +203,7 @@ class Supervisor:
             memory_engine=self.memory_engine,
             settings=self.config.settings,
         )
+        self.two_way_comms = TwoWayCommsEngine(self)
         # Phase 1.5: Selective Cognitive Router, Epistemic Chat Context Builder & Thin Orchestrator
         self.cognitive_router = CognitiveRouter()
         self.chat_context_builder = ChatContextBuilder(self)

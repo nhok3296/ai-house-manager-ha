@@ -93,6 +93,8 @@ notifications:
   notify_on_anomaly: true
   notify_on_startup: false
   dedup_sec: 15
+  zalo_allowed_chat_ids: []
+  zalo_owner_chat_ids: []
 
 butler_voice:
   enabled: true

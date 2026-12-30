@@ -86,6 +86,7 @@ class AppConfig:
         cfg_dir = self.config_dir
         self.settings = load_yaml(cfg_dir / "settings.yaml")
         self._merge_owner_ha_user_ids_env()
+        self._merge_zalo_chat_ids_env()
         self.policies = load_yaml(cfg_dir / "policies.yaml")
         self.entities = load_yaml(cfg_dir / "entities.yaml")
         self.house_profile = load_yaml(cfg_dir / "house_profile.yaml")
@@ -116,6 +117,32 @@ class AppConfig:
                 merged.append(uid)
         prov["owner_ha_user_ids"] = merged
         prov["trust_ingress_user_header"] = True
+
+    def _merge_zalo_chat_ids_env(self) -> None:
+        notif = self.settings.get("notifications")
+        if not isinstance(notif, dict):
+            notif = {}
+            self.settings["notifications"] = notif
+        for env_key, cfg_key in (
+            ("ZALO_ALLOWED_CHAT_IDS", "zalo_allowed_chat_ids"),
+            ("ZALO_OWNER_CHAT_IDS", "zalo_owner_chat_ids"),
+        ):
+            raw_env = os.getenv(env_key, "").strip()
+            if not raw_env:
+                continue
+            try:
+                loaded = json.loads(raw_env) if raw_env.startswith("[") else raw_env.split(",")
+                parsed = [str(x).strip() for x in loaded if isinstance(x, str) and str(x).strip()] if isinstance(loaded, list) else []
+            except Exception:
+                parsed = [x.strip() for x in raw_env.split(",") if x.strip()]
+            if not parsed:
+                continue
+            existing = notif.get(cfg_key)
+            merged = [str(x).strip() for x in existing if isinstance(x, str) and str(x).strip()] if isinstance(existing, list) else []
+            for cid in parsed:
+                if cid not in merged:
+                    merged.append(cid)
+            notif[cfg_key] = merged
 
     @property
     def is_ha_addon(self) -> bool:

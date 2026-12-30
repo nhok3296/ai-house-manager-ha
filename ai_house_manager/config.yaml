@@ -39,6 +39,8 @@ options:
   ha_url_override: ""
   ha_token_override: ""
   zalo_enabled: true
+  zalo_allowed_chat_ids: []
+  zalo_owner_chat_ids: []
   owner_ha_user_ids: []
   api_secret_token: ""
   log_level: "INFO"
@@ -61,6 +63,10 @@ schema:
   ha_url_override: "str?"
   ha_token_override: "password?"
   zalo_enabled: "bool"
+  zalo_allowed_chat_ids:
+    - "str"
+  zalo_owner_chat_ids:
+    - "str"
   owner_ha_user_ids:
     - "str"
   api_secret_token: "password?"
