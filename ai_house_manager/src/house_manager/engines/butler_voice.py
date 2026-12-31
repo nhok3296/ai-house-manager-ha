@@ -388,6 +388,7 @@ class ButlerVoiceEngine:
         required_substrings: list[str] | None = None,
         now_dt: datetime.datetime | None = None,
         force_ai: bool = False,
+        target_person: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Rewrite base_message into fresh, natural, context-aware Vietnamese via AI, with fast safe fallback."""
         base = (base_message or "").strip()
@@ -443,6 +444,10 @@ class ButlerVoiceEngine:
             ctx_parts.append(f"Ngoài trời: {ctx['outdoor_temp_c']}°C ({ctx.get('weather', '')})")
         if ctx.get("members_home"):
             ctx_parts.append(f"Đang ở nhà: {ctx['members_home']}")
+        if target_person:
+            ctx_parts.append(
+                f"Người nhận nhắc nhở: {target_person} (CHỈ nhắc đúng người này, tuyệt đối không đổi sang thành viên khác)"
+            )
 
         recent_block = ""
         if recent:

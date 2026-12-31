@@ -680,6 +680,7 @@ class ButlerUtilitiesEngine:
         scenario: str = "tts_generic",
         required_substrings: list[str] | None = None,
         skip_ai_voice: bool = False,
+        target_person: str | None = None,
     ) -> bool:
         """Speak natural Vietnamese notice on configured HA TTS speaker when family is home."""
         if not force and not self.is_enabled("google_home_tts", True):
@@ -714,6 +715,7 @@ class ButlerUtilitiesEngine:
                     channel="tts",
                     required_substrings=required_substrings,
                     now_dt=now_dt,
+                    target_person=target_person,
                 )
             except Exception as exc:
                 logger.debug("TTS ButlerVoiceEngine compose skipped (%s): %s", scenario, exc)
@@ -3217,9 +3219,29 @@ class ButlerUtilitiesEngine:
                 continue
 
             person_eid = str(rcfg.get("person_entity") or "").strip()
+            members_map = (self._sup.config.house_profile.get("house") or {}).get("members") or {}
+            target_name = str(members_map.get(person_eid) or "").strip() if person_eid else ""
+            if not target_name and person_eid:
+                st_p = self._sup.context_engine.get_state(person_eid) or {}
+                target_name = str((st_p.get("attributes") or {}).get("friendly_name") or "").strip()
+
             tts_msg = str(rcfg.get("tts_message") or "Đến giờ uống thuốc rồi ạ!").strip()
             zalo_title = str(rcfg.get("zalo_title") or "💊 Nhắc uống thuốc").strip()
             zalo_msg = str(rcfg.get("zalo_message") or f"Dạ đã đến {rcfg['time']}, em nhắc uống thuốc đúng giờ ạ!").strip()
+
+            def _med_req(text_val: str) -> list[str] | None:
+                reqs: list[str] = []
+                low_t = text_val.lower()
+                if target_name:
+                    if target_name.lower() in low_t:
+                        reqs.append(target_name)
+                    else:
+                        first_tok = target_name.split()[0]
+                        if first_tok and first_tok.lower() in low_t:
+                            reqs.append(first_tok)
+                if "uống thuốc" in low_t:
+                    reqs.append("uống thuốc")
+                return reqs or None
 
             person_home = (
                 not person_eid
@@ -3230,7 +3252,8 @@ class ButlerUtilitiesEngine:
                     tts_msg,
                     now_dt=now_dt,
                     scenario="medicine",
-                    skip_ai_voice=True,
+                    required_substrings=_med_req(tts_msg),
+                    target_person=target_name or None,
                 )
                 if spoken:
                     fired.append("medicine_tts")
@@ -3239,8 +3262,8 @@ class ButlerUtilitiesEngine:
                         title=f"{zalo_title} (giờ ngủ trưa)",
                         message=zalo_msg,
                         scenario="medicine",
-                        required_substrings=["uống thuốc"] if "uống thuốc" in zalo_msg.lower() else None,
-                        skip_ai_voice=True,
+                        required_substrings=_med_req(zalo_msg),
+                        target_person=target_name or None,
                         mirror_tts=False,
                         now_dt=now_dt,
                     )
@@ -3253,8 +3276,8 @@ class ButlerUtilitiesEngine:
                         title=zalo_title,
                         message=zalo_msg,
                         scenario="medicine",
-                        required_substrings=["uống thuốc"] if "uống thuốc" in zalo_msg.lower() else None,
-                        skip_ai_voice=True,
+                        required_substrings=_med_req(zalo_msg),
+                        target_person=target_name or None,
                         mirror_tts=False,
                         now_dt=now_dt,
                     )

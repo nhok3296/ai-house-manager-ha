@@ -120,6 +120,7 @@ class ZaloNotifier:
         now_dt: datetime.datetime | None = None,
         topic_key: str | None = None,
         dedup_sec: float | None = None,
+        target_person: str | None = None,
     ) -> bool:
         """Send a natural butler message to Zalo through Home Assistant (with topic_key dedup & optional speaker mirror)."""
         if _is_forbidden_device_monitoring_dispatch(scenario, topic_key):
@@ -154,6 +155,7 @@ class ZaloNotifier:
                     channel="zalo",
                     required_substrings=required_substrings,
                     now_dt=now_dt,
+                    target_person=target_person,
                 )
             except Exception as exc:
                 logger.debug("ButlerVoiceEngine compose skipped (%s): %s", scenario, exc)

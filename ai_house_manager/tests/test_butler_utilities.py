@@ -796,8 +796,9 @@ async def test_camera_occupancy_rechecks_after_context_protection_block(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_medicine_reminder_preserves_exact_person_without_ai_rewrite(tmp_path: Path) -> None:
+async def test_medicine_reminder_passes_target_person_to_ai_voice_and_enforces_guardrail(tmp_path: Path) -> None:
     import datetime as _dt
+    from house_manager.engines.butler_voice import ButlerVoiceEngine
 
     states = _base_states() + [
         {"entity_id": "person.thuan", "state": "not_home", "attributes": {"friendly_name": "Mẹ Thuận"}},
@@ -822,15 +823,24 @@ async def test_medicine_reminder_preserves_exact_person_without_ai_rewrite(tmp_p
         ]
         sup.context_engine.load_all_states(states)
 
-        class _BadVoice:
-            async def compose(self, **_kw):
-                raise AssertionError("Medicine reminder must NOT call AI voice_engine.compose")
+        seen_prompts: list[str] = []
 
-        sup.voice_engine = _BadVoice()  # type: ignore[assignment]
-        sup.notifier.attach_voice(sup.voice_engine)
+        class _FakeBrain:
+            has_healthy_provider = True
+
+            async def generate_text(self, sys_p: str, user_p: str, **_kw):
+                seen_prompts.append(user_p)
+                # Simulate AI obeying target_person and varying naturally
+                return "Dạ Mẹ ơi, đã 07:10 rồi ạ — Mẹ nhớ uống thuốc đúng giờ nhé!", "mock"
+
+        sup.voice_engine._ai_brain = _FakeBrain()  # type: ignore[assignment]
+        sup.voice_engine.enabled = True
+        sup.voice_engine.use_ai_generation = True
 
         res = await sup.utilities.tick(now_dt=_dt.datetime(2026, 12, 31, 7, 10), now_ts=1000.0)
         assert "medicine_zalo" in (res.get("morning_routines") or [])
+        assert len(seen_prompts) == 1
+        assert "Người nhận nhắc nhở: Mẹ Thuận" in seen_prompts[0]
         zalo_calls = [c for c in ha.calls if c[0] == "zalo_bot" and c[1] == "send_message"]
         assert len(zalo_calls) == 1
         msg = zalo_calls[0][2]["message"]
