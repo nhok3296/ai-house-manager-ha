@@ -634,3 +634,18 @@ async def test_night_bedroom_sleep_protection_blocks_autonomous_fan_turn_off(
         assert verdict_user.allowed is True
     finally:
         await mem.close()
+
+
+def test_action_gateway_fan_verify_timeout_allows_10s_template_delay() -> None:
+    from house_manager.engines.action_gateway import ActionGateway
+    from house_manager.engines.context_engine import ContextEngine
+    from house_manager.engines.policy_engine import PolicyEngine
+    from house_manager.ha.rest_client import HARestClient
+
+    gw = ActionGateway(
+        HARestClient("http://ha.local:8123", "tok"),
+        PolicyEngine({}),
+        ContextEngine(),
+        verify_timeout_sec=6.0,
+    )
+    assert gw._verify_fan_timeout >= 18.0

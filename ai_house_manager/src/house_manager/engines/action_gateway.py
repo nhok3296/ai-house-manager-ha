@@ -133,6 +133,10 @@ class ActionGateway:
             if verify_cover_timeout_sec is not None
             else (max(verify_timeout_sec, 25.0) if verify_timeout_sec >= 1.0 else verify_timeout_sec)
         )
+        # Template fans with delayed switch-off scripts (e.g. ~10s+) need longer verification window
+        self._verify_fan_timeout = (
+            max(verify_timeout_sec, 18.0) if verify_timeout_sec >= 1.0 else verify_timeout_sec
+        )
         self._memory: Any = None
         self._notifier: Any = None
         self._audit_logger: Any = None
@@ -1141,8 +1145,13 @@ class ActionGateway:
         before_obj: dict[str, Any] | None = None,
     ) -> tuple[bool, str | None]:
         assert action.entity_id is not None
-        timeout = self._verify_cover_timeout if action.domain == "cover" else self._verify_timeout
-        poll_interval = max(self._verify_poll, 1.0) if (action.domain == "cover" and self._verify_timeout >= 1.0) else self._verify_poll
+        if action.domain == "cover":
+            timeout = self._verify_cover_timeout
+        elif action.domain == "fan":
+            timeout = self._verify_fan_timeout
+        else:
+            timeout = self._verify_timeout
+        poll_interval = max(self._verify_poll, 1.0) if (action.domain in ("cover", "fan") and self._verify_timeout >= 1.0) else self._verify_poll
         deadline = time.time() + timeout
         last_state: str | None = None
 
