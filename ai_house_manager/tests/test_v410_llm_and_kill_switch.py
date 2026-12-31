@@ -518,15 +518,28 @@ async def test_ninerouter_auto_uses_all_live_catalog_models(monkeypatch: pytest.
             "agnes/agnes-image-2.0-flash",
             "agnes/agnes-video-2.5",
             "agnes/agnes-sys1-1.0",
+            "agnes/agnes-2.5-flash",
+            "cf/@cf/meta/llama-3.1-8b-instruct-awq",
+            "bpm/deepseek-v4-flash-260425",
+            "af/kimi-k2.7-code",
         }
 
     monkeypatch.setattr(brain, "_get_9r_catalog", _fake_catalog)
     cands = await brain._pick_ninerouter_candidates("text")
     assert cands[0] == "auto"
     assert "custom/new-fast-model" in cands
-    assert "if/qwen3-coder" in cands
     assert "gemini/gemini-3.1-flash-lite" in cands
-    for bad in ("tts-1", "whisper-large", "agnes/agnes-image-2.0-flash", "agnes/agnes-video-2.5", "agnes/agnes-sys1-1.0"):
+    for bad in (
+        "tts-1",
+        "whisper-large",
+        "agnes/agnes-image-2.0-flash",
+        "agnes/agnes-video-2.5",
+        "agnes/agnes-sys1-1.0",
+        "agnes/agnes-2.5-flash",
+        "cf/@cf/meta/llama-3.1-8b-instruct-awq",
+        "bpm/deepseek-v4-flash-260425",
+        "af/kimi-k2.7-code",
+    ):
         assert bad not in cands
 
 

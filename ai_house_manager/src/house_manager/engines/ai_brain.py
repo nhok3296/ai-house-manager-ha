@@ -721,14 +721,36 @@ class AIBrain:
             "speech",
             "rerank",
             "moderation",
+            "ocr",
+            "voxtral",
+            "realtime",
+            "search-api",
+            "codestral",
+            "-code",
+            "-coder",
+            "safeguard",
+            "prompt-guard",
+            "orpheus",
+            "allam-",
+            "ministral-3b",
+            "agnes/",
+            "bpm/",
+            "muse/",
+            "cf/",
+            "hitem3d",
+            "hyper3d",
+            "seedream",
+            "seedance",
+            "sam-",
         )
         if catalog:
             valid_catalog = [m for m in sorted(catalog) if not any(x in m.lower() for x in excluded)]
             if is_auto:
-                # Use all healthy models exposed by 9Router (preferring 'auto' if exposed, then configured pool order, then all remaining catalog models)
+                # Use healthy Vietnamese-capable models exposed by 9Router
                 merged: list[str] = []
-                if "auto" in catalog:
-                    merged.append("auto")
+                for auto_alias in ("auto", "kr/auto"):
+                    if auto_alias in catalog and auto_alias not in merged:
+                        merged.append(auto_alias)
                 for m in pool:
                     if m in valid_catalog and m not in merged:
                         merged.append(m)
