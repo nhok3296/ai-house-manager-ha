@@ -42,8 +42,14 @@ _ENTITY_ID_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Reject CJK (Chinese/Japanese/Korean) and Cyrillic leaks from multilingual fallback models like qwen2.5
-_FOREIGN_SCRIPT_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff]")
+# Reject CJK, Cyrillic, Thai, Arabic, Devanagari, Lao, Khmer, Myanmar leaks from multilingual models
+_FOREIGN_SCRIPT_RE = re.compile(
+    r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0e00-\u0e7f\u0e80-\u0eff\u0600-\u06ff\u0900-\u097f\u1780-\u17ff\u1000-\u109f]"
+)
+_VIETNAMESE_DIACRITIC_RE = re.compile(
+    r"[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]",
+    re.IGNORECASE,
+)
 
 _FEMALE_ROLE_RE = re.compile(r"\b(?:mẹ|má|bà|cô|chị|vợ|dì|mợ|thím|nữ)\b", re.IGNORECASE)
 _MALE_ROLE_RE = re.compile(r"\b(?:bố|ba|cha|ông|chú|cậu|anh|chồng|nam)\b", re.IGNORECASE)
@@ -359,6 +365,8 @@ class ButlerVoiceEngine:
         if _ENTITY_ID_RE.search(candidate):
             return False
         if _FOREIGN_SCRIPT_RE.search(candidate):
+            return False
+        if len(candidate) >= 15 and not _VIETNAMESE_DIACRITIC_RE.search(candidate):
             return False
         if self._has_wrong_member_title(candidate, member_records):
             return False

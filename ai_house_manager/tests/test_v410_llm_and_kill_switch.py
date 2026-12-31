@@ -561,3 +561,23 @@ async def test_primary_remote_timeout_configurable_via_api_and_persists(
         assert sup.ai_brain.primary_remote_timeout_sec == 60.0
     finally:
         await mem.close()
+
+
+def test_foreign_script_and_english_rejected_by_voice_and_vision() -> None:
+    from house_manager.engines.butler_voice import ButlerVoiceEngine
+
+    ve = ButlerVoiceEngine()
+    base = "Dạ cả nhà đi vắng nên em tắt đèn giúp cho tiết kiệm điện ạ."
+    assert ve._validate_candidate("เดินอยู่ในบ้านครับ", base, "zalo") is False
+    assert ve._validate_candidate("Turned off the kitchen light for you.", base, "zalo") is False
+    assert ve._validate_candidate("Dạ em vừa tắt đèn bếp giúp cả nhà rồi ạ.", base, "zalo") is True
+
+    vis = AIBrain._parse_vision_result(
+        "phong_khach",
+        '{"has_real_person": true, "suspicious": false, "confidence": 0.9, "activity": "เดินอยู่ในบ้าน", "reason": "Person walking inside"}',
+        "9router",
+        "mock",
+        False,
+    )
+    assert vis.activity == "Đã kiểm tra hình ảnh camera"
+    assert vis.reason == "Đã phân tích khung hình camera thực tế."

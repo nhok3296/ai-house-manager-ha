@@ -17,8 +17,14 @@ from house_manager.engines.policy_engine import ProposedAction
 
 logger = logging.getLogger(__name__)
 
-# Reject/sanitize CJK (Chinese/Japanese/Korean) and Cyrillic leaks from multilingual fallback LLMs (e.g. qwen2.5)
-_FOREIGN_SCRIPT_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff]")
+# Reject/sanitize CJK, Cyrillic, Thai, Arabic, Devanagari, Lao, Khmer, Myanmar leaks from multilingual fallback LLMs
+_FOREIGN_SCRIPT_RE = re.compile(
+    r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0e00-\u0e7f\u0e80-\u0eff\u0600-\u06ff\u0900-\u097f\u1780-\u17ff\u1000-\u109f]"
+)
+_VIETNAMESE_DIACRITIC_RE = re.compile(
+    r"[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]",
+    re.IGNORECASE,
+)
 
 QUOTA_ERROR_KEYWORDS = (
     "quota",
@@ -1706,11 +1712,11 @@ class AIBrain:
         except (TypeError, ValueError):
             conf = 0.0
 
-        activity_str = str(parsed.get("activity", ""))
-        reason_str = str(parsed.get("reason", ""))
-        if _FOREIGN_SCRIPT_RE.search(activity_str):
+        activity_str = str(parsed.get("activity", "")).strip()
+        reason_str = str(parsed.get("reason", "")).strip()
+        if not activity_str or _FOREIGN_SCRIPT_RE.search(activity_str) or (len(activity_str) >= 20 and not _VIETNAMESE_DIACRITIC_RE.search(activity_str)):
             activity_str = "Đã kiểm tra hình ảnh camera"
-        if _FOREIGN_SCRIPT_RE.search(reason_str):
+        if not reason_str or _FOREIGN_SCRIPT_RE.search(reason_str) or (len(reason_str) >= 20 and not _VIETNAMESE_DIACRITIC_RE.search(reason_str)):
             reason_str = "Đã phân tích khung hình camera thực tế."
 
         return VisionVerificationResult(
@@ -1866,7 +1872,7 @@ class AIBrain:
                     self._fallback_reason = None
                 parsed = self._try_parse_json_object(raw) or {}
                 reply = str(parsed.get("reply") or "").strip()
-                if not reply or _FOREIGN_SCRIPT_RE.search(reply):
+                if not reply or _FOREIGN_SCRIPT_RE.search(reply) or (len(reply) >= 20 and not _VIETNAMESE_DIACRITIC_RE.search(reply)):
                     reply = "Dạ em đã kiểm tra dữ liệu thực tế của ngôi nhà, bạn cần em hỗ trợ kiểm tra mục nào cụ thể hơn không ạ?"
                 plan = self._parse_plan("butler_chat", json.dumps({"summary": reply, "actions": parsed.get("actions") or []}, ensure_ascii=False))
                 v_cam = parsed.get("verify_camera")
