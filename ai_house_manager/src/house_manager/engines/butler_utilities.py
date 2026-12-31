@@ -679,6 +679,7 @@ class ButlerUtilitiesEngine:
         priority: bool = False,
         scenario: str = "tts_generic",
         required_substrings: list[str] | None = None,
+        skip_ai_voice: bool = False,
     ) -> bool:
         """Speak natural Vietnamese notice on configured HA TTS speaker when family is home."""
         if not force and not self.is_enabled("google_home_tts", True):
@@ -705,7 +706,7 @@ class ButlerUtilitiesEngine:
 
         spoken_message = message
         voice = getattr(self._sup, "voice_engine", None)
-        if voice is not None:
+        if voice is not None and not skip_ai_voice:
             try:
                 spoken_message, _ = await voice.compose(
                     scenario=scenario,
@@ -3229,6 +3230,7 @@ class ButlerUtilitiesEngine:
                     tts_msg,
                     now_dt=now_dt,
                     scenario="medicine",
+                    skip_ai_voice=True,
                 )
                 if spoken:
                     fired.append("medicine_tts")
@@ -3238,6 +3240,7 @@ class ButlerUtilitiesEngine:
                         message=zalo_msg,
                         scenario="medicine",
                         required_substrings=["uống thuốc"] if "uống thuốc" in zalo_msg.lower() else None,
+                        skip_ai_voice=True,
                         mirror_tts=False,
                         now_dt=now_dt,
                     )
@@ -3251,6 +3254,7 @@ class ButlerUtilitiesEngine:
                         message=zalo_msg,
                         scenario="medicine",
                         required_substrings=["uống thuốc"] if "uống thuốc" in zalo_msg.lower() else None,
+                        skip_ai_voice=True,
                         mirror_tts=False,
                         now_dt=now_dt,
                     )

@@ -793,3 +793,48 @@ async def test_camera_occupancy_rechecks_after_context_protection_block(tmp_path
         assert ha.states["light.den_downlight_san_xe"]["state"] == "off"
     finally:
         await sup.memory_engine.close()
+
+
+@pytest.mark.asyncio
+async def test_medicine_reminder_preserves_exact_person_without_ai_rewrite(tmp_path: Path) -> None:
+    import datetime as _dt
+
+    states = _base_states() + [
+        {"entity_id": "person.thuan", "state": "not_home", "attributes": {"friendly_name": "Mẹ Thuận"}},
+        {"entity_id": "person.uyen", "state": "home", "attributes": {"friendly_name": "Chị Uyên"}},
+        {"entity_id": "person.thu", "state": "home", "attributes": {"friendly_name": "Chị Thư"}},
+    ]
+    sup, ha = await _make_supervisor(tmp_path, states)
+    try:
+        sup.config.house_profile.setdefault("house", {})["members"] = {
+            "person.thuan": "Mẹ Thuận",
+            "person.uyen": "Chị Uyên",
+            "person.thu": "Chị Thư",
+        }
+        sup.config.house_profile["house"].setdefault("routines_entities", {})["medicine_reminders"] = [
+            {
+                "time": "07:10",
+                "person_entity": "person.thuan",
+                "tts_message": "Uống thuốc đi mẹ êiii",
+                "zalo_title": "💊 Nhắc Mẹ uống thuốc",
+                "zalo_message": "Dạ đã đến 07:10 mà em thấy Mẹ không ở nhà nên em nhắn qua Zalo nhắc Mẹ uống thuốc đúng giờ ạ!",
+            }
+        ]
+        sup.context_engine.load_all_states(states)
+
+        class _BadVoice:
+            async def compose(self, **_kw):
+                raise AssertionError("Medicine reminder must NOT call AI voice_engine.compose")
+
+        sup.voice_engine = _BadVoice()  # type: ignore[assignment]
+        sup.notifier.attach_voice(sup.voice_engine)
+
+        res = await sup.utilities.tick(now_dt=_dt.datetime(2026, 12, 31, 7, 10), now_ts=1000.0)
+        assert "medicine_zalo" in (res.get("morning_routines") or [])
+        zalo_calls = [c for c in ha.calls if c[0] == "zalo_bot" and c[1] == "send_message"]
+        assert len(zalo_calls) == 1
+        msg = zalo_calls[0][2]["message"]
+        assert "Mẹ" in msg
+        assert "Uyên" not in msg and "Thư" not in msg
+    finally:
+        await sup.memory_engine.close()
