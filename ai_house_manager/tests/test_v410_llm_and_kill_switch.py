@@ -515,6 +515,9 @@ async def test_ninerouter_auto_uses_all_live_catalog_models(monkeypatch: pytest.
             "if/qwen3-coder",
             "tts-1",
             "whisper-large",
+            "agnes/agnes-image-2.0-flash",
+            "agnes/agnes-video-2.5",
+            "agnes/agnes-sys1-1.0",
         }
 
     monkeypatch.setattr(brain, "_get_9r_catalog", _fake_catalog)
@@ -523,5 +526,5 @@ async def test_ninerouter_auto_uses_all_live_catalog_models(monkeypatch: pytest.
     assert "custom/new-fast-model" in cands
     assert "if/qwen3-coder" in cands
     assert "gemini/gemini-3.1-flash-lite" in cands
-    assert "tts-1" not in cands
-    assert "whisper-large" not in cands
+    for bad in ("tts-1", "whisper-large", "agnes/agnes-image-2.0-flash", "agnes/agnes-video-2.5", "agnes/agnes-sys1-1.0"):
+        assert bad not in cands

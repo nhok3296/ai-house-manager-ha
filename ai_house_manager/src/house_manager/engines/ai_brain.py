@@ -686,7 +686,32 @@ class AIBrain:
 
         catalog = await self._get_9r_catalog()
         is_auto = (not preferred) or preferred.lower() == "auto"
-        excluded = ("tts", "transcribe", "lyria", "nano-banana", "live", "genie", "computer-use", "whisper", "embedding")
+        excluded = (
+            "tts",
+            "transcribe",
+            "lyria",
+            "nano-banana",
+            "live",
+            "genie",
+            "computer-use",
+            "whisper",
+            "embedding",
+            "image",
+            "video",
+            "-sys1",
+            "dall-e",
+            "flux",
+            "sora",
+            "veo",
+            "imagen",
+            "kling",
+            "runway",
+            "midjourney",
+            "audio",
+            "speech",
+            "rerank",
+            "moderation",
+        )
         if catalog:
             valid_catalog = [m for m in sorted(catalog) if not any(x in m.lower() for x in excluded)]
             if is_auto:
@@ -729,6 +754,9 @@ class AIBrain:
 
         reason = self._classify_failure_reason(f"9router/{model}", exc)
         err_class, cd = self._classify_error_class(exc)
+        low_r = reason.lower()
+        if any(k in low_r for k in ("is an image", "is a video", "is a system one", "not a chat", "model_not_found")):
+            cd = max(cd, self.invalid_model_cooldown_sec)
         now = time.time()
         self._model_cooldowns[model] = (now + cd, reason)
         cid = get_correlation_id() or "-"

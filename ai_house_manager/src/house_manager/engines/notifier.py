@@ -325,6 +325,8 @@ class ZaloNotifier:
                     "Dạ bộ xử lý thông minh của em đang gặp chút trục trặc liên tiếp nên em tạm dừng "
                     "tự động điều chỉnh để đảm bảo an toàn, các thiết bị trong nhà vẫn hoạt động bình thường ạ."
                 ),
+                topic_key="ai_consecutive_failures",
+                dedup_sec=1800.0,
             )
 
         icon = "🚨" if severity in ("high", "critical") else "ℹ️"
