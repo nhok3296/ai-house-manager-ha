@@ -594,3 +594,43 @@ def test_foreign_script_and_english_rejected_by_voice_and_vision() -> None:
     )
     assert vis.activity == "Đã kiểm tra hình ảnh camera"
     assert vis.reason == "Đã phân tích khung hình camera thực tế."
+
+
+@pytest.mark.asyncio
+async def test_night_bedroom_sleep_protection_blocks_autonomous_fan_turn_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sup, mem, _ = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        sup.config.house_profile["rooms"] = {
+            "phong_ngu_bo_me": {
+                "name": "Phòng ngủ Bố Mẹ",
+                "members": ["person.thuan"],
+                "fans": ["fan.phongbome_fan"],
+                "sensors": ["binary_sensor.cd_wcbome_presence"],
+            }
+        }
+        sup.context_engine.load_all_states(
+            [
+                {"entity_id": "person.thuan", "state": "home", "attributes": {"friendly_name": "Mẹ Thuận"}},
+                {"entity_id": "fan.phongbome_fan", "state": "on", "attributes": {"friendly_name": "Quạt phòng Bố Mẹ"}},
+                {"entity_id": "binary_sensor.cd_wcbome_presence", "state": "off", "attributes": {"device_class": "occupancy"}},
+            ]
+        )
+        act = ProposedAction(
+            domain="fan",
+            service="turn_off",
+            entity_id="fan.phongbome_fan",
+            reason="Phòng ngủ Bố Mẹ hiện không có người ở và đã quá khuya",
+            manager="home_manager",
+        )
+        sit_ctx = {"observed_facts": {"local_hour": 1, "energy": {"offgrid_shed": False}}, "inferred_context": {"room_situations": {}}}
+        verdict = sup.context_model.evaluate_action_context(act, sit_ctx, server_origin="ai_autonomous")
+        assert verdict.allowed is False
+        assert "night_bedroom_sleep_protection" in verdict.block_reasons
+
+        # Explicit user chat / UI command is still allowed
+        verdict_user = sup.context_model.evaluate_action_context(act, sit_ctx, server_origin="chat_ai_extracted")
+        assert verdict_user.allowed is True
+    finally:
+        await mem.close()

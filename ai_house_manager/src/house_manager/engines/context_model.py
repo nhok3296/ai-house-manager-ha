@@ -1561,6 +1561,46 @@ class SituationalContextModel:
                     reason_vi=f"Bảo vệ ngữ cảnh: không tự tắt {eid} vì {'; '.join(reasons_vi)}.",
                 )
 
+        # Guard 3: Nighttime bedroom sleep protection — never let autonomous AI turn off a bedroom
+        # fan/AC at night (21:00–06:59) while the room's member is at home (presence sensors often
+        # miss sleeping people or only cover the bathroom).
+        if (
+            dom in ("fan", "climate")
+            and srv == "turn_off"
+            and eid
+            and not offgrid_emg
+            and origin != "user_preset_rule"
+        ):
+            obs = sit_ctx.get("observed_facts") or {}
+            local_hr = obs.get("local_hour")
+            if not isinstance(local_hr, (int, float)):
+                local_hr = datetime.datetime.now().hour
+            is_night_sleep = int(local_hr) >= 21 or int(local_hr) < 7
+            rid = self._entity_to_room_id(eid)
+            if is_night_sleep and rid:
+                hp = self._sup.config.house_profile or {}
+                rooms_cfg = hp.get("rooms") or (hp.get("house") or {}).get("rooms") or {}
+                rcfg = rooms_cfg.get(rid) if isinstance(rooms_cfg, dict) else None
+                if isinstance(rcfg, dict):
+                    rname = str(rcfg.get("name") or rid)
+                    members = [str(m).strip() for m in (rcfg.get("members") or []) if str(m).strip()]
+                    is_bedroom = bool(members) or any(
+                        k in rid.lower() or k in rname.lower() for k in ("ngu", "ngủ", "bedroom", "bo_me", "bome", "master")
+                    )
+                    if is_bedroom and members:
+                        any_member_home = any(
+                            str((self._sup.context_engine.get_state(m) or {}).get("state", "")).strip().lower() == "home"
+                            for m in members
+                        )
+                        if any_member_home:
+                            return ContextGuardVerdict(
+                                allowed=False,
+                                block_reasons=("night_bedroom_sleep_protection",),
+                                reason_vi=(
+                                    f"Bảo vệ giấc ngủ ban đêm: không tự tắt {eid} khi thành viên phòng {rname} đang ở nhà."
+                                ),
+                            )
+
         return ContextGuardVerdict(allowed=True)
 
     @staticmethod
