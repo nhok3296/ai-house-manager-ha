@@ -1,6 +1,6 @@
 app:
   name: "AI House Manager"
-  version: "4.3.4"
+  version: "4.3.5"
   # readonly | stage2_basic | full_auto
   default_mode: "readonly"
   bind_host: "127.0.0.1"
@@ -42,7 +42,7 @@ event_engine:
 
 llm:
   timeout_sec: 120
-  primary_remote_timeout_sec: 30
+  primary_remote_timeout_sec: 45
   temperature: 0.1
   max_tokens: 1200
   fallback_cooldown_sec: 300

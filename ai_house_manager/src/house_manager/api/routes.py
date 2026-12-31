@@ -89,6 +89,7 @@ class ProviderConfigRequest(BaseModel):
     vision_model: str | None = None
     set_as_primary: bool = True
     fallback_provider: str | None = None
+    primary_remote_timeout_sec: float | None = Field(default=None, ge=10.0, le=180.0)
 
 
 class ProviderTestRequest(BaseModel):
@@ -2533,6 +2534,7 @@ async def configure_provider(body: ProviderConfigRequest, request: Request) -> d
             vision_model=body.vision_model,
             set_as_primary=body.set_as_primary,
             fallback_provider=body.fallback_provider,
+            primary_remote_timeout_sec=body.primary_remote_timeout_sec,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2565,6 +2567,8 @@ async def configure_provider(body: ProviderConfigRequest, request: Request) -> d
                     "fallback_provider": sup.ai_brain.fallback_provider,
                     "env_baseline": sup._env_llm_baseline(),
                 }
+            if body.primary_remote_timeout_sec is not None:
+                saved["primary_remote_timeout_sec"] = sup.ai_brain.primary_remote_timeout_sec
             await sup.memory_engine.save_house_profile("runtime_overrides", saved)
         except Exception:
             pass

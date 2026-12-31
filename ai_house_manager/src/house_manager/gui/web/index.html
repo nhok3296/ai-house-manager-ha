@@ -1656,6 +1656,10 @@
                   <option value="ai_proxy_router">AI Proxy Router (:1236)</option>
                 </select>
               </div>
+              <div>
+                <label style="display:block; font-size:12px; color:var(--text-secondary); margin-bottom:4px;">Timeout mỗi lượt gọi AI (giây, 10–180)</label>
+                <input id="inp-ai-timeout" type="number" min="10" max="180" step="5" class="input mono" style="width:100%;" placeholder="45"/>
+              </div>
             </div>
             <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:12px;">
               <div id="ai-test-result" style="font-size:12px; color:var(--text-secondary); flex:1; min-width:0;">
@@ -2897,6 +2901,9 @@
       }
       if ($('inp-ai-vision')) $('inp-ai-vision').value = c.vision_model || (prov === 'ai_proxy_router' ? 'auto-vision' : prov === '9router' ? 'auto' : '');
       if ($('sel-fallback') && STATE.aiStatus) $('sel-fallback').value = STATE.aiStatus.fallback_provider || '';
+      if ($('inp-ai-timeout') && STATE.aiStatus && STATE.aiStatus.primary_remote_timeout_sec != null) {
+        $('inp-ai-timeout').value = String(Math.round(Number(STATE.aiStatus.primary_remote_timeout_sec)));
+      }
     }
 
     $('sel-provider').addEventListener('change', () => {
@@ -2923,6 +2930,10 @@
       };
       if (base_url) payload.base_url = base_url;
       if (api_key) payload.api_key = api_key;
+      const timeoutRaw = $('inp-ai-timeout') ? Number($('inp-ai-timeout').value) : NaN;
+      if (Number.isFinite(timeoutRaw) && timeoutRaw >= 10 && timeoutRaw <= 180) {
+        payload.primary_remote_timeout_sec = timeoutRaw;
+      }
       try {
         const st = await api('/model/config', {
           method: 'POST',

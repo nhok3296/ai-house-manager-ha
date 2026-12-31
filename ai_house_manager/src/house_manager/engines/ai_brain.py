@@ -485,6 +485,7 @@ class AIBrain:
         vision_model: str | None = None,
         set_as_primary: bool = False,
         fallback_provider: str | None = None,
+        primary_remote_timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         p = provider.lower().strip()
         if p not in ("9router", "ai_proxy_router", "ollama"):
@@ -526,6 +527,8 @@ class AIBrain:
         if fallback_provider is not None:
             fb = fallback_provider.lower().strip()
             self.fallback_provider = "" if fb in ("", "none", "off") or fb == self.provider else fb
+        if primary_remote_timeout_sec is not None:
+            self.primary_remote_timeout_sec = max(10.0, min(180.0, float(primary_remote_timeout_sec)))
         self.reset_fallback()
         return self.get_status()
 
@@ -657,6 +660,7 @@ class AIBrain:
             "last_used_model": self._last_used_model,
             "text_pool_size": len(self.ninerouter_text_pool),
             "vision_pool_size": len(self.ninerouter_vision_pool),
+            "primary_remote_timeout_sec": self.primary_remote_timeout_sec,
             "cooling_down_models": cooling,
             "cooling_down_providers": cooling_providers,
             "telemetry": telemetry_out,

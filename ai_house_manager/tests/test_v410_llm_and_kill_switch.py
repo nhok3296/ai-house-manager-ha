@@ -528,3 +528,36 @@ async def test_ninerouter_auto_uses_all_live_catalog_models(monkeypatch: pytest.
     assert "gemini/gemini-3.1-flash-lite" in cands
     for bad in ("tts-1", "whisper-large", "agnes/agnes-image-2.0-flash", "agnes/agnes-video-2.5", "agnes/agnes-sys1-1.0"):
         assert bad not in cands
+
+
+@pytest.mark.asyncio
+async def test_primary_remote_timeout_configurable_via_api_and_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from house_manager.api.routes import router
+
+    sup, mem, _ = await _make_supervisor(tmp_path, monkeypatch)
+    try:
+        sup.config.settings["cognitive_api_tokens"] = {"adm": {"token": "adm-tok", "role": "admin"}}
+        app = FastAPI()
+        app.include_router(router)
+        app.state.supervisor = sup
+        client = TestClient(app)
+
+        r = client.post(
+            "/model/config",
+            headers={"Authorization": "Bearer adm-tok"},
+            json={"provider": "9router", "primary_remote_timeout_sec": 60},
+        )
+        assert r.status_code == 200
+        assert r.json()["primary_remote_timeout_sec"] == 60.0
+        assert sup.ai_brain.primary_remote_timeout_sec == 60.0
+
+        # Reset in-memory value and verify restore_runtime_overrides() restores 60.0
+        sup.ai_brain.primary_remote_timeout_sec = 30.0
+        await sup.restore_runtime_overrides()
+        assert sup.ai_brain.primary_remote_timeout_sec == 60.0
+    finally:
+        await mem.close()

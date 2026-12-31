@@ -482,6 +482,10 @@ class Supervisor:
                 except Exception as exc:
                     logger.debug("Could not restore provider_config for %s: %s", p_name, exc)
 
+        saved_timeout = saved.get("primary_remote_timeout_sec")
+        if isinstance(saved_timeout, (int, float)) and not isinstance(saved_timeout, bool):
+            self.ai_brain.primary_remote_timeout_sec = max(10.0, min(180.0, float(saved_timeout)))
+
         # Restore persisted entity_filter from SQLite if settings.yaml still holds inactive defaults
         try:
             saved_ef = await self.memory_engine.get_house_profile("entity_filter")
